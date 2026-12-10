@@ -31,3 +31,7 @@ Added a real HA Core config entry/registry lifecycle test with synthetic cloud c
 ## Owner pilot: command support and diagnostic journal
 
 Owner requested the first installable build with commands and accepts live validation in their own HA. Entry setup enables the four allowlisted commands only under existing confirmed capabilities, connection freshness and single-attempt checks. Diagnostic export includes a bounded 400-event journal with fixed fields and no raw payloads. Real provider enum/capability/result schemas, migration and Marketplace UI remain unverified. A candidate is not the stable 1.0.0 release; keep the stable gate intact. No real commands sent by development or CI.
+
+## Owner pilot release candidate
+
+Explicit owner approval for an installable pre-release with commands. A dedicated branch workflow runs offline regressions, HA Core smoke and lifecycle, and hassfest before publishing v1.0.0-rc.1 with the exact tested ZIP and checksum. Stable 1.0.0 is not published by this workflow. Actual cloud responses, Marketplace UI, migration and the separate RAK HA release are not confirmed.

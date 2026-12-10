@@ -72,11 +72,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     try:
         await client.authenticate()
     except InvalidCredentials:
+        _LOGGER.warning("Cloud authentication rejected at stage %s", client.stage)
         raise ConfigEntryAuthFailed("Cloud authentication rejected") from None
     except AccessDenied:
+        _LOGGER.warning("Cloud access denied at stage %s", client.stage)
         raise ConfigEntryError("Cloud access denied; review account permissions") from None
-    except CloudError:
-        raise ConfigEntryNotReady("Cloud authentication unavailable") from None
+    except CloudError as exc:
+        _LOGGER.warning("Cloud setup unavailable at stage %s (%s)", client.stage, type(exc).__name__)
+        raise ConfigEntryNotReady(
+            "Cloud authentication unavailable", retry_after=exc.retry_after or None
+        ) from None
 
     # Store client in coordinator
     coordinator.client = client
