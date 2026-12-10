@@ -110,6 +110,12 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_class = device_class
         self._attr_icon = icon
         self._attr_state_class = state_class
+        if sensor_key == "battery_voltage":
+            self._attr_suggested_display_precision = 1
+        elif sensor_key in {"latitude", "longitude"}:
+            self._attr_suggested_display_precision = 6
+        elif sensor_key in {"speed", "gnss_speed", "rpm"}:
+            self._attr_suggested_display_precision = 0
 
         # Device info for grouping
         self._attr_device_info = {
@@ -128,7 +134,7 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
         if self._attr_native_unit_of_measurement is not None or self._attr_state_class is not None:
             bounds = {
                 "geo.lat": (-90, 90), "geo.lon": (-180, 180),
-                "speed": (0, None), "rpm": (0, None),
+                "speed": (0, None), "geo_ext.gnss_speed": (0, None), "rpm": (0, None),
                 "fuel_level": (0, None), "accum_voltage": (0, None),
                 "gsm_level": (0, 100),
             }

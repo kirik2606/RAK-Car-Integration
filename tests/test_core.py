@@ -49,6 +49,12 @@ class StateTests(unittest.TestCase):
             for value in (None, "", "Unknown", "Unrecognized", 0):
                 self.assertIsNone(state.binary_value(key, value))
         self.assertTrue(state.binary_value("driver_door", "Open"))
+        self.assertFalse(state.binary_value("driver_door", "Close"))
+        self.assertFalse(state.binary_value("central_lock", "Close"))
+        self.assertTrue(state.binary_value("guard", "SafeGuardOn"))
+        self.assertFalse(state.binary_value("parking_brake", "Off"))
+        self.assertTrue(state.binary_value("ignition_switch", "EngineOn"))
+        self.assertTrue(state.binary_value("alarm", "On"))
         self.assertFalse(state.binary_value("guard", "SafeGuardOff"))
         self.assertFalse(state.binary_value("ignition_switch", "EngineOff"))
         self.assertTrue(state.binary_value("connection_state", "Connected"))
@@ -58,6 +64,7 @@ class StateTests(unittest.TestCase):
         for value in (None, True, "nan", "inf", "Unknown", -1):
             self.assertIsNone(state.number_value(value, 0))
         self.assertEqual(state.number_value("0", 0), 0)
+        self.assertEqual(state.number_value(12.4, 0), 12.4)
         self.assertIsNone(state.number_value(91, -90, 90))
 
 

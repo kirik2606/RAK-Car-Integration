@@ -190,6 +190,22 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             self.c.event_log.add("session_closed")
         self.assertEqual(len(self.c.event_log.report()), 400)
 
+    async def test_object_capabilities_use_normal_fixed_command_path(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.devices = [{"device_id": 1, "possible_commands": {"opaque": {}}}]
+        self.assertEqual(self.c.command_availability_reason(1, "GuardOn"), "server_authorization_required")
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.assertEqual(self.ws.sent[0]["target"], "GuardOn")
+        await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[0]["invocationId"], "error": "denied"})
+        self.assertFalse(await attempt)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.c.devices = [{"device_id": 1, "possible_commands": {"GuardOn": False}}]
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
+        self.assertFalse(await self.c.send_command(1, "GuardOn"))
+        self.assertEqual(len(self.ws.sent), 1)
+
     async def test_unverified_capabilities_block_command(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}

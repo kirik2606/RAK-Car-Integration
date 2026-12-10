@@ -85,6 +85,20 @@ async def run():
             other = registry.async_get_entity_id("sensor", "rak_car", "rak_car_202_speed")
             assert original and other and original != other
             assert float(hass.states.get(original).state) == 0
+            # Test HA's own local-brand resolver, not merely ZIP file presence.
+            from homeassistant.components.brands import _read_brand_file
+            from PIL import Image
+            from io import BytesIO
+            from pathlib import Path
+            integration = await loader.async_get_integration(hass, "rak_car")
+            assert integration.has_branding
+            for image in ("icon.png", "logo.png", "dark_icon.png", "dark_logo.png"):
+                data = _read_brand_file(Path(integration.file_path) / "brand", image)
+                assert data, image
+                with Image.open(BytesIO(data)) as png:
+                    assert png.format == "PNG" and png.size == (256, 256), image
+                    png.verify()
+            print("PASS: HA local brand resolution and PNG decode")
             assert hass.states.get(original).attributes["unit_of_measurement"] == "km/h"
             assert hass.services.has_service("rak_car", "reconnect")
             assert await hass.config_entries.async_reload(one.entry_id)

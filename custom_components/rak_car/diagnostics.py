@@ -1,9 +1,28 @@
 """Redacted aggregate diagnostics: never emit device or account identifiers."""
 from .const import DOMAIN
+from .capabilities import COMMANDS
+from .state_model import nested_value, number_value
 
 async def async_get_config_entry_diagnostics(hass, entry):
     coordinator = hass.data[DOMAIN][entry.entry_id]
     client = coordinator.client
+    # Limited owner-requested readings for troubleshooting, no coordinates or IDs.
+    readings = []
+    for device in client.devices:
+        device_id = device["device_id"]
+        current = client.device_states.get(device_id, {})
+        values = {}
+        for path in ("accum_voltage", "speed", "geo_ext.gnss_speed", "rpm"):
+            observed = client.field_observed_at.get(device_id, {}).get(path)
+            values[path] = {
+                "cloud_value": number_value(nested_value(current, path)),
+                "published_value": number_value(nested_value(coordinator.devices.get(device_id, {}), path)),
+                "received_at": observed.isoformat() if observed else None,
+                "available": coordinator.field_available(device_id, path),
+            }
+        readings.append({"current_readings": values,
+                         "commands": {cmd: client.command_availability_reason(device_id, cmd)
+                                      for cmd in sorted(COMMANDS)}})
     return {
         "transport_connected": client.websocket is not None,
         "subscription_confirmed": client.watch_confirmed,
@@ -24,4 +43,5 @@ async def async_get_config_entry_diagnostics(hass, entry):
         "schema_evidence": client.schema_evidence.report(),
         "event_journal": client.event_log.report(),
         "event_journal_limit": 400,
+        "vehicle_checks": readings,
     }

@@ -12,7 +12,7 @@ NUMERIC_FIELDS = frozenset({
     "geo_ext.gnss_speed", "geo_ext.gnss_height", "geo_ext.gnss_sat_used",
     "geo_ext.gnss_azimuth", "balance.value",
 })
-COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"})
+from .capabilities import COMMANDS, capability_status
 # Only short enum-like tokens from the known enum fields. Review before sharing.
 ENUM_TOKEN = re.compile(r"[A-Za-z][A-Za-z_]{0,31}\Z")
 MAX_VARIANTS = 12
@@ -25,6 +25,8 @@ class SchemaEvidence:
         self.capability_shapes = set()
         self.capability_matches = set()
         self.watch_result = None
+        self.capability_object_fields = {}
+        self.capability_statuses = {}
 
     @staticmethod
     def shape(value):
@@ -55,6 +57,31 @@ class SchemaEvidence:
                 continue
             value = device["possible_commands"]
             self.capability_shapes.add(self.shape(value))
+            for command in sorted(COMMANDS):
+                status = capability_status(value, command)
+                self.capability_statuses.setdefault(command, set()).add(status)
+                if status == "allowed":
+                    self.capability_matches.add(command)
+            if isinstance(value, dict):
+                for key, item in list(value.items())[:32]:
+                    # Only known command labels and field names, otherwise shape.
+                    safe_key = key if key in COMMANDS or key in {
+                        "enabled", "allowed", "available", "supported", "name", "command", "id",
+                        "guard_on", "guard_off", "autolaunch_on", "autolaunch_off"
+                    } else "<other_key>"
+                    variants = self.capability_object_fields.setdefault(safe_key, set())
+                    variants.add(self.shape(item))
+                    if key in COMMANDS and type(item) is bool:
+                        variants.add("explicit_true" if item else "explicit_false")
+                    if isinstance(item, dict):
+                        for flag in ("enabled", "allowed", "available", "supported", "name", "command", "id"):
+                            if flag in item:
+                                v = item[flag]
+                                variants.add(flag + ":" + self.shape(v))
+                                if type(v) is bool:
+                                    variants.add(flag + ":" + ("true" if v else "false"))
+                                if isinstance(v, str) and v in COMMANDS:
+                                    variants.add(flag + ":" + v)
             if isinstance(value, list):
                 self.capability_shapes.update("array:" + self.shape(item) for item in value)
                 self.capability_matches.update(item for item in value
@@ -67,4 +94,6 @@ class SchemaEvidence:
             "capability_shapes": sorted(self.capability_shapes),
             "known_capability_matches": sorted(self.capability_matches),
             "watch_result_type": self.watch_result,
+            "capability_object_fields": {k: sorted(v) for k, v in sorted(self.capability_object_fields.items())},
+            "capability_statuses": {k: sorted(v) for k, v in sorted(self.capability_statuses.items())},
         }

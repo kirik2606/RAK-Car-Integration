@@ -45,6 +45,8 @@ async def run():
                                                   "geo": {"lat": 51.0, "lon": 4.0}})
         assert seen == [0, 20, 0], seen
         assert sensor.available and sensor.native_unit_of_measurement == "km/h"
+        voltage = RakCarSensor(coordinator, 1, "Synthetic", "Test", "battery_voltage", "Battery", "V", SensorDeviceClass.VOLTAGE, None, "accum_voltage", SensorStateClass.MEASUREMENT)
+        assert voltage.suggested_display_precision == 1
         assert sensor.extra_state_attributes["field_observed_at"] == now.isoformat()
         assert binary.is_on is None
         assert tracker.available and tracker.latitude == 51.0

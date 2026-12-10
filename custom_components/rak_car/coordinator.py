@@ -134,7 +134,6 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             return key in received and (device_id, key) not in self._stale
         return (state.get("connection_state") == "Connected"
                 and "connection_state" in received and key in received
-                and (device_id, "connection_state") not in self._stale
                 and (device_id, key) not in self._stale)
 
     @callback

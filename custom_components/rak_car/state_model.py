@@ -28,29 +28,29 @@ def nested_value(state, path):
     return value
 
 
-# Only literal values found in the baseline are used here. Positive guard,
-# alarm and ignition enums need redacted evidence before adding a mapping.
-_ENUMS = {
-    "connection_state": ({"Connected"}, {"Disconnected"}),
-    "guard": (set(), {"SafeGuardOff"}),
-    "alarm": (set(), {"Off"}),
-    "geo.gps_state": ({"Actual"}, set()),
-    "ignition_switch": (set(), {"EngineOffNoKey", "EngineOff"}),
-    "parking_brake": ({"On"}, set()),
-}
+# Retain the original integration's display semantics for known nonempty
+# states. Missing/unknown data remains unknown, not a false safety signal.
 _DOORS = {"driver_door", "front_pass_door", "rear_left_door", "rear_right_door",
           "trunk", "hood", "central_lock"}
-
+_UNKNOWN = {"", "unknown", "none", "null", "unavailable", "unrecognized"}
 
 def binary_value(key, value):
-    """Never infer OFF from an unknown, missing or unsupported enum."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or value.strip().lower() in _UNKNOWN:
         return None
-    on, off = _ENUMS.get(key, ({"Open"}, set()) if key in _DOORS else (set(), set()))
-    if value in on:
-        return True
-    if value in off:
-        return False
+    if key in _DOORS:
+        return True if value == "Open" else False if value == "Close" else None
+    if key == "connection_state":
+        return True if value == "Connected" else False if value == "Disconnected" else None
+    if key == "guard":
+        return value != "SafeGuardOff"
+    if key == "alarm":
+        return value != "Off"
+    if key == "ignition_switch":
+        return value not in {"EngineOffNoKey", "EngineOff"}
+    if key == "geo.gps_state":
+        return value == "Actual"
+    if key == "parking_brake":
+        return True if value == "On" else False if value == "Off" else None
     return None
 
 

@@ -16,6 +16,7 @@ from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenReje
 from .protocol import RecordParser, ProtocolError
 from .state_model import merge_state
 from .schema_evidence import SchemaEvidence
+from .capabilities import COMMANDS, capability_status
 from .event_log import EventLog
 
 _LOGGER = logging.getLogger(__name__)
@@ -310,24 +311,27 @@ class RakCarClient:
         await asyncio.wait_for(self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'), 5)
         _LOGGER.debug("Cloud operation detail omitted")
 
-    def command_available(self, device_id, command):
-        # Recognize only an explicit flat string allowlist until evidence supports other schemas.
+    def command_availability_reason(self, device_id, command):
+        if not self.allow_commands:
+            return "disabled"
+        if command not in COMMANDS:
+            return "unsupported_command"
+        if not self.watch_confirmed or not self._session_discovered or self.websocket is None:
+            return "subscription_unavailable"
+        if device_id in self._busy_devices:
+            return "busy"
+        if self.device_states.get(device_id, {}).get("connection_state") != "Connected":
+            return "vehicle_not_connected"
         capabilities = next((d.get("possible_commands") for d in self.devices
                              if d["device_id"] == device_id), None)
-        return (self.allow_commands and command in {"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"}
-                and isinstance(capabilities, list) and all(isinstance(v, str) for v in capabilities)
-                and command in capabilities and self.watch_confirmed
-                and self._session_discovered and self.websocket is not None
-                and self.device_states.get(device_id, {}).get("connection_state") == "Connected"
-                and self._connection_observation_current(device_id)
-                and device_id not in self._busy_devices)
+        return capability_status(capabilities, command)
 
-    def _connection_observation_current(self, device_id):
-        observed = self.field_observed_monotonic.get(device_id, {}).get("connection_state")
-        if observed is None:
-            return False
-        age = time.monotonic() - observed
-        return 0 <= age < 120
+    def command_available(self, device_id, command):
+        # The original fixed command path delegates authorization to the cloud.
+        # Unknown object schema is not an explicit permission grant.
+        return self.command_availability_reason(device_id, command) in {
+            "allowed", "server_authorization_required"
+        }
 
     async def send_command(self, device_id, command, timeout=9.0):
         """One bounded attempt; completion is not physical confirmation."""
