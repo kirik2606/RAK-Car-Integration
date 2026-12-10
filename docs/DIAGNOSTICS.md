@@ -9,3 +9,5 @@ RC3: command_acknowledged_unverified означает нормальный от�
 RC4: field_inventory показывает пути, типы и частоту появления полей обычных ответов, а не сырые payload; данные второй SIM пока не подтверждены. GSM cloud_value — исходная шкала, published_value — проценты. stale/last_known означает последнее известное значение, не условие безопасности. Проверяйте имена полей перед отправкой.
 
 RC5: SIM flags, active slot, raw per-SIM signal levels and balance-presence booleans; never log SIM numbers, ICC, IMSI or balances. Optional SIM2 sensors require is_dual_sim and sim_2_is_plugged to both be true.
+
+RC6: optional_telemetry records candidate field path, usability, default enablement and quality; no additional raw values. Known placeholders/nulls suppress discovery; unknown units stay raw.

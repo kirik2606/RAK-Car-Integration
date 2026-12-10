@@ -79,3 +79,24 @@ def gsm_percent(value):
 def second_sim_present(state):
     """Require actual boolean evidence of dual-SIM hardware and a plugged SIM2."""
     return state.get("is_dual_sim") is True and state.get("sim_2_is_plugged") is True
+
+
+def optional_value(value, kind):
+    """Preserve provider states and reject absent, malformed or unsupported readings."""
+    if kind == "text":
+        if not isinstance(value, str) or not value.strip() or len(value) > 80 or not value.isprintable():
+            return None
+        value = value.strip()
+        token = "".join(c for c in value.lower() if c.isalnum())
+        if token in {"", "unknown", "none", "null", "unavailable", "unrecognized",
+                     "unsupported", "notsupported", "notavailable", "notinstalled",
+                     "undefined", "invalid", "nodata", "notpresent", "notapplicable",
+                     "notspecified", "notdefined", "notused", "notexist", "na"}:
+            return None
+        return value
+    if kind in {"number", "nonnegative", "percent"}:
+        # These fields were observed as JSON numeric types; do not coerce strings.
+        if type(value) not in (int, float):
+            return None
+        return number_value(value, 0 if kind != "number" else None, 100 if kind == "percent" else None)
+    return None

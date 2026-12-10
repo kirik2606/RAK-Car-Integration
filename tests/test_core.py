@@ -69,6 +69,18 @@ class StateTests(unittest.TestCase):
         merged = state.merge_state({"balance_sim2": {"currency": "RUB", "value": 4}}, {"balance_sim2": {"value": -2}})
         self.assertEqual(merged["balance_sim2"], {"currency": "RUB", "value": -2})
 
+    def test_optional_telemetry_rejects_placeholders_and_preserves_zero(self):
+        for value in (None, "", "Unknown", "NotSupported", "Not installed", "N/A", "Not_Applicable", True, {}, "a\n"):
+            self.assertIsNone(state.optional_value(value, "text"))
+        self.assertEqual(state.optional_value("EngineStarted", "text"), "EngineStarted")
+        self.assertEqual(state.optional_value("Off", "text"), "Off")
+        self.assertEqual(state.optional_value(0, "nonnegative"), 0)
+        self.assertEqual(state.optional_value(-15, "number"), -15)
+        self.assertIsNone(state.optional_value(-1, "nonnegative"))
+        self.assertIsNone(state.optional_value(101, "percent"))
+        self.assertIsNone(state.optional_value("50", "percent"))
+        self.assertIsNone(state.optional_value(True, "number"))
+
     def test_numeric_invalid(self):
         for value in (None, True, "nan", "inf", "Unknown", -1):
             self.assertIsNone(state.number_value(value, 0))

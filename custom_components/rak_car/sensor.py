@@ -11,7 +11,8 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, SENSOR_TYPES, SIM2_SENSOR_TYPES
-from .state_model import number_value, gsm_percent, second_sim_present
+from .state_model import number_value, gsm_percent, second_sim_present, optional_value
+from .optional_telemetry import OPTIONAL_TELEMETRY
 from .coordinator import RakCarDataUpdateCoordinator
 from .entity_discovery import register_device_entities
 
@@ -74,6 +75,35 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(discover_sim2))
     entry.async_on_unload(coordinator.async_add_catalog_listener(discover_sim2))
     discover_sim2()
+
+    # Each candidate is discovered independently as usable data arrives.
+    # A null or unsupported placeholder never creates a new entity.
+    telemetry_seen = set()
+
+    @callback
+    def discover_telemetry():
+        entities = []
+        for info in coordinator.catalog:
+            device_id = info["device_id"]
+            state = coordinator.devices.get(device_id, {})
+            for key, (name, path, kind, icon, enabled) in OPTIONAL_TELEMETRY.items():
+                marker = (device_id, key)
+                if marker in telemetry_seen or optional_value(get_nested_value(state, path), kind) is None:
+                    continue
+                if not coordinator.field_available(device_id, path):
+                    continue
+                entity = RakCarSensor(coordinator, device_id,
+                    info.get("name", f"RakCar {device_id}"), info.get("model", "Unknown"),
+                    key, name, "%" if kind == "percent" else None, None, icon, path, None)
+                entity._attr_entity_registry_enabled_default = enabled
+                entities.append(entity)
+                telemetry_seen.add(marker)
+        if entities:
+            async_add_entities(entities)
+
+    entry.async_on_unload(coordinator.async_add_listener(discover_telemetry))
+    entry.async_on_unload(coordinator.async_add_catalog_listener(discover_telemetry))
+    discover_telemetry()
 
 
 def get_nested_value(data: dict, key: str) -> Any:
@@ -152,6 +182,8 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
         """Return the state of the sensor."""
         device_state = self.coordinator.devices.get(self._device_id, {})
         value = get_nested_value(device_state, self._state_key)
+        if self._sensor_key in OPTIONAL_TELEMETRY:
+            return optional_value(value, OPTIONAL_TELEMETRY[self._sensor_key][2])
         if self._state_key == "gsm_level":
             return gsm_percent(value)
         if self._sensor_key in {"sim2_balance", "sim2_signal_level"}:

@@ -105,6 +105,29 @@ async def run():
             await hass.async_block_till_done()
             assert hass.states.get(sim2).state == "unavailable"
             print("PASS: optional SIM2 discovery, single-SIM isolation and removal")
+            # No optional hardware entities without a usable reported value.
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_autolaunch_state") is None
+            telemetry = {"autolaunch": "Off", "autolaunch_remaining_time": None, "motohour": 10.5,
+                         "heater": "NotSupported", "geo_ext": {"gnss_sat_gps": 7, "gnss_dop_h": 1.2}}
+            paths = ["autolaunch", "autolaunch_remaining_time", "motohour", "heater", "geo_ext.gnss_sat_gps", "geo_ext.gnss_dop_h"]
+            first.field_observed_at[101].update({k: datetime.now(timezone.utc) for k in paths})
+            first.field_observed_monotonic[101].update({k: monotonic() for k in paths})
+            first.callback(101, {"connection_state": "Connected", "speed": 0, **telemetry})
+            await hass.async_block_till_done()
+            remote = registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_autolaunch_state")
+            assert remote and hass.states.get(remote).state == "Off"
+            counter = registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_motor_hours_raw")
+            assert counter and float(hass.states.get(counter).state) == 10.5
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_heater_state") is None
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_autolaunch_remaining") is None
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_202_autolaunch_state") is None
+            dop = registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_gps_hdop")
+            assert dop and registry.async_get(dop).disabled_by is not None
+            first.callback(101, {"connection_state": "Connected", "speed": 0, **telemetry, "autolaunch_remaining_time": 0})
+            await hass.async_block_till_done()
+            remaining = registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_autolaunch_remaining")
+            assert remaining and float(hass.states.get(remaining).state) == 0
+            print("PASS: optional sensor discovery, null/unsupported suppression, delayed value, disabled diagnostics and vehicle isolation")
             # Test HA's own local-brand resolver, not merely ZIP file presence.
             from homeassistant.components.brands import _read_brand_file
             from PIL import Image
