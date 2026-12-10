@@ -11,3 +11,7 @@ Async HTTP through the HA-managed session, explicit auth failure handling, retry
 ## Checkpoint 3 — candidate packaging
 
 The Marketplace ZIP is built deterministically, with manifest and icon validation, SHA-256 and no bytecode. The HA Core 2026.12.0 smoke workflow runs in a network-disabled container; it is a runtime smoke test, not a full HA entry lifecycle or UI test. A manual release workflow requires green main CI, complete ROADMAP, explicit version and evidence file, release notes and approval. It cannot publish the current development state. The evidence file and stable release notes are intentionally absent. Local assets now preserve user edits. Full migration, real schema and physical validation remain release blockers.
+
+## Provider policy boundary
+
+Separate HTTP 401 and 403; runtime access denial stops automatic reconnect. Rate limit responses use a minimum 60-second pause or the longer Retry-After in the supervisor. Bare command completion remains unknown, explicit rejection is counted separately, explicit acceptance never proves physical execution. Added synthetic regression tests. Initial HA setup backoff behavior and actual provider response semantics still require verification. No live traffic.

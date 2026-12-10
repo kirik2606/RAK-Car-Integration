@@ -109,6 +109,43 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.c.devices_ready.is_set())
         self.assertTrue(self.c.watch_confirmed)
 
+    async def test_bare_completion_is_not_command_acceptance(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        invocation_id = self.ws.sent[-1]["invocationId"]
+        await self.c._handle_record({"type": 3, "invocationId": invocation_id})
+        self.assertFalse(await attempt)
+        self.assertEqual(self.c.command_unknown, 1)
+        self.assertEqual(len(self.ws.sent), 1)
+
+    async def test_explicit_acceptance_is_not_physical_confirmation(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        invocation_id = self.ws.sent[-1]["invocationId"]
+        await self.c._handle_record({"type": 3, "invocationId": invocation_id, "result": {"success": True}})
+        self.assertTrue(await attempt)
+        self.assertEqual(self.c.command_completed, 1)
+        self.assertEqual(len(self.events), 0)
+
+    async def test_provider_http_policy(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("policy_http", ROOT / "http_transport.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"aiohttp": aio}):
+            spec.loader.exec_module(module)
+        with self.assertRaises(module.AccessDenied):
+            module.check_status(403, {})
+        with self.assertRaises(module.TokenRejected):
+            module.check_status(401, {})
+        with self.assertRaises(module.CloudError) as error:
+            module.check_status(429, {"Retry-After": "180"})
+        self.assertEqual(error.exception.retry_after, 180)
+        with self.assertRaises(module.CloudError) as error:
+            module.check_status(429, {})
+        self.assertEqual(error.exception.retry_after, 60)
+
     async def test_unverified_capabilities_block_command(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.devices = [{"device_id": 1}]

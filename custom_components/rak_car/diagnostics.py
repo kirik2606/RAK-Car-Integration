@@ -12,6 +12,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
         "command_attempts": client.command_attempts,
         "command_completions": client.command_completed,
         "command_unknown": client.command_unknown,
+        "command_rejected": client.command_rejected,
+        "cloud_access_denied": client.access_denied,
         "last_ack_seconds": client.last_ack_seconds,
         "physical_confirmation_available": False,
     }

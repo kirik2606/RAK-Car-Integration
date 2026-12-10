@@ -11,7 +11,7 @@ import base64
 import random
 from datetime import datetime, timezone
 
-from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected
+from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected, AccessDenied
 
 from .protocol import RecordParser, ProtocolError
 from .state_model import merge_state
@@ -55,6 +55,8 @@ class RakCarClient:
         self.command_attempts = 0
         self.command_completed = 0
         self.command_unknown = 0
+        self.command_rejected = 0
+        self.access_denied = False
         self.last_ack_seconds = None
         self.reconnect_count = 0
 
@@ -302,6 +304,7 @@ class RakCarClient:
         self.command_attempts += 1
         started = time.monotonic()
         completed = False
+        rejected = False
         self.invocation_counter += 1
         invocation_id = str(self.invocation_counter)
         request = {"type": 1, "invocationId": invocation_id, "target": command,
@@ -313,6 +316,7 @@ class RakCarClient:
                 await self.websocket.send(json.dumps(request) + "\x1e")
                 result = await future
                 completed = result.get("success") is True
+                rejected = result.get("rejected") is True
                 self.last_ack_seconds = time.monotonic() - started
                 return completed
         except (TimeoutError, OSError, CloudError, ConnectionClosed):
@@ -324,6 +328,8 @@ class RakCarClient:
             self._busy_devices.discard(device_id)
             if completed:
                 self.command_completed += 1
+            elif rejected:
+                self.command_rejected += 1
             else:
                 self.command_unknown += 1
 
@@ -379,7 +385,12 @@ class RakCarClient:
                                                     or result.get("success") is False))
         future = self.pending_invocations.get(invocation_id)
         if future is not None and not future.done():
-            future.set_result({"success": not failed})
+            # A bare SignalR completion proves only that the invocation ended.
+            # Do not assume it means the cloud accepted a vehicle command.
+            accepted = not failed and (result is True or (
+                isinstance(result, dict) and result.get("success") is True
+            ))
+            future.set_result({"success": accepted, "rejected": failed})
         if invocation_id == self.watch_invocation_id:
             self.watch_invocation_id = None
             if failed:
@@ -487,6 +498,12 @@ class RakCarClient:
                         await self._run_session()
                 except InvalidCredentials:
                     self._auth_failed_callback()
+                    break
+                except AccessDenied:
+                    # Do not change identity, credentials or retry to defeat
+                    # a provider policy refusal. Operator action is required.
+                    self.access_denied = True
+                    _LOGGER.warning("Cloud access refused; automatic reconnect stopped")
                     break
                 except CloudError as exc:
                     retry_after = exc.retry_after

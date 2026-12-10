@@ -23,6 +23,10 @@ class InvalidCredentials(CloudError):
     pass
 
 
+class AccessDenied(CloudError):
+    """Provider policy refusal, distinct from an expired token."""
+
+
 def retry_delay(value):
     if not value:
         return 0
@@ -37,10 +41,13 @@ def retry_delay(value):
 
 
 def check_status(status, headers):
-    if status in (401, 403):
+    if status == 401:
         raise TokenRejected("Cloud rejected authentication")
+    if status == 403:
+        raise AccessDenied("Cloud refused access")
     if status == 429 or status == 503:
-        raise CloudError("Cloud temporarily unavailable", retry_delay(headers.get("Retry-After")))
+        delay = retry_delay(headers.get("Retry-After"))
+        raise CloudError("Cloud temporarily unavailable", max(60, delay) if status == 429 else delay)
     if status != 200:
         raise CloudError("Unexpected cloud HTTP status")
 
