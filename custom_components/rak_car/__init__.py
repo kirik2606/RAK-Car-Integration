@@ -93,7 +93,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             _LOGGER.error("Cloud client stopped (%s)", type(e).__name__)
 
     # Create background task
-    task = hass.async_create_task(start_client_task())
+    task = entry.async_create_background_task(hass, start_client_task(), "RAK Car cloud connection")
 
     # Store task for cleanup
     hass.data[DOMAIN][f"{entry.entry_id}_task"] = task

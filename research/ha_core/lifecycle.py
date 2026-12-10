@@ -3,6 +3,7 @@ import asyncio
 from types import MappingProxyType
 from unittest.mock import patch
 from homeassistant.bootstrap import async_from_config_dict
+from homeassistant import loader
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -58,6 +59,8 @@ def entry(email):
 
 async def run():
     hass = HomeAssistant("/config")
+    loader.async_setup(hass)
+    hass.config.skip_pip = True
     assert await async_from_config_dict({}, hass) is hass
     # The patch replaces the client only. HA config entries, registry and
     # platform forwarding are genuine, and container network is disabled.
