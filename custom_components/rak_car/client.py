@@ -453,7 +453,8 @@ class RakCarClient:
             return
         event = arguments[0]
         device_id, patch = event.get("device_id"), event.get("device_state")
-        if (type(device_id) is not int or not isinstance(patch, dict) or not patch
+        if (not self._session_discovered or type(device_id) is not int
+                or not isinstance(patch, dict) or not patch
                 or device_id not in {d["device_id"] for d in self.devices}):
             return
         self.last_event_time = time.monotonic()
@@ -554,12 +555,14 @@ class RakCarClient:
         self._cleanup_pending_invocations()
         websocket, self.websocket = self.websocket, None
         self.connection_id = None
-        self._disconnect_callback()
-        if websocket is not None:
-            try:
-                await asyncio.wait_for(websocket.close(), 5)
-            except (TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
-                pass
+        try:
+            self._disconnect_callback()
+        finally:
+            if websocket is not None:
+                try:
+                    await asyncio.wait_for(websocket.close(), 5)
+                except (TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                    pass
 
     async def run(self):
         """Recover from startup failures and isolate each socket generation."""

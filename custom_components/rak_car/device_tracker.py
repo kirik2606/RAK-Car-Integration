@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
+from .state_model import nested_value, number_value
 from .coordinator import RakCarDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -75,39 +76,13 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
 
     @property
     def latitude(self) -> float | None:
-        """Return latitude value of the device."""
-        device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo")
-        geo = geo if isinstance(geo, dict) else {}
-        lat = geo.get("lat")
-
-        # Validate latitude range
-        if lat is not None:
-            try:
-                lat_float = float(lat)
-                if -90 <= lat_float <= 90:
-                    return lat_float
-            except (ValueError, TypeError):
-                pass
-        return None
+        state = self.coordinator.devices.get(self._device_id, {})
+        return number_value(nested_value(state, "geo.lat"), -90, 90)
 
     @property
     def longitude(self) -> float | None:
-        """Return longitude value of the device."""
-        device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo")
-        geo = geo if isinstance(geo, dict) else {}
-        lon = geo.get("lon")
-
-        # Validate longitude range
-        if lon is not None:
-            try:
-                lon_float = float(lon)
-                if -180 <= lon_float <= 180:
-                    return lon_float
-            except (ValueError, TypeError):
-                pass
-        return None
+        state = self.coordinator.devices.get(self._device_id, {})
+        return number_value(nested_value(state, "geo.lon"), -180, 180)
 
     @property
     def source_type(self) -> SourceType:
