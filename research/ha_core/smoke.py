@@ -2,7 +2,7 @@
 import asyncio
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
-from time import perf_counter
+from time import perf_counter, monotonic
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -38,7 +38,8 @@ async def run():
         seen = []
         remove = coordinator.async_add_listener(lambda: seen.append(sensor.native_value))
         now = datetime.now(timezone.utc)
-        client.field_observed_at = {1: {"speed": now}}
+        client.field_observed_at = {1: {key: now for key in ("speed", "connection_state", "geo.lat", "geo.lon")}}
+        client.field_observed_monotonic = {1: {key: monotonic() for key in client.field_observed_at[1]}}
         for value in (0, 20, 0):
             coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": value,
                                                   "geo": {"lat": 51.0, "lon": 4.0}})
@@ -50,6 +51,7 @@ async def run():
         assert not button.available
         # Low-priority updates coalesce without resetting the trailing deadline.
         client.field_observed_at[1]["accum_voltage"] = now
+        client.field_observed_monotonic[1]["accum_voltage"] = monotonic()
         start = perf_counter()
         coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
                                               "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.1})
@@ -60,7 +62,8 @@ async def run():
         assert coordinator.devices[1]["accum_voltage"] == 12.2
         print("PASS: trailing flush, elapsed ms:", round((perf_counter() - start) * 1000, 1))
         # An expiry is a local policy, not a cloud disconnection or source timestamp.
-        coordinator.observed[1]["speed"] = now - timedelta(seconds=121)
+        coordinator.observed_monotonic[1]["speed"] = monotonic() - 121
+        coordinator._age_timer.cancel()
         coordinator._check_age()
         assert not sensor.available
         assert sensor.extra_state_attributes["quality"] == "stale"

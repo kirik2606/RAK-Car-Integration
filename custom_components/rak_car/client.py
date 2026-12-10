@@ -15,6 +15,7 @@ from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenReje
 
 from .protocol import RecordParser, ProtocolError
 from .state_model import merge_state
+from .schema_evidence import SchemaEvidence
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -28,7 +29,7 @@ class RakCarClient:
         password: str,
         state_callback: Callable[[int, Dict[str, Any]], None],
         disconnect_callback: Callable[[], None] | None = None,
-        *, session=None, auth_failed_callback=None, catalog_callback=None,
+        *, session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False,
     ):
         """Initialize the client.
 
@@ -49,6 +50,9 @@ class RakCarClient:
         self._auth_failed_callback = auth_failed_callback or (lambda: None)
         self._catalog_callback = catalog_callback or (lambda devices: None)
         self._auth_lock = asyncio.Lock()
+        self.allow_commands = allow_commands
+        self.schema_evidence = SchemaEvidence()
+        self.field_observed_monotonic = {}
         self.watch_invocation_id = None
         self.watch_confirmed = False
         self.field_observed_at = {}
@@ -290,7 +294,7 @@ class RakCarClient:
         # Recognize only an explicit flat string allowlist until evidence supports other schemas.
         capabilities = next((d.get("possible_commands") for d in self.devices
                              if d["device_id"] == device_id), None)
-        return (command in {"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"}
+        return (self.allow_commands and command in {"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"}
                 and isinstance(capabilities, list) and all(isinstance(v, str) for v in capabilities)
                 and command in capabilities and self.watch_confirmed
                 and self._session_discovered and self.websocket is not None
@@ -299,10 +303,10 @@ class RakCarClient:
                 and device_id not in self._busy_devices)
 
     def _connection_observation_current(self, device_id):
-        observed = self.field_observed_at.get(device_id, {}).get("connection_state")
+        observed = self.field_observed_monotonic.get(device_id, {}).get("connection_state")
         if observed is None:
             return False
-        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        age = time.monotonic() - observed
         return 0 <= age < 120
 
     async def send_command(self, device_id, command, timeout=9.0):
@@ -354,20 +358,32 @@ class RakCarClient:
         self.last_event_time = time.monotonic()
         previous = self.device_states.get(device_id, {})
         observed = self.field_observed_at.setdefault(device_id, {})
-        # A reported disconnect invalidates the previously accumulated snapshot.
-        if "connection_state" in patch and patch["connection_state"] != "Connected":
+        monotonic = self.field_observed_monotonic.setdefault(device_id, {})
+        self.schema_evidence.observe_patch(patch)
+        # Clear cached observations across an explicit vehicle connection transition.
+        if ("connection_state" in patch
+                and (patch["connection_state"] != "Connected"
+                     or previous.get("connection_state") not in (None, "Connected"))):
             previous = {}
             observed.clear()
+            monotonic.clear()
         now = datetime.now(timezone.utc)
+        received = time.monotonic()
         for key, value in patch.items():
             if isinstance(value, dict):
+                observed.pop(key, None)
+                monotonic.pop(key, None)
                 for sub in value:
-                    observed[f"{key}.{sub}"] = now
+                    path = f"{key}.{sub}"
+                    observed[path] = now
+                    monotonic[path] = received
             else:
                 for old in list(observed):
                     if old.startswith(key + "."):
                         del observed[old]
+                        monotonic.pop(old, None)
                 observed[key] = now
+                monotonic[key] = received
         snapshot = merge_state(previous, patch)
         self.device_states[device_id] = snapshot
         self.received_events += 1
@@ -402,6 +418,7 @@ class RakCarClient:
             ))
             future.set_result({"success": accepted, "rejected": failed})
         if invocation_id == self.watch_invocation_id:
+            self.schema_evidence.watch_result = self.schema_evidence.shape(result)
             self.watch_invocation_id = None
             if failed:
                 raise ProtocolError("Watch subscription rejected")
@@ -423,6 +440,7 @@ class RakCarClient:
             raise ProtocolError("Invalid device discovery response")
         # A successful empty list is distinct from a malformed response.
         self.devices = devices
+        self.schema_evidence.observe_devices(devices)
         if devices:
             await self.watch_devices([d["device_id"] for d in devices])
         self._session_discovered = True
@@ -486,6 +504,7 @@ class RakCarClient:
         self.get_devices_invocation_id = None
         self.device_states = {}
         self.field_observed_at = {}
+        self.field_observed_monotonic = {}
         self._cleanup_pending_invocations()
         websocket, self.websocket = self.websocket, None
         self.connection_id = None

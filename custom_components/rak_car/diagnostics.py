@@ -2,7 +2,8 @@
 from .const import DOMAIN
 
 async def async_get_config_entry_diagnostics(hass, entry):
-    client = hass.data[DOMAIN][entry.entry_id].client
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    client = coordinator.client
     return {
         "transport_connected": client.websocket is not None,
         "subscription_confirmed": client.watch_confirmed,
@@ -16,4 +17,9 @@ async def async_get_config_entry_diagnostics(hass, entry):
         "cloud_access_denied": client.access_denied,
         "last_ack_seconds": client.last_ack_seconds,
         "physical_confirmation_available": False,
+        "read_only_validation": not client.allow_commands,
+        "published_events": coordinator.published_events,
+        "coalesced_events": coordinator.coalesced_events,
+        "stale_field_count": len(coordinator._stale),
+        "schema_evidence": client.schema_evidence.report(),
     }

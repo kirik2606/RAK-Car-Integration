@@ -19,3 +19,7 @@ Separate HTTP 401 and 403; runtime access denial stops automatic reconnect. Rate
 ## Checkpoint 4 — bounded publication and provider cooldown
 
 Only reviewed slow display fields use per-device 750 ms trailing publication; any other changed field is immediate. Pending snapshots are dropped on disconnect. Entity attributes use observation timestamps from the published snapshot, not mutable client state. A conservative 120-second local observation-age limit (checked every five seconds) makes stale fields unavailable; it does not establish physical freshness or force a reconnect. Actual thresholds need real-account validation. Dynamic entity creation is driven by confirmed discovery on normal reconnect, with no added cloud polling. Initial 403 stops setup; HTTP/WebSocket cooldown is shared across entry setup and config flow to avoid retrying a rate-limited service. Confirmed subscription is required before publishing data. Existing entities are retained on discovery removal, but remain unavailable without current data. No stable release yet.
+
+## Checkpoint 5 — safe live validation preparation
+
+Monotonic receipt time now drives freshness and UTC timestamps are retained only for display. Unknown observation age does not qualify as available. Commands are disabled by default at the client boundary in this development package; offline tests explicitly enable them for synthetic sockets. Added bounded redacted schema evidence and the owner-operated read-only validation procedure. No real account contacted. The release gate remains closed.

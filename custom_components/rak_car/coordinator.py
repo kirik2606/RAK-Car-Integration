@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
-from datetime import timedelta
+from time import monotonic
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
-from .state_model import nested_value
 
 _LOGGER = logging.getLogger(__name__)
 # Only explicitly reviewed low-rate display fields may be coalesced.
@@ -29,6 +28,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.client = client
         self.devices = {}
         self.observed = {}
+        self.observed_monotonic = {}
         self._pending = {}
         self._flushes = {}
         self._age_timer = None
@@ -68,7 +68,8 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                 state["last_device_exchange_time"] = None
         previous = self.devices.get(device_id)
         observed = dict(self.client.field_observed_at.get(device_id, {}))
-        self._pending[device_id] = (state, observed)
+        received = dict(self.client.field_observed_monotonic.get(device_id, {}))
+        self._pending[device_id] = (state, observed, received)
         immediate = previous is None or any(
             previous.get(key) != state.get(key) or (key in previous) != (key in state)
             for key in (previous.keys() | state.keys()) - SLOW_FIELDS - {"last_update"}
@@ -90,9 +91,10 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         pending = self._pending.pop(device_id, None)
         if pending is None:
             return
-        state, observed = pending
+        state, observed, received = pending
         self.devices = {**self.devices, device_id: state}
         self.observed = {**self.observed, device_id: observed}
+        self.observed_monotonic = {**self.observed_monotonic, device_id: received}
         self._recompute_stale()
         self.published_events += 1
         self.async_set_updated_data(self.devices)
@@ -100,9 +102,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
 
     def _recompute_stale(self):
-        threshold = dt_util.utcnow() - timedelta(seconds=MAX_OBSERVATION_AGE)
-        self._stale = {(device, key) for device, fields in self.observed.items()
-                       for key, observed in fields.items() if observed <= threshold}
+        threshold = monotonic() - MAX_OBSERVATION_AGE
+        self._stale = {(device, key) for device, fields in self.observed_monotonic.items()
+                       for key, received in fields.items() if received <= threshold}
 
     @callback
     def _check_age(self):
@@ -127,9 +129,11 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             return False
         if key in {"last_update", "last_device_exchange_time", "serial_no"}:
             return True
+        received = self.observed_monotonic.get(device_id, {})
         if key == "connection_state":
-            return (device_id, key) not in self._stale
+            return key in received and (device_id, key) not in self._stale
         return (state.get("connection_state") == "Connected"
+                and "connection_state" in received and key in received
                 and (device_id, "connection_state") not in self._stale
                 and (device_id, key) not in self._stale)
 
@@ -144,6 +148,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             self._age_timer = None
         self.devices = {}
         self.observed = {}
+        self.observed_monotonic = {}
         self._stale.clear()
         self.async_set_updated_data(self.devices)
 

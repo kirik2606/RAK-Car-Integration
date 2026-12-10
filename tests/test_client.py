@@ -7,6 +7,7 @@ import sys
 import types
 import unittest
 from datetime import datetime, timezone
+from time import monotonic
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "rak_car"
@@ -46,7 +47,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.disconnects = []
         self.c = Client("test@example.invalid", "synthetic",
                         lambda device, snapshot: self.events.append((device, snapshot)),
-                        lambda: self.disconnects.append(True))
+                        lambda: self.disconnects.append(True), allow_commands=True)
         self.ws = self.c.websocket = FakeSocket()
         self.c.devices = [{"device_id": 1, "possible_commands": ["GuardOn", "GuardOff"]}]
         self.c._session_discovered = True
@@ -76,6 +77,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_command_single_attempt_and_disconnect(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         self.assertEqual(len(self.ws.sent), 1)
@@ -92,6 +94,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_completion_with_explicit_error_not_success(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         invocation_id = self.ws.sent[-1]["invocationId"]
@@ -115,6 +118,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_bare_completion_is_not_command_acceptance(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         invocation_id = self.ws.sent[-1]["invocationId"]
@@ -126,6 +130,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_acceptance_is_not_physical_confirmation(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         invocation_id = self.ws.sent[-1]["invocationId"]
@@ -153,9 +158,28 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(module.CloudError):
             module.require_cooldown_complete()
 
+    async def test_read_only_blocks_even_supported_command(self):
+        self.c.allow_commands = False
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
+        self.assertFalse(await self.c.send_command(1, "GuardOn"))
+        self.assertEqual(self.ws.sent, [])
+
+    async def test_schema_evidence_never_records_identifiers_or_numeric_values(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "connection_state": "Connected", "guard": "SafeGuardOff",
+            "speed": 123.456, "geo": {"lat": 51.123456}, "serial_no": "sensitive123",
+            "alarm": "secret@example.invalid"}}])
+        report = self.c.schema_evidence.report()
+        self.assertEqual(report["enum_candidates"]["alarm"], ["<redacted>"])
+        self.assertEqual(report["field_types"]["speed"], ["number"])
+        for secret in ("123.456", "51.123456", "sensitive123", "secret@example"):
+            self.assertNotIn(secret, repr(report))
+
     async def test_unverified_capabilities_block_command(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
         self.c.devices = [{"device_id": 1}]
         self.assertFalse(await self.c.send_command(1, "GuardOn"))
         self.assertEqual(self.ws.sent, [])
