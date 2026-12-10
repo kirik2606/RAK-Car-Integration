@@ -1,4 +1,4 @@
-"""Device Tracker platform for Prizrak Monitoring."""
+"""Device Tracker platform for RAK Car Integration."""
 from __future__ import annotations
 
 import logging
@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .coordinator import PrizrakDataUpdateCoordinator
+from .coordinator import RakCarDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -21,18 +21,18 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Prizrak device tracker based on a config entry."""
-    coordinator: PrizrakDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Set up RakCar device tracker based on a config entry."""
+    coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     # Create device tracker for each device
     entities = []
     for device_info in coordinator.client.devices:
         device_id = device_info['device_id']
-        device_name = device_info.get('name', f"Prizrak {device_id}")
+        device_name = device_info.get('name', f"RakCar {device_id}")
         device_model = device_info.get('model', 'Unknown')
 
         entities.append(
-            PrizrakDeviceTracker(
+            RakCarDeviceTracker(
                 coordinator,
                 device_id,
                 device_name,
@@ -43,12 +43,12 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class PrizrakDeviceTracker(CoordinatorEntity, TrackerEntity):
-    """Representation of a Prizrak GPS tracker."""
+class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
+    """Representation of a RakCar GPS tracker."""
 
     def __init__(
         self,
-        coordinator: PrizrakDataUpdateCoordinator,
+        coordinator: RakCarDataUpdateCoordinator,
         device_id: int,
         device_name: str,
         device_model: str,
@@ -60,15 +60,15 @@ class PrizrakDeviceTracker(CoordinatorEntity, TrackerEntity):
 
         # Entity name and ID
         self._attr_name = device_name
-        self._attr_unique_id = f"prizrak_{device_id}_tracker"
-        self.entity_id = f"device_tracker.prizrak_{device_id}"
+        self._attr_unique_id = f"rak_car_{device_id}_tracker"
+        self.entity_id = f"device_tracker.rak_car_{device_id}"
         self._attr_icon = "mdi:car"
 
         # Device info for grouping
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Prizrak",
+            "manufacturer": "Vehicle telematics",
             "model": device_model,
             "suggested_area": "Garage",
         }

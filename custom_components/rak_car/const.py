@@ -1,8 +1,8 @@
-"""Constants for the Prizrak Monitoring integration."""
+"""Constants for the RAK Car Integration integration."""
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 
-DOMAIN = "prizrak"
+DOMAIN = "rak_car"
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
 

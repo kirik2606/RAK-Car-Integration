@@ -1,11 +1,11 @@
-# Prizrak Monitoring - Control Panel Card
+# RAK Car Integration - Control Panel Card
 # Точная копия control-info__surface из monitoring.tecel.ru
 #
 # REQUIREMENTS:
 # 1. Install card-mod via HACS (Frontend) - для стилизации
 # 2. Install custom:button-card via HACS (Frontend) - для интерактивных кнопок
-# 3. SVG files will be automatically copied to /config/www/prizrak/ by the integration
-# 4. Replace 95311 with your device ID throughout this file
+# 3. SVG files will be automatically copied to /config/www/rak_car/ by the integration
+# 4. Replace 12345 with your device ID throughout this file
 #
 # FEATURES:
 # - Blue perimeter appears around car when guard is ON
@@ -26,7 +26,7 @@ cards:
   - type: horizontal-stack
     cards:
       - type: tile
-        entity: sensor.prizrak_95311_outside_temperature
+        entity: sensor.rak_car_12345_outside_temperature
         name: На улице
         icon: mdi:thermometer
         card_mod:
@@ -34,7 +34,7 @@ cards:
             ha-card {
             }
       - type: tile
-        entity: sensor.prizrak_95311_engine_temperature
+        entity: sensor.rak_car_12345_engine_temperature
         name: Двигатель
         icon: mdi:engine
         card_mod:
@@ -42,14 +42,14 @@ cards:
             ha-card {
             }
       - type: tile
-        entity: sensor.prizrak_95311_last_update
+        entity: sensor.rak_car_12345_last_update
         name: Соединение
         icon: mdi:connection
         tap_action:
           action: call-service
-          service: prizrak.reconnect
+          service: rak_car.reconnect
           confirmation:
-            text: "Переподключиться к серверу Prizrak?"
+            text: "Переподключиться к серверу RakCar?"
         card_mod:
           style: |
             ha-card {
@@ -62,7 +62,7 @@ cards:
       - type: vertical-stack
         cards:
           - type: tile
-            entity: sensor.prizrak_95311_battery_voltage
+            entity: sensor.rak_car_12345_battery_voltage
             name: Напряжение
             icon: mdi:car-battery
             vertical: false
@@ -71,7 +71,7 @@ cards:
                 ha-card {
                 }
           - type: tile
-            entity: sensor.prizrak_95311_rpm
+            entity: sensor.rak_car_12345_rpm
             name: Обороты
             icon: mdi:engine
             vertical: false
@@ -80,7 +80,7 @@ cards:
                 ha-card {
                 }
           - type: tile
-            entity: sensor.prizrak_95311_gsm_level
+            entity: sensor.rak_car_12345_gsm_level
             name: GSM
             icon: mdi:signal
             vertical: false
@@ -89,7 +89,7 @@ cards:
                 ha-card {
                 }
           - type: tile
-            entity: sensor.prizrak_95311_satellites
+            entity: sensor.rak_car_12345_satellites
             name: GPS
             icon: mdi:satellite-variant
             vertical: false
@@ -100,7 +100,7 @@ cards:
 
       # Center: SVG Car (120x180px)
       - type: picture-elements
-        image: /local/prizrak/car-full.svg
+        image: /local/rak_car/car-full.svg
         card_mod:
           style: |
             ha-card {
@@ -116,11 +116,11 @@ cards:
           # Guard perimeter (blue outline when guard is on)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_guard
+              - entity: binary_sensor.rak_car_12345_guard
                 state: "on"
             elements:
               - type: image
-                image: /local/prizrak/car-perimeter.svg
+                image: /local/rak_car/car-perimeter.svg
                 style:
                   top: 50%
                   left: 50%
@@ -132,11 +132,11 @@ cards:
           # Hood open (orange overlay)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_hood
+              - entity: binary_sensor.rak_car_12345_hood
                 state: "on"
             elements:
               - type: image
-                image: /local/prizrak/door-hood-open.svg
+                image: /local/rak_car/door-hood-open.svg
                 style:
                   top: 0
                   left: 0
@@ -147,11 +147,11 @@ cards:
           # Trunk open (orange overlay)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_trunk
+              - entity: binary_sensor.rak_car_12345_trunk
                 state: "on"
             elements:
               - type: image
-                image: /local/prizrak/door-trunk-open.svg
+                image: /local/rak_car/door-trunk-open.svg
                 style:
                   top: 0
                   left: 0
@@ -162,11 +162,11 @@ cards:
           # Driver door open (orange overlay)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_driver_door
+              - entity: binary_sensor.rak_car_12345_driver_door
                 state: "on"
             elements:
               - type: image
-                image: /local/prizrak/door-fl-open.svg
+                image: /local/rak_car/door-fl-open.svg
                 style:
                   top: 0
                   left: 0
@@ -177,11 +177,11 @@ cards:
           # Front passenger door open (orange overlay)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_front_pass_door
+              - entity: binary_sensor.rak_car_12345_front_pass_door
                 state: "on"
             elements:
               - type: image
-                image: /local/prizrak/door-fr-open.svg
+                image: /local/rak_car/door-fr-open.svg
                 style:
                   top: 0
                   left: 0
@@ -192,11 +192,11 @@ cards:
           # Rear left door open (orange overlay)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_rear_left_door
+              - entity: binary_sensor.rak_car_12345_rear_left_door
                 state: "on"
             elements:
               - type: image
-                image: /local/prizrak/door-rl-open.svg
+                image: /local/rak_car/door-rl-open.svg
                 style:
                   top: 0
                   left: 0
@@ -207,11 +207,11 @@ cards:
           # Rear right door open (orange overlay)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_rear_right_door
+              - entity: binary_sensor.rak_car_12345_rear_right_door
                 state: "on"
             elements:
               - type: image
-                image: /local/prizrak/door-rr-open.svg
+                image: /local/rak_car/door-rr-open.svg
                 style:
                   top: 0
                   left: 0
@@ -222,7 +222,7 @@ cards:
           # Guard status overlay (icon)
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_guard
+              - entity: binary_sensor.rak_car_12345_guard
                 state: "on"
             elements:
               - type: icon
@@ -237,7 +237,7 @@ cards:
           # Ignition status overlay
           - type: conditional
             conditions:
-              - entity: binary_sensor.prizrak_95311_ignition
+              - entity: binary_sensor.rak_car_12345_ignition
                 state: "on"
             elements:
               - type: icon
@@ -251,7 +251,7 @@ cards:
 
           # Temperature in center
           - type: state-label
-            entity: sensor.prizrak_95311_temperature
+            entity: sensor.rak_car_12345_temperature
             suffix: "°C"
             style:
               top: 40%
@@ -265,7 +265,7 @@ cards:
       - type: vertical-stack
         cards:
           - type: tile
-            entity: sensor.prizrak_95311_fuel_level
+            entity: sensor.rak_car_12345_fuel_level
             name: Топливо
             icon: mdi:gas-station
             vertical: false
@@ -274,7 +274,7 @@ cards:
                 ha-card {
                 }
           - type: tile
-            entity: sensor.prizrak_95311_speed
+            entity: sensor.rak_car_12345_speed
             name: Скорость
             icon: mdi:speedometer
             vertical: false
@@ -283,7 +283,7 @@ cards:
                 ha-card {
                 }
           - type: tile
-            entity: sensor.prizrak_95311_odometer
+            entity: sensor.rak_car_12345_odometer
             name: Пробег
             icon: mdi:counter
             card_mod:
@@ -291,7 +291,7 @@ cards:
                 ha-card {
                 }
           - type: tile
-            entity: binary_sensor.prizrak_95311_ignition
+            entity: binary_sensor.rak_car_12345_ignition
             name: Зажигание
             icon: mdi:flash
             vertical: false
@@ -305,7 +305,7 @@ cards:
   - type: horizontal-stack
     cards:
       - type: custom:button-card
-        entity: binary_sensor.prizrak_95311_guard
+        entity: binary_sensor.rak_car_12345_guard
         name: Охрана
         icon: mdi:shield-check
         show_state: true
@@ -315,7 +315,7 @@ cards:
           service: button.press
           service_data:
             entity_id: >
-              [[[ return entity.state === 'on' ? 'button.prizrak_95311_guard_off' : 'button.prizrak_95311_guard_on'; ]]]
+              [[[ return entity.state === 'on' ? 'button.rak_car_12345_guard_off' : 'button.rak_car_12345_guard_on'; ]]]
           confirmation:
             text: >
               [[[ return entity.state === 'on' ? 'Выключить охрану?' : 'Включить охрану?'; ]]]
@@ -333,7 +333,7 @@ cards:
             - color: white
 
       - type: custom:button-card
-        entity: binary_sensor.prizrak_95311_ignition
+        entity: binary_sensor.rak_car_12345_ignition
         name: Автозапуск
         icon: mdi:engine
         show_state: true
@@ -343,7 +343,7 @@ cards:
           service: button.press
           service_data:
             entity_id: >
-              [[[ return entity.state === 'on' ? 'button.prizrak_95311_autolaunch_off' : 'button.prizrak_95311_autolaunch_on'; ]]]
+              [[[ return entity.state === 'on' ? 'button.rak_car_12345_autolaunch_off' : 'button.rak_car_12345_autolaunch_on'; ]]]
           confirmation:
             text: >
               [[[ return entity.state === 'on' ? 'Выключить автозапуск?' : 'Включить автозапуск?'; ]]]

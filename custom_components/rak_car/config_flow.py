@@ -1,4 +1,4 @@
-"""Config flow for Prizrak Monitoring integration."""
+"""Config flow for RAK Car Integration integration."""
 from __future__ import annotations
 
 import logging
@@ -12,7 +12,7 @@ from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
-from .client import PrizrakClient
+from .client import RakCarClient
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     Data has the keys from STEP_USER_DATA_SCHEMA with values provided by the user.
     """
     # Test authentication
-    client = PrizrakClient(
+    client = RakCarClient(
         data[CONF_EMAIL],
         data[CONF_PASSWORD],
         lambda device_id, state: None  # Dummy callback for validation
@@ -47,7 +47,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """Handle a config flow for Prizrak Monitoring."""
+    """Handle a config flow for RAK Car Integration."""
 
     VERSION = 1
 

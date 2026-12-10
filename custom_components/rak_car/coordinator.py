@@ -1,4 +1,4 @@
-"""DataUpdateCoordinator for Prizrak integration."""
+"""DataUpdateCoordinator for RakCar integration."""
 from __future__ import annotations
 
 import asyncio
@@ -11,16 +11,16 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .client import PrizrakClient
+from .client import RakCarClient
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
 
-class PrizrakDataUpdateCoordinator(DataUpdateCoordinator):
-    """Class to manage fetching Prizrak data."""
+class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
+    """Class to manage fetching RakCar data."""
 
-    def __init__(self, hass: HomeAssistant, client: PrizrakClient) -> None:
+    def __init__(self, hass: HomeAssistant, client: RakCarClient) -> None:
         """Initialize the coordinator."""
         super().__init__(
             hass,

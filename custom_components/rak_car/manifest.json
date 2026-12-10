@@ -1,0 +1,18 @@
+{
+  "domain": "rak_car",
+  "name": "RAK Car Integration",
+  "codeowners": [
+    "@kirik2606"
+  ],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/kirik2606/RAK-Car-Integration",
+  "integration_type": "hub",
+  "iot_class": "cloud_push",
+  "requirements": [
+    "websockets>=12.0"
+  ],
+  "version": "0.0.0",
+  "issue_tracker": "https://github.com/kirik2606/RAK-Car-Integration/issues",
+  "connectivity": "cloud"
+}

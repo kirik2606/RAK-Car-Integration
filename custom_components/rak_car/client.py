@@ -1,4 +1,4 @@
-"""Prizrak monitoring client for Home Assistant."""
+"""RakCar monitoring client for Home Assistant."""
 import asyncio
 import websockets
 import json
@@ -13,8 +13,8 @@ import base64
 _LOGGER = logging.getLogger(__name__)
 
 
-class PrizrakClient:
-    """Client for Prizrak monitoring system."""
+class RakCarClient:
+    """Client for RakCar monitoring system."""
 
     def __init__(
         self,

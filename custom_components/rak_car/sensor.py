@@ -1,4 +1,4 @@
-"""Sensor platform for Prizrak Monitoring."""
+"""Sensor platform for RAK Car Integration."""
 from __future__ import annotations
 
 import logging
@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, SENSOR_TYPES
-from .coordinator import PrizrakDataUpdateCoordinator
+from .coordinator import RakCarDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -21,20 +21,20 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Prizrak sensor based on a config entry."""
-    coordinator: PrizrakDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Set up RakCar sensor based on a config entry."""
+    coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     # Create sensors for each device
     entities = []
     for device_info in coordinator.client.devices:
         device_id = device_info['device_id']
 
-        device_name = device_info.get('name', f"Prizrak {device_id}") if device_info else f"Prizrak {device_id}"
+        device_name = device_info.get('name', f"RakCar {device_id}") if device_info else f"RakCar {device_id}"
         device_model = device_info.get('model', 'Unknown') if device_info else 'Unknown'
 
         for sensor_key, (name, unit, device_class, icon, state_key, state_class) in SENSOR_TYPES.items():
             entities.append(
-                PrizrakSensor(
+                RakCarSensor(
                     coordinator,
                     device_id,
                     device_name,
@@ -75,12 +75,12 @@ def get_nested_value(data: dict, key: str) -> Any:
     return value
 
 
-class PrizrakSensor(CoordinatorEntity, SensorEntity):
-    """Representation of a Prizrak sensor."""
+class RakCarSensor(CoordinatorEntity, SensorEntity):
+    """Representation of a RakCar sensor."""
 
     def __init__(
         self,
-        coordinator: PrizrakDataUpdateCoordinator,
+        coordinator: RakCarDataUpdateCoordinator,
         device_id: int,
         device_name: str,
         device_model: str,
@@ -101,8 +101,8 @@ class PrizrakSensor(CoordinatorEntity, SensorEntity):
 
         # Entity name and ID
         self._attr_name = name  # Friendly name shown in UI
-        self._attr_unique_id = f"prizrak_{device_id}_{sensor_key}"
-        self.entity_id = f"sensor.prizrak_{device_id}_{sensor_key}"  # Force entity_id
+        self._attr_unique_id = f"rak_car_{device_id}_{sensor_key}"
+        self.entity_id = f"sensor.rak_car_{device_id}_{sensor_key}"  # Force entity_id
         self._attr_unit_of_measurement = unit
         self._attr_device_class = device_class
         self._attr_icon = icon
@@ -112,7 +112,7 @@ class PrizrakSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Prizrak",
+            "manufacturer": "Vehicle telematics",
             "model": device_model,
             "suggested_area": "Garage",
         }

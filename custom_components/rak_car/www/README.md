@@ -1,10 +1,10 @@
-# Prizrak Car Card Resources
+# RAK Car Card Resources
 
 SVG файлы для визуализации автомобиля в Home Assistant.
 
 ## Автоматическая установка
 
-SVG файлы автоматически копируются в `/config/www/prizrak/` при установке интеграции.
+SVG файлы автоматически копируются в `/config/www/rak_car/` при установке интеграции.
 
 ## Файлы
 
@@ -36,16 +36,16 @@ SVG файлы автоматически копируются в `/config/www/p
 
 ```yaml
 - type: picture-elements
-  image: /local/prizrak/car-full.svg
+  image: /local/rak_car/car-full.svg
   elements:
     # Guard perimeter overlay
     - type: conditional
       conditions:
-        - entity: binary_sensor.prizrak_[ID]_guard
+        - entity: binary_sensor.rak_car_[ID]_guard
           state: "on"
       elements:
         - type: image
-          image: /local/prizrak/car-perimeter.svg
+          image: /local/rak_car/car-perimeter.svg
 ```
 
 ## Требования
@@ -58,7 +58,7 @@ SVG файлы автоматически копируются в `/config/www/p
 
 ## Кастомизация
 
-Вы можете редактировать SVG файлы в `/config/www/prizrak/` для изменения:
+Вы можете редактировать SVG файлы в `/config/www/rak_car/` для изменения:
 - Формы автомобиля
 - Цветов периметра охраны
 - Размеров элементов

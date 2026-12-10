@@ -1,4 +1,4 @@
-"""Button platform for Prizrak Monitoring."""
+"""Button platform for RAK Car Integration."""
 from __future__ import annotations
 
 import logging
@@ -11,7 +11,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN, BUTTON_TYPES
-from .coordinator import PrizrakDataUpdateCoordinator
+from .coordinator import RakCarDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -21,20 +21,20 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up Prizrak button based on a config entry."""
-    coordinator: PrizrakDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    """Set up RakCar button based on a config entry."""
+    coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     # Create buttons for each device
     entities = []
     for device_info in coordinator.client.devices:
         device_id = device_info['device_id']
 
-        device_name = device_info.get('name', f"Prizrak {device_id}") if device_info else f"Prizrak {device_id}"
+        device_name = device_info.get('name', f"RakCar {device_id}") if device_info else f"RakCar {device_id}"
         device_model = device_info.get('model', 'Unknown') if device_info else 'Unknown'
 
         for button_key, (name, command, icon) in BUTTON_TYPES.items():
             entities.append(
-                PrizrakButton(
+                RakCarButton(
                     coordinator,
                     device_id,
                     device_name,
@@ -49,12 +49,12 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class PrizrakButton(CoordinatorEntity, ButtonEntity):
-    """Representation of a Prizrak button."""
+class RakCarButton(CoordinatorEntity, ButtonEntity):
+    """Representation of a RakCar button."""
 
     def __init__(
         self,
-        coordinator: PrizrakDataUpdateCoordinator,
+        coordinator: RakCarDataUpdateCoordinator,
         device_id: int,
         device_name: str,
         device_model: str,
@@ -72,15 +72,15 @@ class PrizrakButton(CoordinatorEntity, ButtonEntity):
 
         # Entity name and ID
         self._attr_name = name  # Friendly name shown in UI
-        self._attr_unique_id = f"prizrak_{device_id}_{button_key}"
-        self.entity_id = f"button.prizrak_{device_id}_{button_key}"  # Force entity_id
+        self._attr_unique_id = f"rak_car_{device_id}_{button_key}"
+        self.entity_id = f"button.rak_car_{device_id}_{button_key}"  # Force entity_id
         self._attr_icon = icon
 
         # Device info for grouping
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Prizrak",
+            "manufacturer": "Vehicle telematics",
             "model": device_model,
             "suggested_area": "Garage",
         }
@@ -93,7 +93,7 @@ class PrizrakButton(CoordinatorEntity, ButtonEntity):
         if not self.coordinator.client.websocket:
             _LOGGER.error(f"Cannot send command {self._command}: WebSocket not connected")
             raise HomeAssistantError(
-                f"Cannot execute command: Not connected to Prizrak server. "
+                f"Cannot execute command: Not connected to RakCar server. "
                 f"Please check your internet connection and try again."
             )
 

@@ -1,4 +1,4 @@
-"""The Prizrak Monitoring integration."""
+"""The RAK Car Integration integration."""
 from __future__ import annotations
 
 import asyncio
@@ -11,9 +11,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-from .client import PrizrakClient
+from .client import RakCarClient
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
-from .coordinator import PrizrakDataUpdateCoordinator
+from .coordinator import RakCarDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,11 +25,11 @@ async def _setup_www_files(hass: HomeAssistant) -> None:
     try:
         # Source: integration's www directory
         integration_path = Path(__file__).parent
-        source_dir = integration_path / "www" / "prizrak"
+        source_dir = integration_path / "www" / "rak_car"
 
         # Destination: HA's www directory
         www_dir = Path(hass.config.path("www"))
-        dest_dir = www_dir / "prizrak"
+        dest_dir = www_dir / "rak_car"
 
         if not source_dir.exists():
             _LOGGER.debug("No www files found in integration directory")
@@ -41,9 +41,9 @@ async def _setup_www_files(hass: HomeAssistant) -> None:
                 # Fix permissions if directory already exists
                 try:
                     dest_dir.chmod(0o755)
-                    _LOGGER.debug("Fixed permissions for existing www/prizrak/ directory")
+                    _LOGGER.debug("Fixed permissions for existing www/rak_car/ directory")
                 except Exception as e:
-                    _LOGGER.warning(f"Could not fix permissions for www/prizrak/: {e}")
+                    _LOGGER.warning(f"Could not fix permissions for www/rak_car/: {e}")
             else:
                 # Create with proper permissions
                 dest_dir.mkdir(parents=True, exist_ok=True)
@@ -68,7 +68,7 @@ async def _setup_www_files(hass: HomeAssistant) -> None:
                     _LOGGER.warning(f"Failed to copy {file.name}: {e}")
 
         if copied_count > 0:
-            _LOGGER.info(f"Installed {copied_count} files to www/prizrak/")
+            _LOGGER.info(f"Installed {copied_count} files to www/rak_car/")
 
     except PermissionError:
         _LOGGER.error("Permission denied when copying SVG files. Check file permissions for /config/www/")
@@ -77,7 +77,7 @@ async def _setup_www_files(hass: HomeAssistant) -> None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Prizrak from a config entry."""
+    """Set up RakCar from a config entry."""
     # Copy SVG files on first setup
     await _setup_www_files(hass)
 
@@ -85,7 +85,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     password = entry.data[CONF_PASSWORD]
 
     # Create coordinator
-    coordinator = PrizrakDataUpdateCoordinator(hass, None)
+    coordinator = RakCarDataUpdateCoordinator(hass, None)
 
     # Create client with coordinator callback that schedules updates in HA event loop
     def state_update_callback(device_id: int, state: dict) -> None:
@@ -94,7 +94,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             coordinator.handle_device_update, device_id, state
         )
 
-    client = PrizrakClient(
+    client = RakCarClient(
         email,
         password,
         state_update_callback
@@ -136,7 +136,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def handle_reconnect(call):
         """Handle reconnect service call."""
         _LOGGER.info("Reconnect service called - forcing reconnection...")
-        coordinator: PrizrakDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+        coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
         # Close current WebSocket connection to trigger reconnect
         if coordinator.client.websocket:
@@ -158,7 +158,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     # Stop the client
-    coordinator: PrizrakDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
     coordinator.client.stop()
 
     # Cancel the background task

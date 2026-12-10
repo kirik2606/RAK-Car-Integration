@@ -1,0 +1,3 @@
+# Производительность
+
+Измерять monotonic time: WS record received → validated/merged → entity published → RAK HA delivery. Для команды: request accepted locally → socket send → completion → observed expected state (если применимо). Не смешивать ack и физическое исполнение; отсутствие подтверждения не повод для повторной отправки. Локальные цели в контролируемом стенде: p95 ≤100ms для критичных событий, ≤1s для обычных; фиксировать p99, max, missed transitions, queue depth, CPU, RSS, event rate, reconnect frequency. Не увеличивать облачный трафик ради локального ускорения. Утверждать реальные показатели только по измерениям. Сырые payload, GPS и секреты не сохранять.
