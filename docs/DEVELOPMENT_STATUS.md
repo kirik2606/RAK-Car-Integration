@@ -23,3 +23,7 @@ Only reviewed slow display fields use per-device 750 ms trailing publication; an
 ## Checkpoint 5 — safe live validation preparation
 
 Monotonic receipt time now drives freshness and UTC timestamps are retained only for display. Unknown observation age does not qualify as available. Commands are disabled by default at the client boundary in this development package; offline tests explicitly enable them for synthetic sockets. Added bounded redacted schema evidence and the owner-operated read-only validation procedure. No real account contacted. The release gate remains closed.
+
+## Checkpoint 6 — lifecycle laboratory
+
+Added a real HA Core config entry/registry lifecycle test with synthetic cloud client, two independent entries, reload preserving identity, and unload service/task cleanup. This does not constitute migration from a previous integration or a real provider test. The test is executed by the package workflow in a network-disabled container.
