@@ -94,7 +94,7 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
         """Return if entity is available."""
         # Device tracker is available if we have valid coordinates
         return (
-            self._device_id in self.coordinator.devices
+            self.coordinator.devices.get(self._device_id, {}).get("connection_state") == "Connected"
             and self.latitude is not None
             and self.longitude is not None
         )

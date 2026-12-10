@@ -10,9 +10,8 @@
   "integration_type": "hub",
   "iot_class": "cloud_push",
   "requirements": [
-    "websockets>=12.0"
+    "websockets>=14.0,<17.0"
   ],
   "version": "0.0.0",
-  "issue_tracker": "https://github.com/kirik2606/RAK-Car-Integration/issues",
-  "connectivity": "cloud"
+  "issue_tracker": "https://github.com/kirik2606/RAK-Car-Integration/issues"
 }

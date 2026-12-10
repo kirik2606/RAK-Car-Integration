@@ -1,8 +1,7 @@
 """RakCar monitoring client for Home Assistant."""
 import asyncio
-import websockets
 import json
-import requests
+from websockets.exceptions import ConnectionClosed
 import urllib.parse
 import logging
 from typing import Optional, Dict, Any, Callable
@@ -10,6 +9,10 @@ import time
 import hashlib
 import base64
 import random
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected
 
 from .protocol import RecordParser, ProtocolError
 from .state_model import merge_state
@@ -26,6 +29,7 @@ class RakCarClient:
         password: str,
         state_callback: Callable[[int, Dict[str, Any]], None],
         disconnect_callback: Callable[[], None] | None = None,
+        *, session=None, auth_failed_callback=None,
     ):
         """Initialize the client.
 
@@ -42,6 +46,18 @@ class RakCarClient:
         self._early_records = []
         self._session_discovered = False
         self._busy_devices = set()
+        self.http = CloudHTTP(session)
+        self._auth_failed_callback = auth_failed_callback or (lambda: None)
+        self._auth_lock = asyncio.Lock()
+        self.watch_invocation_id = None
+        self.watch_confirmed = False
+        self.field_observed_at = {}
+        self.received_events = 0
+        self.command_attempts = 0
+        self.command_completed = 0
+        self.command_unknown = 0
+        self.last_ack_seconds = None
+        self.reconnect_count = 0
 
         self.base_url = "https://monitoring.tecel.ru"
         self.passport_url = f"{self.base_url}/passport/api"
@@ -49,7 +65,7 @@ class RakCarClient:
 
         self.auth_token: Optional[str] = None
         self.connection_id: Optional[str] = None
-        self.websocket: Optional[websockets.WebSocketClientProtocol] = None
+        self.websocket = None
         self.running = False
         self.reconnect_attempts = 0
         self.max_reconnect_attempts = 999999
@@ -80,139 +96,66 @@ class RakCarClient:
         # Frontend web version (from passport.js?v=X.X.XXX)
         self.frontend_version: Optional[str] = None
 
-    def _fetch_app_version_sync(self) -> str:
-        """Fetch current app version from /passport/version_data API (synchronous)."""
-        try:
-            _LOGGER.info("Fetching app version from monitoring.tecel.ru...")
-            response = requests.get(f"{self.base_url}/passport/version_data", timeout=10)
-            if response.status_code != 200:
-                raise Exception(f"Failed to fetch version_data: {response.status_code}")
-
-            data = response.json()
-            version = data.get("app_version")
-            if not version:
-                raise Exception("app_version not found in version_data response")
-
-            _LOGGER.debug("Cloud operation detail omitted")
-            return version
-
-        except Exception as e:
-            _LOGGER.debug("Cloud operation detail omitted")
-            return "296.0.0.0"
-
-    def _get_fingerprint_token(self) -> str:
-        """Generate fingerprint token for vtoken."""
-        # Fetch version on first use
-        if not self.app_version:
-            self.app_version = self._fetch_app_version_sync()
-
+    def _get_fingerprint_token(self):
+        # Existing protocol fields; not a claim about a public supported API.
         data = {
             "VTokenKey": "x-vtoken",
             "FingerPrint": hashlib.md5("browser_fingerprint".encode()).hexdigest(),
             "UniqId": "mit9hov5mit9hov6mit9hov7mit9hov8",
             "AppVersion": self.app_version,
-            "Service": ""
+            "Service": "",
         }
         return base64.b64encode(json.dumps(data).encode()).decode()
 
-    def _authenticate_sync(self) -> bool:
-        """Synchronous authentication - internal use only."""
-        try:
-            _LOGGER.debug("Cloud operation detail omitted")
-
-            headers = {
-                'content-type': 'application/json',
-                'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                'x-vtoken': self._get_fingerprint_token()
-            }
-
-            # Step 1: CheckLogin
-            check_payload = {
-                "jsonrpc": "2.0",
-                "id": int(time.time() * 1000),
-                "method": "CheckLogin",
-                "params": {
-                    "login": self.login,
-                    "language_code": "EN"
-                }
-            }
-
-            response = requests.post(self.passport_url, json=check_payload, headers=headers, timeout=10)
-            if response.status_code != 200:
-                _LOGGER.debug("Cloud operation detail omitted")
-                return False
-
-            check_result = response.json()
-            _LOGGER.debug("Cloud operation detail omitted")
-
-            # Step 2: Authorization
-            auth_payload = {
-                "jsonrpc": "2.0",
-                "id": int(time.time() * 1000),
-                "method": "Authorization",
-                "params": {
-                    "login": self.login,
-                    "password": self.password,
-                    "forever": True,
-                    "language_code": "EN"
-                }
-            }
-
-            response = requests.post(self.passport_url, json=auth_payload, headers=headers, timeout=10)
-            if response.status_code != 200:
-                _LOGGER.debug("Cloud operation detail omitted")
-                return False
-
-            auth_result = response.json()
-            _LOGGER.debug("Cloud operation detail omitted")
-
-            # Check for x-atoken in response headers
-            x_atoken = response.headers.get('x-atoken') or response.headers.get('X-AToken')
-
-            if x_atoken:
-                _LOGGER.debug("Cloud operation detail omitted")
-                self.auth_token = x_atoken
-                self.last_auth_time = time.monotonic()
+    async def authenticate(self):
+        async with self._auth_lock:
+            if self.check_auth_validity():
                 return True
+            if not self.app_version:
+                data, _ = await self.http.request("GET", self.base_url + "/passport/version_data")
+                version = data.get("app_version")
+                if not isinstance(version, str) or not version or len(version) > 64:
+                    raise CloudError("Unknown application version")
+                self.app_version = version
+            headers = {
+                "content-type": "application/json",
+                "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "x-vtoken": self._get_fingerprint_token(),
+            }
+            def payload(method, params):
+                return {"jsonrpc": "2.0", "id": int(time.time() * 1000),
+                        "method": method, "params": params}
+            check = payload("CheckLogin", {"login": self.login, "language_code": "EN"})
+            auth = payload("Authorization", {"login": self.login, "password": self.password,
+                                              "forever": True, "language_code": "EN"})
+            try:
+                checked, _ = await self.http.request("POST", self.passport_url, headers=headers, json=check)
+                if checked.get("error"):
+                    self._auth_error(checked)
+                result, response_headers = await self.http.request(
+                    "POST", self.passport_url, headers=headers, json=auth
+                )
+            except TokenRejected as exc:
+                raise InvalidCredentials("Cloud authentication rejected") from exc
+            if result.get("error"):
+                self._auth_error(result)
+            body = result.get("result")
+            token = response_headers.get("x-atoken")
+            if not token and isinstance(body, dict):
+                token = body.get("atoken")
+            # A session ID is not a proven access token; do not guess.
+            if not isinstance(token, str) or not token or len(token) > 16384:
+                raise CloudError("Authentication response has no usable token")
+            self.auth_token = token
+            self.last_auth_time = time.monotonic()
+            return True
 
-            # Check if authorization was successful
-            if 'result' in auth_result:
-                result = auth_result['result']
-
-                # Check for atoken in result
-                if 'atoken' in result:
-                    self.auth_token = result['atoken']
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    self.last_auth_time = time.monotonic()
-                    return True
-
-                # Session created successfully
-                if 'session_id' in result:
-                    session_id = result['session_id']
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    self.auth_token = session_id
-                    self.last_auth_time = time.monotonic()
-                    _LOGGER.warning("Using session_id as Atoken (may not work)")
-                    return True
-                else:
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    return False
-            else:
-                _LOGGER.debug("Cloud operation detail omitted")
-                error = auth_result.get('error', {})
-                if error.get('message') == 'versionError':
-                    _LOGGER.warning("Version error detected, will re-fetch app version on next attempt")
-                    self.app_version = None
-                return False
-
-        except Exception as e:
-            _LOGGER.debug("Cloud operation detail omitted")
-            return False
-
-    async def authenticate(self) -> bool:
-        """Authenticate using login/password via passport API (async wrapper)."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._authenticate_sync)
+    def _auth_error(self, result):
+        error = result.get("error")
+        if isinstance(error, dict) and error.get("message") == "versionError":
+            self.app_version = None
+        # Unknown RPC error is not necessarily a bad password.
+        raise CloudError("Cloud authentication RPC failed")
 
     def check_auth_validity(self) -> bool:
         """Check if we need to re-authenticate."""
@@ -250,51 +193,19 @@ class RakCarClient:
             'x-signalr-user-agent': 'Microsoft SignalR/7.0'
         }
 
-    def _negotiate_connection_sync(self) -> Optional[str]:
-        """Synchronous connection negotiation - internal use only."""
-        negotiate_url = f"{self.base_url}/api/Control/negotiate?negotiateVersion=1"
+    async def negotiate_connection(self):
         try:
-            _LOGGER.info("Negotiating SignalR connection...")
-            response = requests.post(negotiate_url, headers=self._get_headers(), timeout=10)
-            if response.status_code == 200:
-                data = response.json()
-                _LOGGER.debug("Cloud operation detail omitted")
-                connection_token = data.get('connectionToken')
-                _LOGGER.debug("Cloud operation detail omitted")
-                return connection_token
-            else:
-                _LOGGER.debug("Cloud operation detail omitted")
-                return None
-        except Exception as e:
-            _LOGGER.debug("Cloud operation detail omitted")
-            return None
-
-    async def negotiate_connection(self) -> Optional[str]:
-        """Negotiate SignalR connection (async wrapper)."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._negotiate_connection_sync)
-
-    async def delete_connection(self, connection_id: str):
-        """Delete an existing connection on the server."""
-        try:
-            delete_url = f"{self.base_url}/api/Control?id={connection_id}"
-            _LOGGER.debug("Cloud operation detail omitted")
-
-            loop = asyncio.get_event_loop()
-            response = await loop.run_in_executor(
-                None,
-                lambda: requests.delete(delete_url, headers=self._get_headers(), timeout=5)
+            data, _ = await self.http.request(
+                "POST", self.base_url + "/api/Control/negotiate?negotiateVersion=1",
+                headers=self._get_headers(),
             )
-
-            if response.status_code in [200, 204, 404]:
-                _LOGGER.debug("Cloud operation detail omitted")
-                return True
-            else:
-                _LOGGER.debug("Cloud operation detail omitted")
-                return False
-        except Exception as e:
-            _LOGGER.debug("Cloud operation detail omitted")
-            return False
+        except TokenRejected:
+            self.auth_token = None
+            raise
+        token = data.get("connectionToken")
+        if not isinstance(token, str) or not token or len(token) > 16384:
+            raise CloudError("Invalid connection negotiation")
+        return token
 
     def _cleanup_pending_invocations(self):
         """Cancel all pending invocations (called on disconnect/reconnect)."""
@@ -308,65 +219,22 @@ class RakCarClient:
                     })
             self.pending_invocations.clear()
 
-    async def connect_websocket(self) -> bool:
-        # Cleanup any pending commands from previous connection
+    async def connect_websocket(self):
         self._cleanup_pending_invocations()
-
-        if not self.connection_id:
-            self.connection_id = await self.negotiate_connection()
-            if not self.connection_id:
-                return False
-
-        auth_payload = json.dumps(self._create_auth_payload())
-        encoded_auth = urllib.parse.quote(auth_payload)
-        ws_url = f"{self.ws_url}/api/Control?id={self.connection_id}&access_token={encoded_auth}"
-
-        ws_headers = {'Origin': 'https://monitoring.tecel.ru'}
-
+        self.connection_id = await self.negotiate_connection()
+        params = urllib.parse.urlencode({
+            "id": self.connection_id,
+            "access_token": json.dumps(self._create_auth_payload()),
+        })
         try:
-            _LOGGER.info("Connecting to WebSocket...")
-            self.websocket = await websockets.connect(ws_url, additional_headers=ws_headers, compression=None)
-            _LOGGER.info("WebSocket connected!")
-            return True
-        except Exception as e:
-            # Check for status code in both old and new websockets exception formats
-            status_code = None
-            if hasattr(e, "status_code"):
-                # Old format: InvalidStatusCode with direct status_code attribute
-                status_code = e.status_code
-            elif hasattr(e, "response") and hasattr(e.response, "status_code"):
-                # New format: InvalidStatus with response.status_code attribute
-                status_code = e.response.status_code
-
-            if status_code:
-                _LOGGER.debug("Cloud operation detail omitted")
-                if status_code == 404:
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    self.connection_id = None
-                elif status_code == 401:
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    self.auth_token = None
-                elif status_code == 409:
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    # Try to delete the existing connection
-                    old_conn_id = self.connection_id
-                    # Run delete in a new task to avoid blocking the reconnect loop
-                    await self.delete_connection(old_conn_id)
-                    # Force new negotiation immediately
-                    self.connection_id = None
-                elif status_code >= 500:
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    self.connection_id = None
-                else:
-                    _LOGGER.debug("Cloud operation detail omitted")
-                    self.connection_id = None
-            else:
-                # Not an HTTP status error, log as a generic WebSocket error
-                _LOGGER.debug("Cloud operation detail omitted")
-                # Reset connection_id for any connection error to force fresh negotiation
-                self.connection_id = None
-
-            return False
+            self.websocket = await self.http.connect(
+                self.ws_url + "/api/Control?" + params, self.base_url
+            )
+        except TokenRejected:
+            self.auth_token = None
+            raise
+        # Do not delete a server-side connection on conflict without proving ownership.
+        return True
 
     async def send_handshake(self):
         handshake = {"protocol": "json", "version": 1}
@@ -386,7 +254,7 @@ class RakCarClient:
                             return False
                         self._early_records = records[1:]
                         return True
-        except (TimeoutError, ProtocolError, websockets.exceptions.ConnectionClosed):
+        except (TimeoutError, ProtocolError, CloudError, ConnectionClosed):
             return False
 
     async def send_ping(self):
@@ -408,9 +276,10 @@ class RakCarClient:
 
     async def watch_devices(self, device_ids):
         self.invocation_counter += 1
+        self.watch_invocation_id = str(self.invocation_counter)
         request = {
             "type": 1,
-            "invocationId": str(self.invocation_counter),
+            "invocationId": self.watch_invocation_id,
             "target": "WatchDevice",
             "arguments": [{"device_ids": device_ids}]
         }
@@ -418,8 +287,12 @@ class RakCarClient:
         _LOGGER.debug("Cloud operation detail omitted")
 
     def command_available(self, device_id, command):
-        # Capability schema remains unverified. Keep the four-command allowlist.
+        # Recognize only an explicit flat string allowlist until evidence supports other schemas.
+        capabilities = next((d.get("possible_commands") for d in self.devices
+                             if d["device_id"] == device_id), None)
         return (command in {"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"}
+                and isinstance(capabilities, list) and all(isinstance(v, str) for v in capabilities)
+                and command in capabilities and self.watch_confirmed
                 and self._session_discovered and self.websocket is not None
                 and self.device_states.get(device_id, {}).get("connection_state") == "Connected"
                 and device_id not in self._busy_devices)
@@ -429,6 +302,9 @@ class RakCarClient:
         if not self.command_available(device_id, command):
             return False
         self._busy_devices.add(device_id)
+        self.command_attempts += 1
+        started = time.monotonic()
+        completed = False
         self.invocation_counter += 1
         invocation_id = str(self.invocation_counter)
         request = {"type": 1, "invocationId": invocation_id, "target": command,
@@ -439,14 +315,20 @@ class RakCarClient:
             async with asyncio.timeout(timeout):
                 await self.websocket.send(json.dumps(request) + "\x1e")
                 result = await future
-                return result.get("success") is True
-        except (TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                completed = result.get("success") is True
+                self.last_ack_seconds = time.monotonic() - started
+                return completed
+        except (TimeoutError, OSError, CloudError, ConnectionClosed):
             return False
         finally:
             self.pending_invocations.pop(invocation_id, None)
             if not future.done():
                 future.cancel()
             self._busy_devices.discard(device_id)
+            if completed:
+                self.command_completed += 1
+            else:
+                self.command_unknown += 1
 
     def handle_event_object(self, arguments):
         if not isinstance(arguments, list) or not arguments or not isinstance(arguments[0], dict):
@@ -458,8 +340,25 @@ class RakCarClient:
                 or device_id not in {d["device_id"] for d in self.devices}):
             return
         self.last_event_time = time.monotonic()
-        snapshot = merge_state(self.device_states.get(device_id, {}), patch)
+        previous = self.device_states.get(device_id, {})
+        observed = self.field_observed_at.setdefault(device_id, {})
+        # A reported disconnect invalidates the previously accumulated snapshot.
+        if "connection_state" in patch and patch["connection_state"] != "Connected":
+            previous = {}
+            observed.clear()
+        now = datetime.now(timezone.utc)
+        for key, value in patch.items():
+            if isinstance(value, dict):
+                for sub in value:
+                    observed[f"{key}.{sub}"] = now
+            else:
+                for old in list(observed):
+                    if old.startswith(key + "."):
+                        del observed[old]
+                observed[key] = now
+        snapshot = merge_state(previous, patch)
         self.device_states[device_id] = snapshot
+        self.received_events += 1
         self._state_callback(device_id, snapshot)
 
     async def _handle_record(self, data):
@@ -484,6 +383,13 @@ class RakCarClient:
         future = self.pending_invocations.get(invocation_id)
         if future is not None and not future.done():
             future.set_result({"success": not failed})
+        if invocation_id == self.watch_invocation_id:
+            self.watch_invocation_id = None
+            if failed:
+                raise ProtocolError("Watch subscription rejected")
+            self.watch_confirmed = True
+            self.devices_ready.set()
+            return
         if invocation_id != self.get_devices_invocation_id:
             return
         self.get_devices_invocation_id = None
@@ -497,9 +403,11 @@ class RakCarClient:
         self.devices = devices
         if devices:
             await self.watch_devices([d["device_id"] for d in devices])
-        # Watch completion semantics need confirmation from a redacted fixture.
         self._session_discovered = True
-        self.devices_ready.set()
+        if not devices:
+            self.watch_confirmed = True
+            self.devices_ready.set()
+        # A valid EventObject can be received before the subscription completion.
 
     async def receive_messages(self):
         for record in self._early_records:
@@ -522,7 +430,7 @@ class RakCarClient:
             now = time.monotonic()
             if now - self.last_message_time > self.message_timeout:
                 raise TimeoutError("Cloud transport silent")
-            if not self._session_discovered and now - started > 30:
+            if not self.watch_confirmed and now - started > 30:
                 raise TimeoutError("Discovery incomplete")
             # A quiet parked vehicle is not evidence of a broken socket.
 
@@ -550,8 +458,11 @@ class RakCarClient:
 
     async def _disconnect(self):
         self._session_discovered = False
+        self.watch_confirmed = False
+        self.watch_invocation_id = None
         self.get_devices_invocation_id = None
         self.device_states = {}
+        self.field_observed_at = {}
         self._cleanup_pending_invocations()
         websocket, self.websocket = self.websocket, None
         self.connection_id = None
@@ -561,7 +472,7 @@ class RakCarClient:
             if websocket is not None:
                 try:
                     await asyncio.wait_for(websocket.close(), 5)
-                except (TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                except (TimeoutError, OSError, CloudError, ConnectionClosed):
                     pass
 
     async def run(self):
@@ -570,9 +481,16 @@ class RakCarClient:
         try:
             while self.running:
                 started = time.monotonic()
+                retry_after = 0
                 try:
                     if self.check_auth_validity() or await self.authenticate():
                         await self._run_session()
+                except InvalidCredentials:
+                    self._auth_failed_callback()
+                    break
+                except CloudError as exc:
+                    retry_after = exc.retry_after
+                    _LOGGER.warning("Cloud session ended (%s)", type(exc).__name__)
                 except Exception as exc:
                     _LOGGER.warning("Cloud session ended (%s)", type(exc).__name__)
                 finally:
@@ -582,7 +500,8 @@ class RakCarClient:
                     break
                 self.reconnect_attempts = 0 if stable else self.reconnect_attempts + 1
                 delay = min(60, self.reconnect_delay * 2 ** min(self.reconnect_attempts, 4))
-                await asyncio.sleep(random.uniform(delay * 0.8, delay))
+                self.reconnect_count += 1
+                await asyncio.sleep(max(retry_after, random.uniform(delay * 0.8, delay)))
         finally:
             self.running = False
 

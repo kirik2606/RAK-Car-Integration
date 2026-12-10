@@ -10,7 +10,9 @@ from pathlib import Path
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, ConfigEntryAuthFailed
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from .http_transport import CloudError, InvalidCredentials
 
 from .client import RakCarClient
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
@@ -98,7 +100,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         password,
         state_update_callback,
         coordinator.handle_disconnect,
+        session=async_get_clientsession(hass),
+        auth_failed_callback=lambda: entry.async_start_reauth(hass),
     )
+    try:
+        await client.authenticate()
+    except InvalidCredentials:
+        raise ConfigEntryAuthFailed("Cloud authentication rejected") from None
+    except CloudError:
+        raise ConfigEntryNotReady("Cloud authentication unavailable") from None
 
     # Store client in coordinator
     coordinator.client = client
@@ -126,43 +136,39 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("Waiting for devices to be ready...")
         await asyncio.wait_for(client.devices_ready.wait(), timeout=90.0)
         _LOGGER.info("Devices are ready, setting up platforms")
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
         client.stop()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         hass.data[DOMAIN].pop(entry.entry_id, None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_task", None)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         raise ConfigEntryNotReady("Cloud device discovery timed out") from None
 
     # Setup platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    # Register reconnect service
-    async def handle_reconnect(call):
-        """Handle reconnect service call."""
-        _LOGGER.info("Reconnect service called - forcing reconnection...")
-        coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
-
-        # Close current WebSocket connection to trigger reconnect
-        if coordinator.client.websocket:
-            try:
-                await coordinator.client.websocket.close()
-                _LOGGER.info("WebSocket closed, will reconnect automatically")
-            except Exception as e:
-                _LOGGER.error("Cloud reconnect failed (%s)", type(e).__name__)
-
-        # Reset connection_id to force new negotiation
-        coordinator.client.connection_id = None
-        _LOGGER.info("Connection ID reset for clean reconnection")
-
-    hass.services.async_register(DOMAIN, "reconnect", handle_reconnect)
+    # Reconnect is registered once; each loaded entry owns its client.
+    if not hass.services.has_service(DOMAIN, "reconnect"):
+        async def handle_reconnect(call):
+            for configured in hass.config_entries.async_entries(DOMAIN):
+                current = hass.data[DOMAIN].get(configured.entry_id)
+                if current is not None and current.client.websocket is not None:
+                    try:
+                        await current.client.websocket.close()
+                    except Exception:
+                        _LOGGER.warning("Cloud reconnect request failed")
+        hass.services.async_register(DOMAIN, "reconnect", handle_reconnect)
 
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
-    # Stop the client
+    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not unload_ok:
+        return False
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
     coordinator.client.stop()
 
@@ -175,14 +181,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except asyncio.CancelledError:
             pass
 
-    # Unload platforms
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-
-    if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
-        hass.data[DOMAIN].pop(f"{entry.entry_id}_task", None)
-
-        # Unregister service
+    hass.data[DOMAIN].pop(entry.entry_id)
+    hass.data[DOMAIN].pop(f"{entry.entry_id}_task", None)
+    if not hass.data[DOMAIN]:
         hass.services.async_remove(DOMAIN, "reconnect")
-
-    return unload_ok
+    return True

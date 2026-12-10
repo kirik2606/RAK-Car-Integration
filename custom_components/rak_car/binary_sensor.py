@@ -92,6 +92,14 @@ class RakCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
         return binary_value(self._state_key, nested_value(state, self._state_key))
 
     @property
+    def extra_state_attributes(self):
+        observed = self.coordinator.client.field_observed_at.get(self._device_id, {}).get(self._state_key)
+        return {"field_observed_at": observed.isoformat() if observed else None,
+                "vehicle_measured_at": None, "quality": "unverified"}
+
+    @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self._device_id in self.coordinator.devices
+        state = self.coordinator.devices.get(self._device_id)
+        return state is not None and (self._state_key in {"connection_state", "last_update", "last_device_exchange_time"}
+                                      or state.get("connection_state") == "Connected")
