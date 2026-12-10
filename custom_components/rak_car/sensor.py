@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, SENSOR_TYPES
+from .state_model import number_value
 from .coordinator import RakCarDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -103,7 +104,7 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
         self._attr_name = name  # Friendly name shown in UI
         self._attr_unique_id = f"rak_car_{device_id}_{sensor_key}"
         self.entity_id = f"sensor.rak_car_{device_id}_{sensor_key}"  # Force entity_id
-        self._attr_unit_of_measurement = unit
+        self._attr_native_unit_of_measurement = unit
         self._attr_device_class = device_class
         self._attr_icon = icon
         self._attr_state_class = state_class
@@ -121,7 +122,16 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
     def native_value(self) -> Any:
         """Return the state of the sensor."""
         device_state = self.coordinator.devices.get(self._device_id, {})
-        return get_nested_value(device_state, self._state_key)
+        value = get_nested_value(device_state, self._state_key)
+        if self._attr_native_unit_of_measurement is not None or self._attr_state_class is not None:
+            bounds = {
+                "geo.lat": (-90, 90), "geo.lon": (-180, 180),
+                "speed": (0, None), "rpm": (0, None),
+                "fuel_level": (0, None), "accum_voltage": (0, None),
+                "gsm_level": (0, 100),
+            }
+            return number_value(value, *bounds.get(self._state_key, (None, None)))
+        return value
 
     @property
     def available(self) -> bool:

@@ -10,6 +10,7 @@ from pathlib import Path
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .client import RakCarClient
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
@@ -90,14 +91,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Create client with coordinator callback that schedules updates in HA event loop
     def state_update_callback(device_id: int, state: dict) -> None:
         """Schedule state update in HA event loop."""
-        hass.loop.call_soon_threadsafe(
-            coordinator.handle_device_update, device_id, state
-        )
+        coordinator.handle_device_update(device_id, state)
 
     client = RakCarClient(
         email,
         password,
-        state_update_callback
+        state_update_callback,
+        coordinator.handle_disconnect,
     )
 
     # Store client in coordinator
@@ -113,7 +113,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         try:
             await client.run()
         except Exception as e:
-            _LOGGER.error(f"Client error: {e}")
+            _LOGGER.error("Cloud client stopped (%s)", type(e).__name__)
 
     # Create background task
     task = hass.async_create_task(start_client_task())
@@ -127,7 +127,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await asyncio.wait_for(client.devices_ready.wait(), timeout=90.0)
         _LOGGER.info("Devices are ready, setting up platforms")
     except asyncio.TimeoutError:
-        _LOGGER.error("Timeout waiting for devices, setting up platforms anyway")
+        client.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        hass.data[DOMAIN].pop(f"{entry.entry_id}_task", None)
+        raise ConfigEntryNotReady("Cloud device discovery timed out") from None
 
     # Setup platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -144,7 +149,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 await coordinator.client.websocket.close()
                 _LOGGER.info("WebSocket closed, will reconnect automatically")
             except Exception as e:
-                _LOGGER.error(f"Error closing WebSocket: {e}")
+                _LOGGER.error("Cloud reconnect failed (%s)", type(e).__name__)
 
         # Reset connection_id to force new negotiation
         coordinator.client.connection_id = None

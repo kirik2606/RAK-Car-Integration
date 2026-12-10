@@ -9,6 +9,10 @@ from typing import Optional, Dict, Any, Callable
 import time
 import hashlib
 import base64
+import random
+
+from .protocol import RecordParser, ProtocolError
+from .state_model import merge_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -20,7 +24,8 @@ class RakCarClient:
         self,
         email: str,
         password: str,
-        state_callback: Callable[[int, Dict[str, Any]], None]
+        state_callback: Callable[[int, Dict[str, Any]], None],
+        disconnect_callback: Callable[[], None] | None = None,
     ):
         """Initialize the client.
 
@@ -32,6 +37,11 @@ class RakCarClient:
         self.login = email
         self.password = password
         self._state_callback = state_callback
+        self._disconnect_callback = disconnect_callback or (lambda: None)
+        self._parser = RecordParser()
+        self._early_records = []
+        self._session_discovered = False
+        self._busy_devices = set()
 
         self.base_url = "https://monitoring.tecel.ru"
         self.passport_url = f"{self.base_url}/passport/api"
@@ -52,7 +62,7 @@ class RakCarClient:
         self.last_message_time = 0
         self.last_event_time = 0
         self.message_timeout = 60
-        self.event_timeout = 120  # Если нет EventObject 2 минуты - переподключение
+
         self.ping_interval = 15
         self.last_ping_time = 0
 
@@ -83,11 +93,11 @@ class RakCarClient:
             if not version:
                 raise Exception("app_version not found in version_data response")
 
-            _LOGGER.info(f"Detected app version: {version}")
+            _LOGGER.debug("Cloud operation detail omitted")
             return version
 
         except Exception as e:
-            _LOGGER.warning(f"Failed to fetch app version: {e}, using fallback 296.0.0.0")
+            _LOGGER.debug("Cloud operation detail omitted")
             return "296.0.0.0"
 
     def _get_fingerprint_token(self) -> str:
@@ -108,7 +118,7 @@ class RakCarClient:
     def _authenticate_sync(self) -> bool:
         """Synchronous authentication - internal use only."""
         try:
-            _LOGGER.info(f"Authenticating user: {self.login}")
+            _LOGGER.debug("Cloud operation detail omitted")
 
             headers = {
                 'content-type': 'application/json',
@@ -129,11 +139,11 @@ class RakCarClient:
 
             response = requests.post(self.passport_url, json=check_payload, headers=headers, timeout=10)
             if response.status_code != 200:
-                _LOGGER.error(f"CheckLogin failed: {response.status_code}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 return False
 
             check_result = response.json()
-            _LOGGER.debug(f"CheckLogin result: {check_result}")
+            _LOGGER.debug("Cloud operation detail omitted")
 
             # Step 2: Authorization
             auth_payload = {
@@ -150,19 +160,19 @@ class RakCarClient:
 
             response = requests.post(self.passport_url, json=auth_payload, headers=headers, timeout=10)
             if response.status_code != 200:
-                _LOGGER.error(f"Authorization failed: {response.status_code}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 return False
 
             auth_result = response.json()
-            _LOGGER.debug(f"Auth response: {auth_result}")
+            _LOGGER.debug("Cloud operation detail omitted")
 
             # Check for x-atoken in response headers
             x_atoken = response.headers.get('x-atoken') or response.headers.get('X-AToken')
 
             if x_atoken:
-                _LOGGER.info(f"Got Atoken from headers")
+                _LOGGER.debug("Cloud operation detail omitted")
                 self.auth_token = x_atoken
-                self.last_auth_time = time.time()
+                self.last_auth_time = time.monotonic()
                 return True
 
             # Check if authorization was successful
@@ -172,23 +182,23 @@ class RakCarClient:
                 # Check for atoken in result
                 if 'atoken' in result:
                     self.auth_token = result['atoken']
-                    _LOGGER.info(f"Got Atoken from result")
-                    self.last_auth_time = time.time()
+                    _LOGGER.debug("Cloud operation detail omitted")
+                    self.last_auth_time = time.monotonic()
                     return True
 
                 # Session created successfully
                 if 'session_id' in result:
                     session_id = result['session_id']
-                    _LOGGER.info(f"Session created: {session_id}")
+                    _LOGGER.debug("Cloud operation detail omitted")
                     self.auth_token = session_id
-                    self.last_auth_time = time.time()
+                    self.last_auth_time = time.monotonic()
                     _LOGGER.warning("Using session_id as Atoken (may not work)")
                     return True
                 else:
-                    _LOGGER.error(f"No session_id or atoken in response: {result}")
+                    _LOGGER.debug("Cloud operation detail omitted")
                     return False
             else:
-                _LOGGER.error(f"No result in response: {auth_result}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 error = auth_result.get('error', {})
                 if error.get('message') == 'versionError':
                     _LOGGER.warning("Version error detected, will re-fetch app version on next attempt")
@@ -196,7 +206,7 @@ class RakCarClient:
                 return False
 
         except Exception as e:
-            _LOGGER.error(f"Authentication error: {e}")
+            _LOGGER.debug("Cloud operation detail omitted")
             return False
 
     async def authenticate(self) -> bool:
@@ -209,9 +219,9 @@ class RakCarClient:
         if not self.auth_token:
             return False
 
-        hours_since_auth = (time.time() - self.last_auth_time) / 3600
+        hours_since_auth = (time.monotonic() - self.last_auth_time) / 3600
         if hours_since_auth > self.auth_validity_hours:
-            _LOGGER.info(f"Token expired ({hours_since_auth:.1f}h), re-authenticating...")
+            _LOGGER.debug("Cloud operation detail omitted")
             return False
 
         return True
@@ -248,15 +258,15 @@ class RakCarClient:
             response = requests.post(negotiate_url, headers=self._get_headers(), timeout=10)
             if response.status_code == 200:
                 data = response.json()
-                _LOGGER.debug(f"Negotiate response: {data}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 connection_token = data.get('connectionToken')
-                _LOGGER.info(f"Connection negotiated successfully")
+                _LOGGER.debug("Cloud operation detail omitted")
                 return connection_token
             else:
-                _LOGGER.error(f"Negotiate failed: {response.status_code}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 return None
         except Exception as e:
-            _LOGGER.error(f"Negotiation error: {e}")
+            _LOGGER.debug("Cloud operation detail omitted")
             return None
 
     async def negotiate_connection(self) -> Optional[str]:
@@ -268,7 +278,7 @@ class RakCarClient:
         """Delete an existing connection on the server."""
         try:
             delete_url = f"{self.base_url}/api/Control?id={connection_id}"
-            _LOGGER.info(f"Attempting to delete existing connection...")
+            _LOGGER.debug("Cloud operation detail omitted")
 
             loop = asyncio.get_event_loop()
             response = await loop.run_in_executor(
@@ -277,19 +287,19 @@ class RakCarClient:
             )
 
             if response.status_code in [200, 204, 404]:
-                _LOGGER.info(f"Existing connection deleted or already gone (HTTP {response.status_code})")
+                _LOGGER.debug("Cloud operation detail omitted")
                 return True
             else:
-                _LOGGER.warning(f"Delete connection returned HTTP {response.status_code}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 return False
         except Exception as e:
-            _LOGGER.warning(f"Failed to delete connection: {e}")
+            _LOGGER.debug("Cloud operation detail omitted")
             return False
 
     def _cleanup_pending_invocations(self):
         """Cancel all pending invocations (called on disconnect/reconnect)."""
         if self.pending_invocations:
-            _LOGGER.warning(f"Cleaning up {len(self.pending_invocations)} pending invocations")
+            _LOGGER.debug("Cloud operation detail omitted")
             for invocation_id, future in self.pending_invocations.items():
                 if not future.done():
                     future.set_result({
@@ -317,7 +327,6 @@ class RakCarClient:
             _LOGGER.info("Connecting to WebSocket...")
             self.websocket = await websockets.connect(ws_url, additional_headers=ws_headers, compression=None)
             _LOGGER.info("WebSocket connected!")
-            self.reconnect_attempts = 0
             return True
         except Exception as e:
             # Check for status code in both old and new websockets exception formats
@@ -330,32 +339,30 @@ class RakCarClient:
                 status_code = e.response.status_code
 
             if status_code:
-                _LOGGER.error(f"WebSocket rejected: HTTP {status_code}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 if status_code == 404:
-                    _LOGGER.warning(f"HTTP 404 - connection_id invalid, forcing re-negotiation...")
+                    _LOGGER.debug("Cloud operation detail omitted")
                     self.connection_id = None
-                    self.auth_token = None
                 elif status_code == 401:
-                    _LOGGER.warning(f"HTTP 401 - auth failed, forcing re-authentication...")
+                    _LOGGER.debug("Cloud operation detail omitted")
                     self.auth_token = None
                 elif status_code == 409:
-                    _LOGGER.warning(f"HTTP 409 - connection exists, deleting old connection...")
+                    _LOGGER.debug("Cloud operation detail omitted")
                     # Try to delete the existing connection
                     old_conn_id = self.connection_id
                     # Run delete in a new task to avoid blocking the reconnect loop
-                    asyncio.create_task(self.delete_connection(old_conn_id))
+                    await self.delete_connection(old_conn_id)
                     # Force new negotiation immediately
                     self.connection_id = None
-                    await asyncio.sleep(2)  # Give server time to process delete
                 elif status_code >= 500:
-                    _LOGGER.warning(f"HTTP {status_code} - server error, will retry...")
+                    _LOGGER.debug("Cloud operation detail omitted")
                     self.connection_id = None
                 else:
-                    _LOGGER.error(f"Unhandled HTTP code: {status_code}")
+                    _LOGGER.debug("Cloud operation detail omitted")
                     self.connection_id = None
             else:
                 # Not an HTTP status error, log as a generic WebSocket error
-                _LOGGER.error(f"WebSocket error: {type(e).__name__}: {e}")
+                _LOGGER.debug("Cloud operation detail omitted")
                 # Reset connection_id for any connection error to force fresh negotiation
                 self.connection_id = None
 
@@ -367,36 +374,19 @@ class RakCarClient:
         _LOGGER.info("Handshake sent")
 
     async def receive_handshake_response(self) -> bool:
-        """Read and verify SignalR handshake response from server."""
+        """Read a handshake and preserve any following records."""
+        self._parser = RecordParser()
+        self._early_records = []
         try:
-            response = await asyncio.wait_for(self.websocket.recv(), timeout=10.0)
-            if isinstance(response, bytes):
-                response = response.decode('utf-8')
-
-            # Response may contain multiple \x1e-separated messages
-            for part in response.split('\x1e'):
-                part = part.strip()
-                if not part:
-                    continue
-                try:
-                    data = json.loads(part)
-                    if data.get('error'):
-                        _LOGGER.error(f"SignalR handshake rejected by server: {data['error']}")
-                        return False
-                except json.JSONDecodeError:
-                    pass
-
-            _LOGGER.info("Handshake response OK")
-            return True
-
-        except asyncio.TimeoutError:
-            _LOGGER.error("Timeout waiting for handshake response from server")
-            return False
-        except websockets.exceptions.ConnectionClosed as e:
-            _LOGGER.error(f"Connection closed before handshake response: {e}")
-            return False
-        except Exception as e:
-            _LOGGER.error(f"Error reading handshake response: {e}")
+            async with asyncio.timeout(10):
+                while True:
+                    records = self._parser.feed(await self.websocket.recv())
+                    if records:
+                        if records[0] != {}:
+                            return False
+                        self._early_records = records[1:]
+                        return True
+        except (TimeoutError, ProtocolError, websockets.exceptions.ConnectionClosed):
             return False
 
     async def send_ping(self):
@@ -414,7 +404,7 @@ class RakCarClient:
             "arguments": [{"registrations": True, "custom_fields": True, "possible_commands": True}]
         }
         await self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e')
-        _LOGGER.info(f"GetDevices request sent (invocationId={self.get_devices_invocation_id})")
+        _LOGGER.debug("Cloud operation detail omitted")
 
     async def watch_devices(self, device_ids):
         self.invocation_counter += 1
@@ -424,346 +414,174 @@ class RakCarClient:
             "target": "WatchDevice",
             "arguments": [{"device_ids": device_ids}]
         }
-        await self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e')
-        _LOGGER.info(f"Subscribed to devices: {device_ids}")
+        await asyncio.wait_for(self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'), 5)
+        _LOGGER.debug("Cloud operation detail omitted")
 
-    async def send_command(self, device_id: int, command: str, timeout: float = 10.0):
-        """Send command to device via WebSocket and wait for response.
+    def command_available(self, device_id, command):
+        # Capability schema remains unverified. Keep the four-command allowlist.
+        return (command in {"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"}
+                and self._session_discovered and self.websocket is not None
+                and self.device_states.get(device_id, {}).get("connection_state") == "Connected"
+                and device_id not in self._busy_devices)
 
-        Args:
-            device_id: Device ID to send command to
-            command: Command name (GuardOn, GuardOff, AutolaunchOn, AutolaunchOff)
-            timeout: Maximum time to wait for response (default 10s)
-
-        Returns:
-            True if command was sent and server confirmed success
-            False if command failed or timed out
-        """
-        if not self.websocket:
-            _LOGGER.error("WebSocket not connected")
+    async def send_command(self, device_id, command, timeout=9.0):
+        """One bounded attempt; completion is not physical confirmation."""
+        if not self.command_available(device_id, command):
             return False
-
+        self._busy_devices.add(device_id)
         self.invocation_counter += 1
         invocation_id = str(self.invocation_counter)
-
-        request = {
-            "type": 1,
-            "invocationId": invocation_id,
-            "target": command,
-            "arguments": [{"device_id": device_id}]
-        }
-
-        # Create Future for waiting response
-        future = asyncio.Future()
+        request = {"type": 1, "invocationId": invocation_id, "target": command,
+                   "arguments": [{"device_id": device_id}]}
+        future = asyncio.get_running_loop().create_future()
         self.pending_invocations[invocation_id] = future
-
         try:
-            # Send command with timeout
-            await asyncio.wait_for(
-                self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'),
-                timeout=5.0
-            )
-            _LOGGER.info(f"Sent command {command} to device {device_id} (invocationId={invocation_id})")
-
-            # Wait for server response
-            result = await asyncio.wait_for(future, timeout=timeout)
-
-            if result.get("success", False):
-                _LOGGER.info(f"Command {command} confirmed successful by server (invocationId={invocation_id})")
-                return True
-            else:
-                error_msg = result.get("error", "Unknown error")
-                _LOGGER.error(f"Command {command} failed: {error_msg} (invocationId={invocation_id})")
-                return False
-
-        except asyncio.TimeoutError:
-            _LOGGER.error(f"Command {command} timeout - no response from server (invocationId={invocation_id})")
-            return False
-        except Exception as e:
-            _LOGGER.error(f"Failed to send command {command}: {e} (invocationId={invocation_id})")
+            async with asyncio.timeout(timeout):
+                await self.websocket.send(json.dumps(request) + "\x1e")
+                result = await future
+                return result.get("success") is True
+        except (TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
             return False
         finally:
-            # Cleanup pending invocation
             self.pending_invocations.pop(invocation_id, None)
+            if not future.done():
+                future.cancel()
+            self._busy_devices.discard(device_id)
 
     def handle_event_object(self, arguments):
-        """Handle EventObject - device state updates."""
-        if not arguments:
+        if not isinstance(arguments, list) or not arguments or not isinstance(arguments[0], dict):
             return
+        event = arguments[0]
+        device_id, patch = event.get("device_id"), event.get("device_state")
+        if (type(device_id) is not int or not isinstance(patch, dict) or not patch
+                or device_id not in {d["device_id"] for d in self.devices}):
+            return
+        self.last_event_time = time.monotonic()
+        snapshot = merge_state(self.device_states.get(device_id, {}), patch)
+        self.device_states[device_id] = snapshot
+        self._state_callback(device_id, snapshot)
 
-        # Update timestamp of last EventObject
-        self.last_event_time = time.time()
-
-        event_data = arguments[0]
-        device_id = event_data.get('device_id')
-        device_state = event_data.get('device_state', {})
-
-        if device_id:
-            if device_id not in self.device_states:
-                self.device_states[device_id] = {}
-
-            self.device_states[device_id].update(device_state)
-
-            # Call Home Assistant callback
-            try:
-                self._state_callback(device_id, device_state)
-            except Exception as e:
-                _LOGGER.error(f"Error in state callback: {e}")
-
-            # Log important info
-            serial = device_state.get('serial_no', 'Unknown')
-            conn_state = device_state.get('connection_state')
-
-            _LOGGER.info(f"Device Update [{device_id}] {serial}")
-
-            if conn_state:
-                _LOGGER.info(f"  Connection: {conn_state}")
-
-            # Security status
-            guard = device_state.get('guard')
-            alarm = device_state.get('alarm')
-            if guard:
-                _LOGGER.info(f"  Guard: {guard}")
-            if alarm and alarm not in ["Unknown", "None"]:
-                _LOGGER.warning(f"  ALARM: {alarm}")
+    async def _handle_record(self, data):
+        kind = data.get("type")
+        if kind == 6:
+            # SignalR ping is a keepalive, not a ping/pong challenge.
+            return
+        if kind == 7:
+            raise ProtocolError("Server closed SignalR session")
+        if kind == 1 and data.get("target") == "EventObject":
+            self.handle_event_object(data.get("arguments"))
+            return
+        if kind != 3:
+            return
+        invocation_id = data.get("invocationId")
+        if not isinstance(invocation_id, str):
+            return
+        result, error = data.get("result"), data.get("error")
+        failed = (bool(error) or result is False
+                  or isinstance(result, dict) and (bool(result.get("error"))
+                                                    or result.get("success") is False))
+        future = self.pending_invocations.get(invocation_id)
+        if future is not None and not future.done():
+            future.set_result({"success": not failed})
+        if invocation_id != self.get_devices_invocation_id:
+            return
+        self.get_devices_invocation_id = None
+        body = result.get("data") if isinstance(result, dict) else None
+        devices = body.get("devices") if isinstance(body, dict) else None
+        if (failed or not isinstance(devices, list)
+                or not all(isinstance(d, dict) and type(d.get("device_id")) is int for d in devices)
+                or len({d["device_id"] for d in devices}) != len(devices)):
+            raise ProtocolError("Invalid device discovery response")
+        # A successful empty list is distinct from a malformed response.
+        self.devices = devices
+        if devices:
+            await self.watch_devices([d["device_id"] for d in devices])
+        # Watch completion semantics need confirmation from a redacted fixture.
+        self._session_discovered = True
+        self.devices_ready.set()
 
     async def receive_messages(self):
-        """Receive and process WebSocket messages."""
-        try:
-            self.last_message_time = time.time()
-            message_count = 0
-            _LOGGER.debug("receive_messages: starting loop")
-
-            async for message in self.websocket:
-                message_count += 1
-                try:
-                    self.last_message_time = time.time()
-
-                    if isinstance(message, bytes):
-                        message = message.decode('utf-8')
-
-                    cleaned = message.strip('\x1e')
-                    if not cleaned:
-                        continue
-
-                    data = json.loads(cleaned)
-                    msg_type = data.get('type')
-
-                    if msg_type == 6:
-                        _LOGGER.debug("Ping received, sending pong")
-                        await self.send_ping()
-
-                    elif msg_type == 1:
-                        target = data.get('target')
-                        arguments = data.get('arguments', [])
-
-                        if target == "EventObject":
-                            self.handle_event_object(arguments)
-                        else:
-                            _LOGGER.debug(f"Invocation: {target}")
-
-                    elif msg_type == 3:
-                        # Type 3 = Completion (response to invocation)
-                        invocation_id = data.get('invocationId')
-                        result = data.get('result')
-                        error = data.get('error')
-
-                        _LOGGER.debug(f"Response to invocation {invocation_id}: error={error}")
-
-                        # Check if this is a pending command waiting for response
-                        if invocation_id in self.pending_invocations:
-                            future = self.pending_invocations[invocation_id]
-                            if not future.done():
-                                if error:
-                                    # Server returned error
-                                    future.set_result({
-                                        "success": False,
-                                        "error": error
-                                    })
-                                else:
-                                    # Command successful
-                                    future.set_result({
-                                        "success": True,
-                                        "result": result
-                                    })
-
-                        # Handle GetDevices response
-                        if invocation_id == self.get_devices_invocation_id:
-                            if error:
-                                _LOGGER.error(f"GetDevices error from server: {error}")
-                            elif result and isinstance(result, dict):
-                                devices_data = result.get('data', {}).get('devices', [])
-                                if devices_data:
-                                    self.devices = devices_data
-                                    _LOGGER.info(f"Found {len(devices_data)} device(s):")
-                                    for dev in devices_data:
-                                        _LOGGER.info(f"   • {dev.get('name')} ({dev.get('model')}) - ID: {dev.get('device_id')}")
-                                    device_ids = [d['device_id'] for d in devices_data]
-                                    await self.watch_devices(device_ids)
-                                else:
-                                    _LOGGER.warning(f"GetDevices returned empty device list. Raw result: {result}")
-                            else:
-                                _LOGGER.warning(f"GetDevices unexpected response: result={result}, error={error}")
-                            # Signal ready regardless — HA won't hang forever
-                            if not self.devices_ready.is_set():
-                                self.devices_ready.set()
-                                _LOGGER.info("Devices ready event set")
-
-                except json.JSONDecodeError:
-                    _LOGGER.debug(f"Non-JSON message")
-                except Exception as e:
-                    _LOGGER.error(f"Error processing message: {e}")
-
-            # async for exhausted = server closed connection cleanly
-            close = self.websocket.close_code
-            reason = self.websocket.close_reason
-            _LOGGER.warning(
-                f"receive_messages: loop ended after {message_count} messages "
-                f"(server closed cleanly, code={close}, reason={reason!r})"
-            )
-
-        except websockets.exceptions.ConnectionClosed as e:
-            _LOGGER.warning(f"Connection closed unexpectedly (code={e.code}, reason={e.reason!r})")
-            raise
-        except asyncio.TimeoutError:
-            _LOGGER.warning("Connection timeout - no messages received")
-            raise
+        for record in self._early_records:
+            await self._handle_record(record)
+        self._early_records = []
+        async for message in self.websocket:
+            self.last_message_time = time.monotonic()
+            for record in self._parser.feed(message):
+                await self._handle_record(record)
 
     async def send_proactive_pings(self):
-        """Send ping to server every 15 seconds to keep connection alive."""
         while self.running:
             await asyncio.sleep(self.ping_interval)
-
-            if self.websocket:
-                try:
-                    await self.send_ping()
-                    self.last_ping_time = time.time()
-                    _LOGGER.debug(f"Proactive ping sent (keep-alive)")
-                except Exception as e:
-                    _LOGGER.error(f"Failed to send proactive ping: {e}")
-                    break
+            await asyncio.wait_for(self.send_ping(), 5)
 
     async def check_connection_health(self):
-        """Monitor connection health and reconnect if needed."""
+        started = time.monotonic()
         while self.running:
-            await asyncio.sleep(10)
+            await asyncio.sleep(5)
+            now = time.monotonic()
+            if now - self.last_message_time > self.message_timeout:
+                raise TimeoutError("Cloud transport silent")
+            if not self._session_discovered and now - started > 30:
+                raise TimeoutError("Discovery incomplete")
+            # A quiet parked vehicle is not evidence of a broken socket.
 
-            if self.websocket:
-                # Check for any messages (including ping/pong)
-                if self.last_message_time > 0:
-                    time_since_last_msg = time.time() - self.last_message_time
+    async def _run_session(self):
+        if not await self.connect_websocket():
+            return
+        self.last_message_time = time.monotonic()
+        self.last_event_time = 0
+        await asyncio.wait_for(self.send_handshake(), 5)
+        if not await self.receive_handshake_response():
+            raise ProtocolError("Handshake failed")
+        await asyncio.wait_for(self.send_ping(), 5)
+        await asyncio.wait_for(self.get_devices(), 5)
+        tasks = [asyncio.create_task(coro()) for coro in (
+            self.receive_messages, self.send_proactive_pings, self.check_connection_health
+        )]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
-                    if time_since_last_msg > self.message_timeout:
-                        _LOGGER.warning(f"No messages for {int(time_since_last_msg)}s - connection may be dead")
-                        _LOGGER.info("Initiating reconnection...")
-
-                        try:
-                            await self.websocket.close()
-                        except:
-                            pass
-                        break
-
-                # Check for EventObject specifically (device state updates)
-                if self.last_event_time > 0:
-                    time_since_last_event = time.time() - self.last_event_time
-
-                    if time_since_last_event > self.event_timeout:
-                        _LOGGER.warning(f"No EventObject updates for {int(time_since_last_event)}s - watch may be broken")
-                        _LOGGER.info("Initiating reconnection to re-subscribe...")
-
-                        try:
-                            await self.websocket.close()
-                        except:
-                            pass
-                        break
+    async def _disconnect(self):
+        self._session_discovered = False
+        self.get_devices_invocation_id = None
+        self.device_states = {}
+        self._cleanup_pending_invocations()
+        websocket, self.websocket = self.websocket, None
+        self.connection_id = None
+        self._disconnect_callback()
+        if websocket is not None:
+            try:
+                await asyncio.wait_for(websocket.close(), 5)
+            except (TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                pass
 
     async def run(self):
-        """Main run loop with auto-recovery."""
+        """Recover from startup failures and isolate each socket generation."""
         self.running = True
-
-        # Initial authentication
-        if not await self.authenticate():
-            _LOGGER.error("Initial authentication failed!")
-            return
-
-        while self.running:
-            try:
-                # Check if token is still valid
-                if not self.check_auth_validity():
-                    if not await self.authenticate():
-                        _LOGGER.error("Re-authentication failed, retrying in 30s...")
-                        await asyncio.sleep(30)
-                        continue
-
-                # Connect to WebSocket
-                if await self.connect_websocket():
-                    await self.send_handshake()
-                    if not await self.receive_handshake_response():
-                        self.connection_id = None
-                        await asyncio.sleep(self.reconnect_delay)
-                        continue
-                    await self.send_ping()
-                    await self.get_devices()
-
-                    # Start background tasks
-                    ping_task = asyncio.create_task(self.send_proactive_pings())
-                    health_task = asyncio.create_task(self.check_connection_health())
-
-                    try:
-                        await self.receive_messages()
-                        # receive_messages() returned normally = server closed cleanly
-                        # Reset and reconnect after a delay
-                        self.reconnect_attempts += 1
-                        self.connection_id = None
-                        await asyncio.sleep(self.reconnect_delay)
-                    finally:
-                        # Cancel background tasks when receive_messages exits
-                        ping_task.cancel()
-                        health_task.cancel()
-                        try:
-                            await ping_task
-                        except asyncio.CancelledError:
-                            pass
-                        try:
-                            await health_task
-                        except asyncio.CancelledError:
-                            pass
-                else:
-                    # Connection failed, wait before retry with exponential backoff
-                    delay = min(self.reconnect_delay * (2 ** min(self.reconnect_attempts, 5)), 60)
-                    _LOGGER.warning(f"WebSocket connection failed, retrying in {delay}s (attempt {self.reconnect_attempts + 1})...")
-                    self.reconnect_attempts += 1
-                    await asyncio.sleep(delay)
-                    continue
-
-            except websockets.exceptions.ConnectionClosed as e:
-                _LOGGER.warning(f"Connection closed (code={e.code}, reason={e.reason!r}), reconnecting in {self.reconnect_delay}s...")
-                self.reconnect_attempts += 1
-                await asyncio.sleep(self.reconnect_delay)
-                self.connection_id = None
-
-            except asyncio.TimeoutError:
-                _LOGGER.warning(f"Connection timeout, reconnecting in {self.reconnect_delay}s...")
-                self.reconnect_attempts += 1
-                await asyncio.sleep(self.reconnect_delay)
-                self.connection_id = None
-
-            except asyncio.CancelledError:
-                _LOGGER.info("Client task cancelled")
-                self.running = False
-                break
-
-            except Exception as e:
-                _LOGGER.error(f"Error: {e}")
-                self.reconnect_attempts += 1
-                await asyncio.sleep(self.reconnect_delay)
-                self.connection_id = None
-
-        if self.websocket:
-            await self.websocket.close()
-
-        _LOGGER.info("Client stopped")
+        try:
+            while self.running:
+                started = time.monotonic()
+                try:
+                    if self.check_auth_validity() or await self.authenticate():
+                        await self._run_session()
+                except Exception as exc:
+                    _LOGGER.warning("Cloud session ended (%s)", type(exc).__name__)
+                finally:
+                    stable = self._session_discovered and time.monotonic() - started >= 60
+                    await self._disconnect()
+                if not self.running:
+                    break
+                self.reconnect_attempts = 0 if stable else self.reconnect_attempts + 1
+                delay = min(60, self.reconnect_delay * 2 ** min(self.reconnect_attempts, 4))
+                await asyncio.sleep(random.uniform(delay * 0.8, delay))
+        finally:
+            self.running = False
 
     def stop(self):
-        """Stop the client."""
         self.running = False

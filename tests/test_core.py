@@ -1,0 +1,65 @@
+"""Offline regression tests, no credentials and no external network."""
+import importlib.util
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "rak_car"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / (name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+protocol = load("protocol")
+state = load("state_model")
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_handshake_and_multiple_records(self):
+        p = protocol.RecordParser()
+        self.assertEqual(p.feed('{}\x1e{"type":6}\x1e{"type":3}\x1e'),
+                         [{}, {"type": 6}, {"type": 3}])
+
+    def test_partial_record(self):
+        p = protocol.RecordParser()
+        self.assertEqual(p.feed('{"type":'), [])
+        self.assertEqual(p.feed('6}\x1e'), [{"type": 6}])
+
+    def test_malformed_and_oversized(self):
+        for frame in ('[]\x1e', '{bad}\x1e', b'\xff'):
+            with self.subTest(frame=frame), self.assertRaises(protocol.ProtocolError):
+                protocol.RecordParser().feed(frame)
+        with self.assertRaises(protocol.ProtocolError):
+            protocol.RecordParser(limit=4).feed("12345")
+
+
+class StateTests(unittest.TestCase):
+    def test_nested_patch_and_null(self):
+        old = {"geo": {"lat": 1, "lon": 2}, "speed": 0}
+        new = state.merge_state(old, {"geo": {"lat": 3}})
+        self.assertEqual(new["geo"], {"lat": 3, "lon": 2})
+        self.assertEqual(old["geo"]["lat"], 1)
+        self.assertIsNone(state.merge_state(new, {"geo": None})["geo"])
+
+    def test_unknown_not_off(self):
+        for key in ("driver_door", "guard", "alarm", "ignition_switch", "central_lock"):
+            for value in (None, "", "Unknown", "Unrecognized", 0):
+                self.assertIsNone(state.binary_value(key, value))
+        self.assertTrue(state.binary_value("driver_door", "Open"))
+        self.assertFalse(state.binary_value("guard", "SafeGuardOff"))
+        self.assertFalse(state.binary_value("ignition_switch", "EngineOff"))
+        self.assertTrue(state.binary_value("connection_state", "Connected"))
+        self.assertFalse(state.binary_value("connection_state", "Disconnected"))
+
+    def test_numeric_invalid(self):
+        for value in (None, True, "nan", "inf", "Unknown", -1):
+            self.assertIsNone(state.number_value(value, 0))
+        self.assertEqual(state.number_value("0", 0), 0)
+        self.assertIsNone(state.number_value(91, -90, 90))
+
+
+if __name__ == "__main__":
+    unittest.main()

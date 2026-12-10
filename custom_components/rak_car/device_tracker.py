@@ -77,7 +77,8 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
     def latitude(self) -> float | None:
         """Return latitude value of the device."""
         device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo", {})
+        geo = device_state.get("geo")
+        geo = geo if isinstance(geo, dict) else {}
         lat = geo.get("lat")
 
         # Validate latitude range
@@ -94,7 +95,8 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
     def longitude(self) -> float | None:
         """Return longitude value of the device."""
         device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo", {})
+        geo = device_state.get("geo")
+        geo = geo if isinstance(geo, dict) else {}
         lon = geo.get("lon")
 
         # Validate longitude range
@@ -126,8 +128,10 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional state attributes."""
         device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo", {})
-        geo_ext = device_state.get("geo_ext", {})
+        geo = device_state.get("geo")
+        geo = geo if isinstance(geo, dict) else {}
+        geo_ext = device_state.get("geo_ext")
+        geo_ext = geo_ext if isinstance(geo_ext, dict) else {}
 
         attributes = {}
 
