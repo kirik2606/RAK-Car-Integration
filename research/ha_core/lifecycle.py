@@ -1,5 +1,6 @@
 """Real HA lifecycle with a synthetic transport. Never contacts a cloud service."""
 import asyncio
+import logging
 from types import MappingProxyType
 from unittest.mock import patch
 from homeassistant.bootstrap import async_from_config_dict
@@ -12,7 +13,7 @@ from custom_components import rak_car
 class FakeClient:
     instances = []
     def __init__(self, email, password, state_callback, disconnect_callback, *,
-                 session=None, auth_failed_callback=None, catalog_callback=None):
+                 session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False):
         self.callback = state_callback
         self.disconnect = disconnect_callback
         self.catalog_callback = catalog_callback
@@ -58,10 +59,12 @@ def entry(email):
                        unique_id=email, discovery_keys=MappingProxyType({}), subentries_data=None)
 
 async def run():
+    logging.basicConfig(level=logging.INFO, force=True)
     hass = HomeAssistant("/config")
     loader.async_setup(hass)
     hass.config.skip_pip = True
     assert await async_from_config_dict({}, hass) is hass
+    await hass.async_start()
     # The patch replaces the client only. HA config entries, registry and
     # platform forwarding are genuine, and container network is disabled.
     with patch.object(rak_car, "RakCarClient", FakeClient):
@@ -70,8 +73,8 @@ async def run():
             await hass.config_entries.async_add(one)
             await hass.config_entries.async_add(two)
             await hass.async_block_till_done()
-            assert one.state is ConfigEntryState.LOADED, one.state
-            assert two.state is ConfigEntryState.LOADED, two.state
+            assert one.state is ConfigEntryState.LOADED, (one.state, one.reason)
+            assert two.state is ConfigEntryState.LOADED, (two.state, two.reason)
             registry = er.async_get(hass)
             original = registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_speed")
             other = registry.async_get_entity_id("sensor", "rak_car", "rak_car_202_speed")

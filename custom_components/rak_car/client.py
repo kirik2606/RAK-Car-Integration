@@ -16,6 +16,7 @@ from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenReje
 from .protocol import RecordParser, ProtocolError
 from .state_model import merge_state
 from .schema_evidence import SchemaEvidence
+from .event_log import EventLog
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,7 +47,9 @@ class RakCarClient:
         self._early_records = []
         self._session_discovered = False
         self._busy_devices = set()
-        self.http = CloudHTTP(session)
+        self.event_log = EventLog()
+        self.stage = "idle"
+        self.http = CloudHTTP(session, self.event_log)
         self._auth_failed_callback = auth_failed_callback or (lambda: None)
         self._catalog_callback = catalog_callback or (lambda devices: None)
         self._auth_lock = asyncio.Lock()
@@ -115,12 +118,15 @@ class RakCarClient:
         async with self._auth_lock:
             if self.check_auth_validity():
                 return True
+            self.event_log.add("auth_started")
             if not self.app_version:
+                self.stage = "version"
                 data, _ = await self.http.request("GET", self.base_url + "/passport/version_data")
                 version = data.get("app_version")
                 if not isinstance(version, str) or not version or len(version) > 64:
                     raise CloudError("Unknown application version")
                 self.app_version = version
+                self.event_log.add("version_ok", stage=self.stage)
             headers = {
                 "content-type": "application/json",
                 "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -133,9 +139,12 @@ class RakCarClient:
             auth = payload("Authorization", {"login": self.login, "password": self.password,
                                               "forever": True, "language_code": "EN"})
             try:
+                self.stage = "check_login"
                 checked, _ = await self.http.request("POST", self.passport_url, headers=headers, json=check)
                 if checked.get("error"):
                     self._auth_error(checked)
+                self.event_log.add("check_login_ok", stage=self.stage)
+                self.stage = "authorization"
                 result, response_headers = await self.http.request(
                     "POST", self.passport_url, headers=headers, json=auth
                 )
@@ -152,6 +161,7 @@ class RakCarClient:
                 raise CloudError("Authentication response has no usable token")
             self.auth_token = token
             self.last_auth_time = time.monotonic()
+            self.event_log.add("auth_ok", stage=self.stage)
             return True
 
     def _auth_error(self, result):
@@ -198,6 +208,7 @@ class RakCarClient:
         }
 
     async def negotiate_connection(self):
+        self.stage = "negotiate"
         try:
             data, _ = await self.http.request(
                 "POST", self.base_url + "/api/Control/negotiate?negotiateVersion=1",
@@ -209,6 +220,7 @@ class RakCarClient:
         token = data.get("connectionToken")
         if not isinstance(token, str) or not token or len(token) > 16384:
             raise CloudError("Invalid connection negotiation")
+        self.event_log.add("negotiate_ok", stage=self.stage)
         return token
 
     def _cleanup_pending_invocations(self):
@@ -230,6 +242,7 @@ class RakCarClient:
             "id": self.connection_id,
             "access_token": json.dumps(self._create_auth_payload()),
         })
+        self.stage = "websocket"
         try:
             self.websocket = await self.http.connect(
                 self.ws_url + "/api/Control?" + params, self.base_url
@@ -237,10 +250,12 @@ class RakCarClient:
         except TokenRejected:
             self.auth_token = None
             raise
+        self.event_log.add("socket_connected", stage=self.stage)
         # Do not delete a server-side connection on conflict without proving ownership.
         return True
 
     async def send_handshake(self):
+        self.stage = "handshake"
         handshake = {"protocol": "json", "version": 1}
         await self.websocket.send(json.dumps(handshake) + '\x1e')
         _LOGGER.info("Handshake sent")
@@ -257,6 +272,7 @@ class RakCarClient:
                         if records[0] != {}:
                             return False
                         self._early_records = records[1:]
+                        self.event_log.add("handshake_ok", stage=self.stage)
                         return True
         except (TimeoutError, ProtocolError, CloudError, ConnectionClosed):
             return False
@@ -267,6 +283,8 @@ class RakCarClient:
         _LOGGER.debug("Ping sent")
 
     async def get_devices(self):
+        self.stage = "discovery"
+        self.event_log.add("discovery_sent", stage=self.stage)
         self.invocation_counter += 1
         self.get_devices_invocation_id = str(self.invocation_counter)
         request = {
@@ -279,6 +297,8 @@ class RakCarClient:
         _LOGGER.debug("Cloud operation detail omitted")
 
     async def watch_devices(self, device_ids):
+        self.stage = "watch"
+        self.event_log.add("watch_sent", stage=self.stage, count=len(device_ids))
         self.invocation_counter += 1
         self.watch_invocation_id = str(self.invocation_counter)
         request = {
@@ -312,6 +332,7 @@ class RakCarClient:
     async def send_command(self, device_id, command, timeout=9.0):
         """One bounded attempt; completion is not physical confirmation."""
         if not self.command_available(device_id, command):
+            self.event_log.add("command_not_sent", command=command)
             return False
         self._busy_devices.add(device_id)
         self.command_attempts += 1
@@ -327,6 +348,7 @@ class RakCarClient:
         try:
             async with asyncio.timeout(timeout):
                 await self.websocket.send(json.dumps(request) + "\x1e")
+                self.event_log.add("command_sent", command=command)
                 result = await future
                 completed = result.get("success") is True
                 rejected = result.get("rejected") is True
@@ -345,6 +367,11 @@ class RakCarClient:
                 self.command_rejected += 1
             else:
                 self.command_unknown += 1
+            self.event_log.add(
+                "command_accepted" if completed else "command_rejected" if rejected else "command_unknown",
+                command=command, elapsed_ms=(time.monotonic() - started) * 1000,
+                result_type=result.get("result_type") if "result" in locals() else None,
+            )
 
     def handle_event_object(self, arguments):
         if not isinstance(arguments, list) or not arguments or not isinstance(arguments[0], dict):
@@ -387,6 +414,10 @@ class RakCarClient:
         snapshot = merge_state(previous, patch)
         self.device_states[device_id] = snapshot
         self.received_events += 1
+        if self.received_events == 1:
+            self.event_log.add("first_telemetry", stage="receive")
+        if "connection_state" in patch and previous.get("connection_state") != patch["connection_state"]:
+            self.event_log.add("vehicle_connection_changed", stage="receive")
         if self.watch_confirmed:
             self._state_callback(device_id, snapshot)
 
@@ -416,13 +447,15 @@ class RakCarClient:
             accepted = not failed and (result is True or (
                 isinstance(result, dict) and result.get("success") is True
             ))
-            future.set_result({"success": accepted, "rejected": failed})
+            future.set_result({"success": accepted, "rejected": failed, "result_type": self.schema_evidence.shape(result)})
         if invocation_id == self.watch_invocation_id:
             self.schema_evidence.watch_result = self.schema_evidence.shape(result)
             self.watch_invocation_id = None
             if failed:
                 raise ProtocolError("Watch subscription rejected")
             self.watch_confirmed = True
+            self.stage = "receive"
+            self.event_log.add("watch_ok", stage="watch", result_type=self.schema_evidence.shape(result))
             self._catalog_callback(self.devices)
             self.devices_ready.set()
             # Republish existing observations so availability reflects subscription ACK.
@@ -440,6 +473,7 @@ class RakCarClient:
             raise ProtocolError("Invalid device discovery response")
         # A successful empty list is distinct from a malformed response.
         self.devices = devices
+        self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
         self.schema_evidence.observe_devices(devices)
         if devices:
             await self.watch_devices([d["device_id"] for d in devices])
@@ -528,28 +562,35 @@ class RakCarClient:
                     if self.check_auth_validity() or await self.authenticate():
                         await self._run_session()
                 except InvalidCredentials:
+                    self.event_log.add("reauth_required", stage=self.stage)
                     self._auth_failed_callback()
                     break
                 except AccessDenied:
                     # Do not change identity, credentials or retry to defeat
                     # a provider policy refusal. Operator action is required.
                     self.access_denied = True
+                    self.event_log.add("access_denied", stage=self.stage)
                     _LOGGER.warning("Cloud access refused; automatic reconnect stopped")
                     break
                 except CloudError as exc:
                     retry_after = exc.retry_after
+                    self.event_log.add("session_error", stage=self.stage, error_kind=type(exc).__name__)
                     _LOGGER.warning("Cloud session ended (%s)", type(exc).__name__)
                 except Exception as exc:
+                    self.event_log.add("session_error", stage=self.stage, error_kind=type(exc).__name__)
                     _LOGGER.warning("Cloud session ended (%s)", type(exc).__name__)
                 finally:
                     stable = self._session_discovered and time.monotonic() - started >= 60
                     await self._disconnect()
+                    self.event_log.add("session_closed", stage=self.stage)
                 if not self.running:
                     break
                 self.reconnect_attempts = 0 if stable else self.reconnect_attempts + 1
                 delay = min(60, self.reconnect_delay * 2 ** min(self.reconnect_attempts, 4))
                 self.reconnect_count += 1
-                await asyncio.sleep(max(retry_after, random.uniform(delay * 0.8, delay)))
+                delay = max(retry_after, random.uniform(delay * 0.8, delay))
+                self.event_log.add("reconnect_scheduled", delay_seconds=delay)
+                await asyncio.sleep(delay)
         finally:
             self.running = False
 

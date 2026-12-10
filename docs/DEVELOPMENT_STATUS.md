@@ -27,3 +27,7 @@ Monotonic receipt time now drives freshness and UTC timestamps are retained only
 ## Checkpoint 6 — lifecycle laboratory
 
 Added a real HA Core config entry/registry lifecycle test with synthetic cloud client, two independent entries, reload preserving identity, and unload service/task cleanup. This does not constitute migration from a previous integration or a real provider test. The test is executed by the package workflow in a network-disabled container.
+
+## Owner pilot: command support and diagnostic journal
+
+Owner requested the first installable build with commands and accepts live validation in their own HA. Entry setup enables the four allowlisted commands only under existing confirmed capabilities, connection freshness and single-attempt checks. Diagnostic export includes a bounded 400-event journal with fixed fields and no raw payloads. Real provider enum/capability/result schemas, migration and Marketplace UI remain unverified. A candidate is not the stable 1.0.0 release; keep the stable gate intact. No real commands sent by development or CI.

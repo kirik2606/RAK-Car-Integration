@@ -67,6 +67,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         session=async_get_clientsession(hass),
         auth_failed_callback=lambda: entry.async_start_reauth(hass),
         catalog_callback=coordinator.handle_catalog,
+        allow_commands=True,
     )
     try:
         await client.authenticate()

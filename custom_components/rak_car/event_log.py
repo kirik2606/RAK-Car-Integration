@@ -1,0 +1,44 @@
+"""Bounded in-memory event journal with fixed, non-sensitive vocabulary."""
+from collections import deque
+from datetime import datetime, timezone
+from math import isfinite
+
+EVENTS = frozenset({
+    "auth_started", "auth_ok", "auth_error", "version_ok", "check_login_ok",
+    "negotiate_ok", "socket_connected", "handshake_ok", "discovery_sent",
+    "discovery_ok", "watch_sent", "watch_ok", "first_telemetry",
+    "vehicle_connection_changed", "session_closed", "session_error",
+    "reconnect_scheduled", "access_denied", "reauth_required",
+    "command_not_sent", "command_sent", "command_accepted", "command_rejected",
+    "command_unknown", "http_status", "cooldown", "setup_failed",
+})
+STAGES = frozenset({"version", "check_login", "authorization", "negotiate",
+                    "websocket", "handshake", "discovery", "watch", "receive",
+                    "setup", "idle"})
+COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"})
+KINDS = frozenset({"CloudError", "TokenRejected", "InvalidCredentials", "AccessDenied",
+                   "ProtocolError", "TimeoutError", "ConnectionClosed", "ConnectionClosedError",
+                   "ConnectionClosedOK", "OSError", "CancelledError", "other"})
+RESULTS = frozenset({"null", "boolean", "object", "string", "array", "integer", "number", "other"})
+
+class EventLog:
+    def __init__(self):
+        self._events = deque(maxlen=400)
+
+    def add(self, event, *, stage=None, command=None, error_kind=None, status=None,
+            elapsed_ms=None, delay_seconds=None, count=None, result_type=None):
+        if event not in EVENTS:
+            return
+        item = {"at_utc": datetime.now(timezone.utc).isoformat(), "event": event}
+        for key, value, allowed in (("stage", stage, STAGES), ("command", command, COMMANDS),
+                                    ("error_kind", error_kind, KINDS), ("result_type", result_type, RESULTS)):
+            if isinstance(value, str) and value in allowed:
+                item[key] = value
+        for key, value in (("status", status), ("elapsed_ms", elapsed_ms),
+                           ("delay_seconds", delay_seconds), ("count", count)):
+            if type(value) in (int, float) and isfinite(value) and 0 <= value <= 1e9:
+                item[key] = round(value, 3)
+        self._events.append(item)
+
+    def report(self):
+        return [dict(item) for item in self._events]

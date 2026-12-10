@@ -22,4 +22,6 @@ async def async_get_config_entry_diagnostics(hass, entry):
         "coalesced_events": coordinator.coalesced_events,
         "stale_field_count": len(coordinator._stale),
         "schema_evidence": client.schema_evidence.report(),
+        "event_journal": client.event_log.report(),
+        "event_journal_limit": 400,
     }

@@ -176,6 +176,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         for secret in ("123.456", "51.123456", "sensitive123", "secret@example"):
             self.assertNotIn(secret, repr(report))
 
+    async def test_downloadable_event_journal_is_bounded_and_redacted(self):
+        self.c.event_log.add("command_sent", command="GuardOn", stage="receive")
+        self.c.event_log.add("command_sent", command="private@example.invalid",
+                             stage="secret-token", error_kind="secret-token")
+        self.c.event_log.add("private@example.invalid")
+        report = self.c.event_log.report()
+        self.assertEqual(len(report), 2)
+        self.assertEqual(report[0]["command"], "GuardOn")
+        self.assertNotIn("private@", repr(report))
+        self.assertNotIn("secret-token", repr(report))
+        for _ in range(500):
+            self.c.event_log.add("session_closed")
+        self.assertEqual(len(self.c.event_log.report()), 400)
+
     async def test_unverified_capabilities_block_command(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}

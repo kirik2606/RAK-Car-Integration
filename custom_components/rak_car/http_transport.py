@@ -65,14 +65,20 @@ def require_cooldown_complete():
 
 
 class CloudHTTP:
-    def __init__(self, session):
+    def __init__(self, session, event_log=None):
         self.session = session
+        self.event_log = event_log
+
+    def _record_status(self, status):
+        if self.event_log is not None:
+            self.event_log.add("http_status", status=status)
 
     async def request(self, method, url, **kwargs):
         require_cooldown_complete()
         try:
             async with self.session.request(method, url, allow_redirects=False,
                                             timeout=aiohttp.ClientTimeout(total=15), **kwargs) as response:
+                self._record_status(response.status)
                 check_status(response.status, response.headers)
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
@@ -105,6 +111,7 @@ class CloudHTTP:
                                        open_timeout=15, close_timeout=5,
                                        max_size=MAX_BODY, ping_interval=20)
         except InvalidStatus as exc:
+            self._record_status(exc.response.status_code)
             check_status(exc.response.status_code, exc.response.headers)
             raise CloudError("WebSocket handshake failed") from None
         except (WebSocketException, TimeoutError, OSError):
