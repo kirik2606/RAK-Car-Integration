@@ -52,7 +52,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     password = entry.data[CONF_PASSWORD]
 
     # Create coordinator
-    coordinator = RakCarDataUpdateCoordinator(hass, None)
+    coordinator = RakCarDataUpdateCoordinator(hass, None, entry)
 
     # Create client with coordinator callback that schedules updates in HA event loop
     def state_update_callback(device_id: int, state: dict) -> None:

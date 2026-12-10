@@ -5,16 +5,16 @@
     "@kirik2606"
   ],
   "config_flow": true,
+  "connectivity": [
+    "cloud"
+  ],
   "dependencies": [],
   "documentation": "https://github.com/kirik2606/RAK-Car-Integration",
   "integration_type": "hub",
   "iot_class": "cloud_push",
+  "issue_tracker": "https://github.com/kirik2606/RAK-Car-Integration/issues",
   "requirements": [
     "websockets>=14.0,<17.0"
   ],
-  "version": "0.0.0",
-  "issue_tracker": "https://github.com/kirik2606/RAK-Car-Integration/issues",
-  "connectivity": [
-    "cloud"
-  ]
+  "version": "0.0.0"
 }

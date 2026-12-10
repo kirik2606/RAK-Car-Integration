@@ -14,8 +14,8 @@ _LOGGER = logging.getLogger(__name__)
 
 
 class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
-    def __init__(self, hass: HomeAssistant, client) -> None:
-        super().__init__(hass, _LOGGER, name=DOMAIN)
+    def __init__(self, hass: HomeAssistant, client, config_entry=None) -> None:
+        super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=config_entry)
         self.client = client
         self.devices = {}
 
