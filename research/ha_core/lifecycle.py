@@ -67,7 +67,12 @@ async def run():
     await hass.async_start()
     # The patch replaces the client only. HA config entries, registry and
     # platform forwarding are genuine, and container network is disabled.
-    with patch.object(rak_car, "RakCarClient", FakeClient):
+    # No multicast interface exists in the isolated container. The synthetic
+    # client never uses HTTP, so replace its session factory too; real HA
+    # config entries, platform forwarding and registry remain exercised.
+    with patch.object(rak_car, "RakCarClient", FakeClient), patch.object(
+        rak_car, "async_get_clientsession", return_value=None
+    ):
         one, two = entry("first@example.invalid"), entry("second@example.invalid")
         try:
             await hass.config_entries.async_add(one)

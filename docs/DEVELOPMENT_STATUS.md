@@ -35,3 +35,5 @@ Owner requested the first installable build with commands and accepts live valid
 ## Owner pilot release candidate
 
 Explicit owner approval for an installable pre-release with commands. A dedicated branch workflow runs offline regressions, HA Core smoke and lifecycle, and hassfest before publishing v1.0.0-rc.1 with the exact tested ZIP and checksum. Stable 1.0.0 is not published by this workflow. Actual cloud responses, Marketplace UI, migration and the separate RAK HA release are not confirmed.
+
+Lifecycle laboratory: the network-disabled container has no multicast interface; the synthetic client also mocks its unused HA HTTP session factory. Production session creation is unchanged.
