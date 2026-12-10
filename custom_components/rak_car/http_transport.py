@@ -3,10 +3,13 @@ import asyncio
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+import time
 
 import aiohttp
 
 MAX_BODY = 1024 * 1024
+# Process-local provider cooldown shared by config flow and all entries.
+_retry_not_before = 0.0
 
 
 class CloudError(Exception):
@@ -46,10 +49,19 @@ def check_status(status, headers):
     if status == 403:
         raise AccessDenied("Cloud refused access")
     if status == 429 or status == 503:
+        global _retry_not_before
         delay = retry_delay(headers.get("Retry-After"))
-        raise CloudError("Cloud temporarily unavailable", max(60, delay) if status == 429 else delay)
+        delay = max(60, delay) if status == 429 else delay
+        _retry_not_before = max(_retry_not_before, time.monotonic() + delay)
+        raise CloudError("Cloud temporarily unavailable", delay)
     if status != 200:
         raise CloudError("Unexpected cloud HTTP status")
+
+
+def require_cooldown_complete():
+    remaining = _retry_not_before - time.monotonic()
+    if remaining > 0:
+        raise CloudError("Cloud cooldown active", remaining)
 
 
 class CloudHTTP:
@@ -57,6 +69,7 @@ class CloudHTTP:
         self.session = session
 
     async def request(self, method, url, **kwargs):
+        require_cooldown_complete()
         try:
             async with self.session.request(method, url, allow_redirects=False,
                                             timeout=aiohttp.ClientTimeout(total=15), **kwargs) as response:
@@ -77,6 +90,7 @@ class CloudHTTP:
             raise CloudError("Cloud HTTP transport failed") from None
 
     async def connect(self, url, origin):
+        require_cooldown_complete()
         # websockets handles the WSS protocol; disable redirects by rejecting
         # handshake redirect processing. A redirect is a protocol change, not a retry.
         from websockets.asyncio.client import connect

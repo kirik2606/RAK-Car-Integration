@@ -15,3 +15,7 @@ The Marketplace ZIP is built deterministically, with manifest and icon validatio
 ## Provider policy boundary
 
 Separate HTTP 401 and 403; runtime access denial stops automatic reconnect. Rate limit responses use a minimum 60-second pause or the longer Retry-After in the supervisor. Bare command completion remains unknown, explicit rejection is counted separately, explicit acceptance never proves physical execution. Added synthetic regression tests. Initial HA setup backoff behavior and actual provider response semantics still require verification. No live traffic.
+
+## Checkpoint 4 — bounded publication and provider cooldown
+
+Only reviewed slow display fields use per-device 750 ms trailing publication; any other changed field is immediate. Pending snapshots are dropped on disconnect. Entity attributes use observation timestamps from the published snapshot, not mutable client state. A conservative 120-second local observation-age limit (checked every five seconds) makes stale fields unavailable; it does not establish physical freshness or force a reconnect. Actual thresholds need real-account validation. Dynamic entity creation is driven by confirmed discovery on normal reconnect, with no added cloud polling. Initial 403 stops setup; HTTP/WebSocket cooldown is shared across entry setup and config flow to avoid retrying a rate-limited service. Confirmed subscription is required before publishing data. Existing entities are retained on discovery removal, but remain unavailable without current data. No stable release yet.

@@ -1,16 +1,26 @@
-"""Publish received vehicle events to HA without suppressing transitions."""
+"""Publish critical transitions immediately; bound slow-field coalescing."""
 from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from datetime import timedelta
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN
+from .state_model import nested_value
 
 _LOGGER = logging.getLogger(__name__)
+# Only explicitly reviewed low-rate display fields may be coalesced.
+# Unknown fields, location, connection, safety and movement are immediate.
+SLOW_FIELDS = frozenset({"accum_voltage", "fuel_level", "inside_temp",
+                         "outside_temp", "engine_temp", "gsm_level", "balance"})
+FLUSH_SECONDS = 0.75
+# Local observation-age policy, not a provider measurement or SLA.
+MAX_OBSERVATION_AGE = 120
+AGE_CHECK_SECONDS = 5
 
 
 class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
@@ -18,10 +28,33 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=config_entry)
         self.client = client
         self.devices = {}
+        self.observed = {}
+        self._pending = {}
+        self._flushes = {}
+        self._age_timer = None
+        self._stale = set()
+        self.published_events = 0
+        self.coalesced_events = 0
+        self._catalog_listeners = set()
+        self._catalog = []
+
+    @callback
+    def async_add_catalog_listener(self, listener):
+        self._catalog_listeners.add(listener)
+        return lambda: self._catalog_listeners.discard(listener)
+
+    @callback
+    def handle_catalog(self, devices):
+        self._catalog = deepcopy(devices)
+        for listener in tuple(self._catalog_listeners):
+            listener()
+
+    @property
+    def catalog(self):
+        return self._catalog
 
     @callback
     def handle_device_update(self, device_id, snapshot) -> None:
-        """Called synchronously on the HA event loop for every accepted event."""
         state = deepcopy(snapshot)
         state["last_update"] = dt_util.utcnow()
         timestamp = state.get("last_device_exchange_time")
@@ -33,13 +66,85 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                 )
             except (ValueError, TypeError, OverflowError):
                 state["last_device_exchange_time"] = None
+        previous = self.devices.get(device_id)
+        observed = dict(self.client.field_observed_at.get(device_id, {}))
+        self._pending[device_id] = (state, observed)
+        immediate = previous is None or any(
+            previous.get(key) != state.get(key) or (key in previous) != (key in state)
+            for key in (previous.keys() | state.keys()) - SLOW_FIELDS - {"last_update"}
+        )
+        if immediate:
+            self._flush(device_id)
+        else:
+            self.coalesced_events += 1
+            if device_id not in self._flushes:
+                self._flushes[device_id] = self.hass.loop.call_later(
+                    FLUSH_SECONDS, self._flush, device_id
+                )
+
+    @callback
+    def _flush(self, device_id):
+        timer = self._flushes.pop(device_id, None)
+        if timer is not None:
+            timer.cancel()
+        pending = self._pending.pop(device_id, None)
+        if pending is None:
+            return
+        state, observed = pending
         self.devices = {**self.devices, device_id: state}
+        self.observed = {**self.observed, device_id: observed}
+        self._recompute_stale()
+        self.published_events += 1
         self.async_set_updated_data(self.devices)
+        if self._age_timer is None and self.devices:
+            self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
+
+    def _recompute_stale(self):
+        threshold = dt_util.utcnow() - timedelta(seconds=MAX_OBSERVATION_AGE)
+        self._stale = {(device, key) for device, fields in self.observed.items()
+                       for key, observed in fields.items() if observed <= threshold}
+
+    @callback
+    def _check_age(self):
+        self._age_timer = None
+        old = self._stale
+        self._recompute_stale()
+        if old != self._stale:
+            self.async_set_updated_data(self.devices)
+        if self.devices:
+            self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
+
+    def field_attributes(self, device_id, key):
+        observed = self.observed.get(device_id, {}).get(key)
+        quality = ("stale" if (device_id, key) in self._stale else
+                   "unverified" if observed is not None else "unknown")
+        return {"field_observed_at": observed.isoformat() if observed else None,
+                "vehicle_measured_at": None, "quality": quality}
+
+    def field_available(self, device_id, key):
+        state = self.devices.get(device_id)
+        if state is None:
+            return False
+        if key in {"last_update", "last_device_exchange_time", "serial_no"}:
+            return True
+        if key == "connection_state":
+            return (device_id, key) not in self._stale
+        return (state.get("connection_state") == "Connected"
+                and (device_id, "connection_state") not in self._stale
+                and (device_id, key) not in self._stale)
 
     @callback
     def handle_disconnect(self) -> None:
-        """Never expose prior-generation states as available."""
+        for timer in self._flushes.values():
+            timer.cancel()
+        self._flushes.clear()
+        self._pending.clear()
+        if self._age_timer is not None:
+            self._age_timer.cancel()
+            self._age_timer = None
         self.devices = {}
+        self.observed = {}
+        self._stale.clear()
         self.async_set_updated_data(self.devices)
 
     async def _async_update_data(self):

@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN, SENSOR_TYPES
 from .state_model import number_value
 from .coordinator import RakCarDataUpdateCoordinator
+from .entity_discovery import register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,9 +26,8 @@ async def async_setup_entry(
     """Set up RakCar sensor based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
-    # Create sensors for each device
-    entities = []
-    for device_info in coordinator.client.devices:
+    def factory(device_info):
+        entities = []
         device_id = device_info['device_id']
 
         device_name = device_info.get('name', f"RakCar {device_id}") if device_info else f"RakCar {device_id}"
@@ -50,7 +50,9 @@ async def async_setup_entry(
                 )
             )
 
-    async_add_entities(entities)
+        return entities
+
+    register_device_entities(entry, coordinator, async_add_entities, factory)
 
 
 def get_nested_value(data: dict, key: str) -> Any:
@@ -135,13 +137,9 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self):
-        observed = self.coordinator.client.field_observed_at.get(self._device_id, {}).get(self._state_key)
-        return {"field_observed_at": observed.isoformat() if observed else None,
-                "vehicle_measured_at": None, "quality": "unverified"}
+        return self.coordinator.field_attributes(self._device_id, self._state_key)
 
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        state = self.coordinator.devices.get(self._device_id)
-        return state is not None and (self._state_key in {"connection_state", "last_update", "last_device_exchange_time"}
-                                      or state.get("connection_state") == "Connected")
+        return self.coordinator.field_available(self._device_id, self._state_key)

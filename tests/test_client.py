@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "rak_car"
@@ -74,6 +75,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_command_single_attempt_and_disconnect(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         self.assertEqual(len(self.ws.sent), 1)
@@ -89,6 +91,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_completion_with_explicit_error_not_success(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         invocation_id = self.ws.sent[-1]["invocationId"]
@@ -111,6 +114,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bare_completion_is_not_command_acceptance(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         invocation_id = self.ws.sent[-1]["invocationId"]
@@ -121,6 +125,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_explicit_acceptance_is_not_physical_confirmation(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
         attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
         await asyncio.sleep(0)
         invocation_id = self.ws.sent[-1]["invocationId"]
@@ -145,9 +150,12 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(module.CloudError) as error:
             module.check_status(429, {})
         self.assertEqual(error.exception.retry_after, 60)
+        with self.assertRaises(module.CloudError):
+            module.require_cooldown_complete()
 
     async def test_unverified_capabilities_block_command(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
         self.c.devices = [{"device_id": 1}]
         self.assertFalse(await self.c.send_command(1, "GuardOn"))
         self.assertEqual(self.ws.sent, [])

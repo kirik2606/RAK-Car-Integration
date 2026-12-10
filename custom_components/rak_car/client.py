@@ -28,7 +28,7 @@ class RakCarClient:
         password: str,
         state_callback: Callable[[int, Dict[str, Any]], None],
         disconnect_callback: Callable[[], None] | None = None,
-        *, session=None, auth_failed_callback=None,
+        *, session=None, auth_failed_callback=None, catalog_callback=None,
     ):
         """Initialize the client.
 
@@ -47,6 +47,7 @@ class RakCarClient:
         self._busy_devices = set()
         self.http = CloudHTTP(session)
         self._auth_failed_callback = auth_failed_callback or (lambda: None)
+        self._catalog_callback = catalog_callback or (lambda devices: None)
         self._auth_lock = asyncio.Lock()
         self.watch_invocation_id = None
         self.watch_confirmed = False
@@ -294,7 +295,15 @@ class RakCarClient:
                 and command in capabilities and self.watch_confirmed
                 and self._session_discovered and self.websocket is not None
                 and self.device_states.get(device_id, {}).get("connection_state") == "Connected"
+                and self._connection_observation_current(device_id)
                 and device_id not in self._busy_devices)
+
+    def _connection_observation_current(self, device_id):
+        observed = self.field_observed_at.get(device_id, {}).get("connection_state")
+        if observed is None:
+            return False
+        age = (datetime.now(timezone.utc) - observed).total_seconds()
+        return 0 <= age < 120
 
     async def send_command(self, device_id, command, timeout=9.0):
         """One bounded attempt; completion is not physical confirmation."""
@@ -362,7 +371,8 @@ class RakCarClient:
         snapshot = merge_state(previous, patch)
         self.device_states[device_id] = snapshot
         self.received_events += 1
-        self._state_callback(device_id, snapshot)
+        if self.watch_confirmed:
+            self._state_callback(device_id, snapshot)
 
     async def _handle_record(self, data):
         kind = data.get("type")
@@ -396,6 +406,7 @@ class RakCarClient:
             if failed:
                 raise ProtocolError("Watch subscription rejected")
             self.watch_confirmed = True
+            self._catalog_callback(self.devices)
             self.devices_ready.set()
             # Republish existing observations so availability reflects subscription ACK.
             for device_id, snapshot in self.device_states.items():
@@ -417,6 +428,7 @@ class RakCarClient:
         self._session_discovered = True
         if not devices:
             self.watch_confirmed = True
+            self._catalog_callback([])
             self.devices_ready.set()
         # A valid EventObject can be received before the subscription completion.
 

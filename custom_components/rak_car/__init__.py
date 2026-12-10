@@ -9,9 +9,9 @@ from pathlib import Path
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady, ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryNotReady, ConfigEntryAuthFailed, ConfigEntryError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-from .http_transport import CloudError, InvalidCredentials
+from .http_transport import CloudError, InvalidCredentials, AccessDenied
 
 from .client import RakCarClient
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
@@ -66,11 +66,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator.handle_disconnect,
         session=async_get_clientsession(hass),
         auth_failed_callback=lambda: entry.async_start_reauth(hass),
+        catalog_callback=coordinator.handle_catalog,
     )
     try:
         await client.authenticate()
     except InvalidCredentials:
         raise ConfigEntryAuthFailed("Cloud authentication rejected") from None
+    except AccessDenied:
+        raise ConfigEntryError("Cloud access denied; review account permissions") from None
     except CloudError:
         raise ConfigEntryNotReady("Cloud authentication unavailable") from None
 

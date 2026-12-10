@@ -1,6 +1,8 @@
 """HA Core real-runtime smoke test. Network disabled by Docker."""
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from unittest.mock import patch
+from time import perf_counter
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -46,7 +48,28 @@ async def run():
         assert binary.is_on is None
         assert tracker.available and tracker.latitude == 51.0
         assert not button.available
+        # Low-priority updates coalesce without resetting the trailing deadline.
+        client.field_observed_at[1]["accum_voltage"] = now
+        start = perf_counter()
+        coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
+                                              "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.1})
+        coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
+                                              "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.2})
+        assert "accum_voltage" not in coordinator.devices[1]
+        await asyncio.sleep(0.85)
+        assert coordinator.devices[1]["accum_voltage"] == 12.2
+        print("PASS: trailing flush, elapsed ms:", round((perf_counter() - start) * 1000, 1))
+        # An expiry is a local policy, not a cloud disconnection or source timestamp.
+        coordinator.observed[1]["speed"] = now - timedelta(seconds=121)
+        coordinator._check_age()
+        assert not sensor.available
+        assert sensor.extra_state_attributes["quality"] == "stale"
+        # Pending snapshots must never reappear after disconnect.
+        coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
+                                              "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.3})
         coordinator.handle_disconnect()
+        await asyncio.sleep(0.8)
+        assert coordinator.devices == {}
         assert not sensor.available and not tracker.available
         remove()
         hass.data["rak_car"] = {"test": coordinator}

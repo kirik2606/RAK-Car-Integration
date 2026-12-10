@@ -12,6 +12,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN, BUTTON_TYPES
 from .coordinator import RakCarDataUpdateCoordinator
+from .entity_discovery import register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,9 +25,8 @@ async def async_setup_entry(
     """Set up RakCar button based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
-    # Create buttons for each device
-    entities = []
-    for device_info in coordinator.client.devices:
+    def factory(device_info):
+        entities = []
         device_id = device_info['device_id']
 
         device_name = device_info.get('name', f"RakCar {device_id}") if device_info else f"RakCar {device_id}"
@@ -46,7 +46,9 @@ async def async_setup_entry(
                 )
             )
 
-    async_add_entities(entities)
+        return entities
+
+    register_device_entities(entry, coordinator, async_add_entities, factory)
 
 
 class RakCarButton(CoordinatorEntity, ButtonEntity):

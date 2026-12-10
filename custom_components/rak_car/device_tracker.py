@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .state_model import nested_value, number_value
 from .coordinator import RakCarDataUpdateCoordinator
+from .entity_discovery import register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,9 +26,8 @@ async def async_setup_entry(
     """Set up RakCar device tracker based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
-    # Create device tracker for each device
-    entities = []
-    for device_info in coordinator.client.devices:
+    def factory(device_info):
+        entities = []
         device_id = device_info['device_id']
         device_name = device_info.get('name', f"RakCar {device_id}")
         device_model = device_info.get('model', 'Unknown')
@@ -41,7 +41,9 @@ async def async_setup_entry(
             )
         )
 
-    async_add_entities(entities)
+        return entities
+
+    register_device_entities(entry, coordinator, async_add_entities, factory)
 
 
 class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
@@ -94,7 +96,8 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
         """Return if entity is available."""
         # Device tracker is available if we have valid coordinates
         return (
-            self.coordinator.devices.get(self._device_id, {}).get("connection_state") == "Connected"
+            self.coordinator.field_available(self._device_id, "geo.lat")
+            and self.coordinator.field_available(self._device_id, "geo.lon")
             and self.latitude is not None
             and self.longitude is not None
         )
@@ -108,7 +111,7 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
         geo_ext = device_state.get("geo_ext")
         geo_ext = geo_ext if isinstance(geo_ext, dict) else {}
 
-        attributes = {}
+        attributes = self.coordinator.field_attributes(self._device_id, "geo.lat")
 
         # GPS quality info
         if "gps_state" in geo:
