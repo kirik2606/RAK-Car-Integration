@@ -1,0 +1,40 @@
+name: Marketplace package and HA Core smoke
+on:
+  push:
+    branches: [main, 'dev/**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Build candidate archive
+        run: |
+          python scripts/build_package.py --output "$RUNNER_TEMP/rak_car.zip"
+          cd "$RUNNER_TEMP"
+          sha256sum -c rak_car.zip.sha256
+      - name: Import and exercise component in exact HA Core (offline)
+        run: |
+          set -eu
+          config_dir="$(mktemp -d)"
+          mkdir -p "$config_dir/custom_components/rak_car"
+          python -m zipfile -e "$RUNNER_TEMP/rak_car.zip" "$config_dir/custom_components/rak_car"
+          cp research/ha_core/smoke.py "$config_dir/smoke.py"
+          docker pull ghcr.io/home-assistant/home-assistant:2026.12.0
+          docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/smoke.py
+      - name: Upload laboratory package (not a release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rak-car-lab-package
+          path: |
+            ${{ runner.temp }}/rak_car.zip
+            ${{ runner.temp }}/rak_car.zip.sha256

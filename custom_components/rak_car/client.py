@@ -10,7 +10,6 @@ import hashlib
 import base64
 import random
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 
 from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected
 
@@ -68,7 +67,6 @@ class RakCarClient:
         self.websocket = None
         self.running = False
         self.reconnect_attempts = 0
-        self.max_reconnect_attempts = 999999
         self.reconnect_delay = 5
         self.invocation_counter = 0
         self.devices = []
@@ -80,7 +78,6 @@ class RakCarClient:
         self.message_timeout = 60
 
         self.ping_interval = 15
-        self.last_ping_time = 0
 
         # Event to signal when devices are ready
         self.devices_ready = asyncio.Event()
@@ -389,6 +386,9 @@ class RakCarClient:
                 raise ProtocolError("Watch subscription rejected")
             self.watch_confirmed = True
             self.devices_ready.set()
+            # Republish existing observations so availability reflects subscription ACK.
+            for device_id, snapshot in self.device_states.items():
+                self._state_callback(device_id, snapshot)
             return
         if invocation_id != self.get_devices_invocation_id:
             return

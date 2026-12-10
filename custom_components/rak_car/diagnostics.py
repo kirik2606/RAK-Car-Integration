@@ -1,8 +1,8 @@
 """Redacted aggregate diagnostics: never emit device or account identifiers."""
-from homeassistant.const import Platform
+from .const import DOMAIN
 
 async def async_get_config_entry_diagnostics(hass, entry):
-    client = hass.data["rak_car"][entry.entry_id].client
+    client = hass.data[DOMAIN][entry.entry_id].client
     return {
         "transport_connected": client.websocket is not None,
         "subscription_confirmed": client.watch_confirmed,

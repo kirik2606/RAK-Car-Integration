@@ -7,3 +7,7 @@ Draft only; not a release. This change removes the global publication throttle; 
 ## Checkpoint 2
 
 Async HTTP through the HA-managed session, explicit auth failure handling, retry-after, reauth flow, no guessed token from session ID, watch completion gating, per-field observation timestamps, disconnect invalidation, aggregate diagnostics, command allowlist and explicit flat capability list. No claim that the real cloud uses this capability schema or watch completion pattern; unsupported responses fail closed. Need redacted provider evidence before stable release. Dynamic discovery, complete HA lifecycle and field staleness policy remain open. No real cloud or vehicle access.
+
+## Checkpoint 3 — candidate packaging
+
+The Marketplace ZIP is built deterministically, with manifest and icon validation, SHA-256 and no bytecode. The HA Core 2026.12.0 smoke workflow runs in a network-disabled container; it is a runtime smoke test, not a full HA entry lifecycle or UI test. A manual release workflow requires green main CI, complete ROADMAP, explicit version and evidence file, release notes and approval. It cannot publish the current development state. The evidence file and stable release notes are intentionally absent. Local assets now preserve user edits. Full migration, real schema and physical validation remain release blockers.

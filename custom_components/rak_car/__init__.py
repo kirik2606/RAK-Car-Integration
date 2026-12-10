@@ -3,13 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import shutil
 from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady, ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .http_transport import CloudError, InvalidCredentials
@@ -24,59 +23,24 @@ PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.BINARY_SENSOR, Platform.B
 
 
 async def _setup_www_files(hass: HomeAssistant) -> None:
-    """Copy visualization files (SVG, PNG) to www directory."""
-    try:
-        # Source: integration's www directory
-        integration_path = Path(__file__).parent
-        source_dir = integration_path / "www" / "rak_car"
+    """Copy only bundled assets, using the executor and preserving user edits."""
+    source = Path(__file__).parent / "www" / DOMAIN
+    destination = Path(hass.config.path("www")) / DOMAIN
 
-        # Destination: HA's www directory
-        www_dir = Path(hass.config.path("www"))
-        dest_dir = www_dir / "rak_car"
-
-        if not source_dir.exists():
-            _LOGGER.debug("No www files found in integration directory")
+    def copy_assets():
+        if not source.is_dir():
             return
+        destination.mkdir(parents=True, exist_ok=True)
+        for file in source.iterdir():
+            if file.is_file() and file.suffix in {".svg", ".png"}:
+                target = destination / file.name
+                if not target.exists() and not target.is_symlink():
+                    shutil.copyfile(file, target)
 
-        # Create destination directory with proper permissions
-        def setup_dest_dir():
-            if dest_dir.exists():
-                # Fix permissions if directory already exists
-                try:
-                    dest_dir.chmod(0o755)
-                    _LOGGER.debug("Fixed permissions for existing www/rak_car/ directory")
-                except Exception as e:
-                    _LOGGER.warning(f"Could not fix permissions for www/rak_car/: {e}")
-            else:
-                # Create with proper permissions
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest_dir.chmod(0o755)
-
-        await hass.async_add_executor_job(setup_dest_dir)
-
-        # Copy all SVG and PNG files
-        copied_count = 0
-        for file in source_dir.glob("*"):
-            if file.suffix in [".svg", ".png"]:
-                dest_file = dest_dir / file.name
-                try:
-                    # Always overwrite to ensure latest version
-                    def copy_with_perms():
-                        shutil.copy2(file, dest_file)
-                        dest_file.chmod(0o644)
-
-                    await hass.async_add_executor_job(copy_with_perms)
-                    copied_count += 1
-                except Exception as e:
-                    _LOGGER.warning(f"Failed to copy {file.name}: {e}")
-
-        if copied_count > 0:
-            _LOGGER.info(f"Installed {copied_count} files to www/rak_car/")
-
-    except PermissionError:
-        _LOGGER.error("Permission denied when copying SVG files. Check file permissions for /config/www/")
-    except Exception as e:
-        _LOGGER.warning(f"Failed to setup www files: {e}")
+    try:
+        await hass.async_add_executor_job(copy_assets)
+    except OSError:
+        _LOGGER.warning("Bundled dashboard assets could not be copied")
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -146,8 +110,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise
         raise ConfigEntryNotReady("Cloud device discovery timed out") from None
 
-    # Setup platforms
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    # Setup platforms; failed forwarding must not leave the transport alive.
+    try:
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    except BaseException:
+        client.stop()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        hass.data[DOMAIN].pop(f"{entry.entry_id}_task", None)
+        raise
 
     # Reconnect is registered once; each loaded entry owns its client.
     if not hass.services.has_service(DOMAIN, "reconnect"):
