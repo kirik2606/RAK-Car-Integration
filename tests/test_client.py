@@ -115,7 +115,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.c.devices_ready.is_set())
         self.assertTrue(self.c.watch_confirmed)
 
-    async def test_bare_completion_is_not_command_acceptance(self):
+    async def test_bare_completion_is_acknowledged_not_command_acceptance(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
         self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
@@ -123,8 +123,25 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         invocation_id = self.ws.sent[-1]["invocationId"]
         await self.c._handle_record({"type": 3, "invocationId": invocation_id})
-        self.assertFalse(await attempt)
-        self.assertEqual(self.c.command_unknown, 1)
+        self.assertTrue(await attempt)
+        self.assertEqual(self.c.command_acknowledged, 1)
+        self.assertEqual(self.c.command_completed, 0)
+        self.assertEqual(self.c.command_unknown, 0)
+        self.assertEqual(len(self.ws.sent), 1)
+
+    async def test_object_completion_restores_original_button_contract(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOff"))
+        await asyncio.sleep(0)
+        await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[-1]["invocationId"],
+                                     "result": {"code": 0, "data": {"private": "token@private.invalid"}}})
+        self.assertTrue(await attempt)
+        self.assertEqual(self.c.command_acknowledged, 1)
+        self.assertEqual(self.c.command_completed, 0)
+        report = self.c.command_response_shapes["GuardOff"]
+        self.assertEqual(report["fields"]["code"]["value"], 0)
+        self.assertNotIn("token@", repr(report))
+        self.assertNotIn("private", repr(report))
         self.assertEqual(len(self.ws.sent), 1)
 
     async def test_explicit_acceptance_is_not_physical_confirmation(self):

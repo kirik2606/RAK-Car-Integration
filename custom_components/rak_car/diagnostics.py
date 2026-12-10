@@ -31,6 +31,8 @@ async def async_get_config_entry_diagnostics(hass, entry):
         "reconnects": client.reconnect_count,
         "command_attempts": client.command_attempts,
         "command_completions": client.command_completed,
+        "command_acknowledged_unverified": client.command_acknowledged,
+        "command_response_shapes": client.command_response_shapes,
         "command_unknown": client.command_unknown,
         "command_rejected": client.command_rejected,
         "cloud_access_denied": client.access_denied,

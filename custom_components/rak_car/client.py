@@ -17,6 +17,7 @@ from .protocol import RecordParser, ProtocolError
 from .state_model import merge_state
 from .schema_evidence import SchemaEvidence
 from .capabilities import COMMANDS, capability_status
+from .command_result import completion_outcome
 from .event_log import EventLog
 
 _LOGGER = logging.getLogger(__name__)
@@ -63,6 +64,8 @@ class RakCarClient:
         self.received_events = 0
         self.command_attempts = 0
         self.command_completed = 0
+        self.command_acknowledged = 0
+        self.command_response_shapes = {}
         self.command_unknown = 0
         self.command_rejected = 0
         self.access_denied = False
@@ -342,7 +345,9 @@ class RakCarClient:
         self.command_attempts += 1
         started = time.monotonic()
         completed = False
+        acknowledged = False
         rejected = False
+        result = {}
         self.invocation_counter += 1
         invocation_id = str(self.invocation_counter)
         request = {"type": 1, "invocationId": invocation_id, "target": command,
@@ -355,9 +360,13 @@ class RakCarClient:
                 self.event_log.add("command_sent", command=command)
                 result = await future
                 completed = result.get("success") is True
+                acknowledged = result.get("acknowledged") is True
                 rejected = result.get("rejected") is True
-                self.last_ack_seconds = time.monotonic() - started
-                return completed
+                if "response_shape" in result:
+                    self.last_ack_seconds = time.monotonic() - started
+                    self.command_response_shapes[command] = result["response_shape"]
+                # Original HA button contract, not physical confirmation.
+                return acknowledged
         except (TimeoutError, OSError, CloudError, ConnectionClosed):
             return False
         finally:
@@ -367,14 +376,17 @@ class RakCarClient:
             self._busy_devices.discard(device_id)
             if completed:
                 self.command_completed += 1
+            elif acknowledged:
+                self.command_acknowledged += 1
             elif rejected:
                 self.command_rejected += 1
             else:
                 self.command_unknown += 1
             self.event_log.add(
-                "command_accepted" if completed else "command_rejected" if rejected else "command_unknown",
+                "command_accepted" if completed else "command_acknowledged" if acknowledged
+                else "command_rejected" if rejected else "command_unknown",
                 command=command, elapsed_ms=(time.monotonic() - started) * 1000,
-                result_type=result.get("result_type") if "result" in locals() else None,
+                result_type=result.get("result_type"),
             )
 
     def handle_event_object(self, arguments):
@@ -391,6 +403,9 @@ class RakCarClient:
         observed = self.field_observed_at.setdefault(device_id, {})
         monotonic = self.field_observed_monotonic.setdefault(device_id, {})
         self.schema_evidence.observe_patch(patch)
+        for key in ("guard", "central_lock", "ignition_switch", "connection_state"):
+            if key in patch and previous.get(key) != patch[key]:
+                self.event_log.add("state_transition", field=key, state=patch[key])
         # Clear cached observations across an explicit vehicle connection transition.
         if ("connection_state" in patch
                 and (patch["connection_state"] != "Connected"
@@ -446,12 +461,7 @@ class RakCarClient:
                                                     or result.get("success") is False))
         future = self.pending_invocations.get(invocation_id)
         if future is not None and not future.done():
-            # A bare SignalR completion proves only that the invocation ended.
-            # Do not assume it means the cloud accepted a vehicle command.
-            accepted = not failed and (result is True or (
-                isinstance(result, dict) and result.get("success") is True
-            ))
-            future.set_result({"success": accepted, "rejected": failed, "result_type": self.schema_evidence.shape(result)})
+            future.set_result(completion_outcome(result, error))
         if invocation_id == self.watch_invocation_id:
             self.schema_evidence.watch_result = self.schema_evidence.shape(result)
             self.watch_invocation_id = None

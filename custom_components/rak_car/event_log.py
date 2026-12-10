@@ -10,7 +10,7 @@ EVENTS = frozenset({
     "vehicle_connection_changed", "session_closed", "session_error",
     "reconnect_scheduled", "access_denied", "reauth_required",
     "command_not_sent", "command_sent", "command_accepted", "command_rejected",
-    "command_unknown", "http_status", "cooldown", "setup_failed",
+    "command_unknown", "command_acknowledged", "state_transition", "http_status", "cooldown", "setup_failed",
 })
 STAGES = frozenset({"version", "check_login", "authorization", "negotiate",
                     "websocket", "handshake", "discovery", "watch", "receive",
@@ -21,12 +21,20 @@ KINDS = frozenset({"CloudError", "TokenRejected", "InvalidCredentials", "AccessD
                    "ConnectionClosedOK", "OSError", "CancelledError", "other"})
 RESULTS = frozenset({"null", "boolean", "object", "string", "array", "integer", "number", "other"})
 
+STATE_VALUES = {
+    "guard": {"SafeGuardOff", "SafeGuardOn", "SafeGuardOnWithEngine"},
+    "central_lock": {"Open", "Close"},
+    "ignition_switch": {"EngineOffKeyOnAcc", "EngineOffKeyOnIgnition",
+                        "EngineOffNoKey", "EngineOff", "EngineStarted", "EngineStarting"},
+    "connection_state": {"ConnectFailed", "Connected", "Disconnected", "WaitingForConnect"},
+}
+
 class EventLog:
     def __init__(self):
         self._events = deque(maxlen=400)
 
     def add(self, event, *, stage=None, command=None, error_kind=None, status=None,
-            elapsed_ms=None, delay_seconds=None, count=None, result_type=None):
+            elapsed_ms=None, delay_seconds=None, count=None, result_type=None, field=None, state=None):
         if event not in EVENTS:
             return
         item = {"at_utc": datetime.now(timezone.utc).isoformat(), "event": event}
@@ -38,6 +46,9 @@ class EventLog:
                            ("delay_seconds", delay_seconds), ("count", count)):
             if type(value) in (int, float) and isfinite(value) and 0 <= value <= 1e9:
                 item[key] = round(value, 3)
+        if event == "state_transition" and isinstance(field, str) and field in STATE_VALUES:
+            item["field"] = field
+            item["state"] = state if isinstance(state, str) and state in STATE_VALUES[field] else "<unknown>"
         self._events.append(item)
 
     def report(self):

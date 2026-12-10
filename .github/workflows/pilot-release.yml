@@ -1,11 +1,11 @@
-name: Publish owner pilot 1.0.0-rc.2
+name: Publish owner pilot 1.0.0-rc.3
 on:
   push:
-    branches: ['release/1.0.0-rc.2']
+    branches: ['release/1.0.0-rc.3']
   workflow_dispatch:
 permissions: {}
 concurrency:
-  group: rak-car-owner-pilot-1.0.0-rc.2
+  group: rak-car-owner-pilot-1.0.0-rc.3
   cancel-in-progress: false
 jobs:
   core:
@@ -21,7 +21,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/validate.yml
   publish:
-    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/1.0.0-rc.2'
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/1.0.0-rc.3'
     needs: [core, package, validation]
     runs-on: ubuntu-24.04
     permissions:
@@ -41,18 +41,18 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          test "$(gh api "repos/$REPO/branches/release%2F1.0.0-rc.2" --jq .commit.sha)" = "$sha"
-          python -c 'import json; assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "1.0.0-rc.2"'
+          test "$(gh api "repos/$REPO/branches/release%2F1.0.0-rc.3" --jq .commit.sha)" = "$sha"
+          python -c 'import json; assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "1.0.0-rc.3"'
           (cd pilot-assets && sha256sum -c rak_car.zip.sha256)
-          python -c 'import json,zipfile; z=zipfile.ZipFile("pilot-assets/rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "1.0.0-rc.2"; assert z.testzip() is None'
-          if gh release view v1.0.0-rc.2 --repo "$REPO" >/dev/null 2>&1; then
+          python -c 'import json,zipfile; z=zipfile.ZipFile("pilot-assets/rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "1.0.0-rc.3"; assert z.testzip() is None'
+          if gh release view v1.0.0-rc.3 --repo "$REPO" >/dev/null 2>&1; then
             echo "Pilot already published; refusing overwrite"
             exit 1
           fi
-          if git ls-remote --exit-code --tags origin refs/tags/v1.0.0-rc.2 >/dev/null; then
+          if git ls-remote --exit-code --tags origin refs/tags/v1.0.0-rc.3 >/dev/null; then
             echo "Tag already exists; refusing reuse"
             exit 1
           else
             test "$?" -eq 2
           fi
-          gh release create v1.0.0-rc.2 --repo "$REPO" --target "$sha" --prerelease --title "RAK Car Integration 1.0.0-rc.2 — owner pilot" --notes-file docs/RELEASE_1.0.0-rc.2.md pilot-assets/rak_car.zip pilot-assets/rak_car.zip.sha256
+          gh release create v1.0.0-rc.3 --repo "$REPO" --target "$sha" --prerelease --title "RAK Car Integration 1.0.0-rc.3 — owner pilot" --notes-file docs/RELEASE_1.0.0-rc.3.md pilot-assets/rak_car.zip pilot-assets/rak_car.zip.sha256
