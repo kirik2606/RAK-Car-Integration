@@ -231,11 +231,34 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.c.send_command(1, "GuardOn"))
         self.assertEqual(self.ws.sent, [])
 
-    async def test_disconnected_clears_previous_fields(self):
+    async def test_vehicle_disconnected_retains_previous_fields_without_refreshing_receipt(self):
         self.c.handle_event_object([{"device_id": 1, "device_state": {"connection_state": "Connected", "speed": 0}}])
+        observed = self.c.field_observed_at[1]["speed"]
+        received = self.c.field_observed_monotonic[1]["speed"]
         self.c.handle_event_object([{"device_id": 1, "device_state": {"connection_state": "Disconnected"}}])
-        self.assertNotIn("speed", self.c.device_states[1])
-        self.assertNotIn("speed", self.c.field_observed_at[1])
+        self.assertEqual(self.c.device_states[1]["speed"], 0)
+        self.assertEqual(self.c.field_observed_at[1]["speed"], observed)
+        self.assertEqual(self.c.field_observed_monotonic[1]["speed"], received)
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
+        await self.c._disconnect()
+        self.assertEqual(self.c.device_states, {})
+
+    async def test_field_inventory_unknown_paths_without_values(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "sim_2_vendor": "secret-provider-name",
+            "balance2": {"value": 987.654, "currency": "secret-currency"},
+            "private@example.invalid": {"other": "secret-token"},
+            "custom_fields": {"private_name": "secret-token"},
+            "geo": {"lat": 51.123456}, "serial_no": "sensitive123",
+        }}])
+        report = self.c.schema_evidence.inventory.report()
+        paths = report["paths"]
+        self.assertEqual(paths["event.device_state.sim_2_vendor"]["types"], ["string"])
+        self.assertEqual(paths["event.device_state.balance2.value"]["types"], ["number"])
+        self.assertTrue(paths["event.device_state.custom_fields"]["opaque"])
+        for secret in ("secret-provider-name", "987.654", "secret-currency", "private@example",
+                       "secret-token", "private_name", "51.123456", "sensitive123"):
+            self.assertNotIn(secret, repr(report))
 
 
 if __name__ == "__main__":

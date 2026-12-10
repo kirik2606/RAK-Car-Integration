@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, SENSOR_TYPES
-from .state_model import number_value
+from .state_model import number_value, gsm_percent
 from .coordinator import RakCarDataUpdateCoordinator
 from .entity_discovery import register_device_entities
 
@@ -131,6 +131,8 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
         """Return the state of the sensor."""
         device_state = self.coordinator.devices.get(self._device_id, {})
         value = get_nested_value(device_state, self._state_key)
+        if self._state_key == "gsm_level":
+            return gsm_percent(value)
         if self._attr_native_unit_of_measurement is not None or self._attr_state_class is not None:
             bounds = {
                 "geo.lat": (-90, 90), "geo.lon": (-180, 180),

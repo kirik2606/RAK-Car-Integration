@@ -13,6 +13,7 @@ NUMERIC_FIELDS = frozenset({
     "geo_ext.gnss_azimuth", "balance.value",
 })
 from .capabilities import COMMANDS, capability_status
+from .field_inventory import FieldInventory
 # Only short enum-like tokens from the known enum fields. Review before sharing.
 ENUM_TOKEN = re.compile(r"[A-Za-z][A-Za-z_]{0,31}\Z")
 MAX_VARIANTS = 12
@@ -20,6 +21,7 @@ MAX_VARIANTS = 12
 
 class SchemaEvidence:
     def __init__(self):
+        self.inventory = FieldInventory()
         self.enums = {}
         self.types = {}
         self.capability_shapes = set()
@@ -89,6 +91,7 @@ class SchemaEvidence:
 
     def report(self):
         return {
+            "field_inventory": self.inventory.report(),
             "enum_candidates": {k: sorted(v) for k, v in sorted(self.enums.items())},
             "field_types": {k: sorted(v) for k, v in sorted(self.types.items())},
             "capability_shapes": sorted(self.capability_shapes),

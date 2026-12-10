@@ -17,7 +17,7 @@ _LOGGER = logging.getLogger(__name__)
 SLOW_FIELDS = frozenset({"accum_voltage", "fuel_level", "inside_temp",
                          "outside_temp", "engine_temp", "gsm_level", "balance"})
 FLUSH_SECONDS = 0.75
-# Local observation-age policy, not a provider measurement or SLA.
+# Local observation-age metadata only; do not expire last-known display values.
 MAX_OBSERVATION_AGE = 120
 AGE_CHECK_SECONDS = 5
 
@@ -33,6 +33,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self._flushes = {}
         self._age_timer = None
         self._stale = set()
+        self._connection_epoch = {}
         self.published_events = 0
         self.coalesced_events = 0
         self._catalog_listeners = set()
@@ -92,6 +93,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         if pending is None:
             return
         state, observed, received = pending
+        previous = self.devices.get(device_id, {})
+        if previous.get("connection_state") != state.get("connection_state"):
+            self._connection_epoch[device_id] = received.get("connection_state", monotonic())
         self.devices = {**self.devices, device_id: state}
         self.observed = {**self.observed, device_id: observed}
         self.observed_monotonic = {**self.observed_monotonic, device_id: received}
@@ -103,8 +107,17 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
 
     def _recompute_stale(self):
         threshold = monotonic() - MAX_OBSERVATION_AGE
-        self._stale = {(device, key) for device, fields in self.observed_monotonic.items()
-                       for key, received in fields.items() if received <= threshold}
+        self._stale = {
+            (device, key)
+            for device, fields in self.observed_monotonic.items()
+            for key, received in fields.items()
+            if received <= threshold or (
+                key != "connection_state" and (
+                    self.devices.get(device, {}).get("connection_state") != "Connected"
+                    or received < self._connection_epoch.get(device, float("-inf"))
+                )
+            )
+        }
 
     @callback
     def _check_age(self):
@@ -121,7 +134,8 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         quality = ("stale" if (device_id, key) in self._stale else
                    "unverified" if observed is not None else "unknown")
         return {"field_observed_at": observed.isoformat() if observed else None,
-                "vehicle_measured_at": None, "quality": quality}
+                "vehicle_measured_at": None, "quality": quality,
+                "last_known": quality == "stale"}
 
     def field_available(self, device_id, key):
         state = self.devices.get(device_id)
@@ -129,12 +143,8 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             return False
         if key in {"last_update", "last_device_exchange_time", "serial_no"}:
             return True
-        received = self.observed_monotonic.get(device_id, {})
-        if key == "connection_state":
-            return key in received and (device_id, key) not in self._stale
-        return (state.get("connection_state") == "Connected"
-                and "connection_state" in received and key in received
-                and (device_id, key) not in self._stale)
+        # Availability is field presence in this cloud session, not physical freshness.
+        return key in self.observed_monotonic.get(device_id, {})
 
     @callback
     def handle_disconnect(self) -> None:
@@ -149,6 +159,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.observed = {}
         self.observed_monotonic = {}
         self._stale.clear()
+        self._connection_epoch.clear()
         self.async_set_updated_data(self.devices)
 
     async def _async_update_data(self):

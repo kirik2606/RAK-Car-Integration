@@ -67,8 +67,26 @@ async def run():
         coordinator.observed_monotonic[1]["speed"] = monotonic() - 121
         coordinator._age_timer.cancel()
         coordinator._check_age()
-        assert not sensor.available
+        assert sensor.available and sensor.native_value == 0
         assert sensor.extra_state_attributes["quality"] == "stale"
+        assert sensor.extra_state_attributes["last_known"] is True
+        # Keep last-known fields during a vehicle-only outage.
+        client.field_observed_at[1]["connection_state"] = datetime.now(timezone.utc)
+        client.field_observed_monotonic[1]["connection_state"] = monotonic()
+        parked = {"connection_state": "Disconnected", "speed": 0,
+                  "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.2, "gsm_level": 4}
+        client.field_observed_at[1]["gsm_level"] = now
+        client.field_observed_monotonic[1]["gsm_level"] = monotonic()
+        coordinator.handle_device_update(1, parked)
+        assert sensor.available and tracker.available and voltage.available
+        assert voltage.native_value == 12.2
+        assert voltage.extra_state_attributes["quality"] == "stale"
+        gsm = RakCarSensor(coordinator, 1, "Synthetic", "Test", "gsm_level", "GSM", "%", None, None, "gsm_level", SensorStateClass.MEASUREMENT)
+        assert gsm.native_value == 40
+        client.field_observed_monotonic[1]["connection_state"] = monotonic()
+        coordinator.handle_device_update(1, {**parked, "connection_state": "Connected"})
+        assert voltage.available and voltage.extra_state_attributes["quality"] == "stale"
+        print("PASS: parked/offline last-known values, observation age and GSM scaling")
         # Pending snapshots must never reappear after disconnect.
         coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
                                               "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.3})

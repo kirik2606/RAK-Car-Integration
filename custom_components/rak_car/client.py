@@ -403,16 +403,13 @@ class RakCarClient:
         observed = self.field_observed_at.setdefault(device_id, {})
         monotonic = self.field_observed_monotonic.setdefault(device_id, {})
         self.schema_evidence.observe_patch(patch)
+        self.schema_evidence.inventory.observe("event", event)
         for key in ("guard", "central_lock", "ignition_switch", "connection_state"):
             if key in patch and previous.get(key) != patch[key]:
                 self.event_log.add("state_transition", field=key, state=patch[key])
-        # Clear cached observations across an explicit vehicle connection transition.
-        if ("connection_state" in patch
-                and (patch["connection_state"] != "Connected"
-                     or previous.get("connection_state") not in (None, "Connected"))):
-            previous = {}
-            observed.clear()
-            monotonic.clear()
+        # Vehicle sleep/offline is not loss of the cloud session. Retain
+        # last-known fields and their original receipt times. Explicit null
+        # replaces the value; transport loss still clears snapshots.
         now = datetime.now(timezone.utc)
         received = time.monotonic()
         for key, value in patch.items():
@@ -461,9 +458,11 @@ class RakCarClient:
                                                     or result.get("success") is False))
         future = self.pending_invocations.get(invocation_id)
         if future is not None and not future.done():
+            self.schema_evidence.inventory.observe("command_result", result)
             future.set_result(completion_outcome(result, error))
         if invocation_id == self.watch_invocation_id:
             self.schema_evidence.watch_result = self.schema_evidence.shape(result)
+            self.schema_evidence.inventory.observe("watch_result", result)
             self.watch_invocation_id = None
             if failed:
                 raise ProtocolError("Watch subscription rejected")
@@ -489,6 +488,7 @@ class RakCarClient:
         self.devices = devices
         self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
         self.schema_evidence.observe_devices(devices)
+        self.schema_evidence.inventory.observe("discovery_result", result)
         if devices:
             await self.watch_devices([d["device_id"] for d in devices])
         self._session_discovered = True

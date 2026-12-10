@@ -40,7 +40,7 @@ def binary_value(key, value):
     if key in _DOORS:
         return True if value == "Open" else False if value == "Close" else None
     if key == "connection_state":
-        return True if value == "Connected" else False if value == "Disconnected" else None
+        return True if value == "Connected" else False if value in {"Disconnected", "ConnectFailed", "WaitingForConnect"} else None
     if key == "guard":
         return value != "SafeGuardOff"
     if key == "alarm":
@@ -68,3 +68,9 @@ def number_value(value, minimum=None, maximum=None):
     if maximum is not None and value > maximum:
         return None
     return value
+
+
+def gsm_percent(value):
+    """Owner-confirmed display scaling: provider level 0..10 to percent."""
+    level = number_value(value, 0, 10)
+    return None if level is None else level * 10
