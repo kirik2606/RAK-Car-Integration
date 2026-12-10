@@ -410,6 +410,15 @@ class RakCarClient:
         # Vehicle sleep/offline is not loss of the cloud session. Retain
         # last-known fields and their original receipt times. Explicit null
         # replaces the value; transport loss still clears snapshots.
+        # A reported card removal invalidates cached SIM2-specific readings.
+        # When a card is reinserted, wait for new values rather than reuse an old balance.
+        if patch.get("sim_2_is_plugged") is False or patch.get("is_dual_sim") is False:
+            previous = {key: value for key, value in previous.items()
+                        if key not in {"sim_2_vendor", "balance_sim2", "gsm_level_sim2"}}
+            for path in list(observed):
+                if path in {"sim_2_vendor", "balance_sim2", "gsm_level_sim2"} or path.startswith("balance_sim2."):
+                    observed.pop(path, None)
+                    monotonic.pop(path, None)
         now = datetime.now(timezone.utc)
         received = time.monotonic()
         for key, value in patch.items():
@@ -428,6 +437,13 @@ class RakCarClient:
                 observed[key] = now
                 monotonic[key] = received
         snapshot = merge_state(previous, patch)
+        if snapshot.get("sim_2_is_plugged") is False or snapshot.get("is_dual_sim") is False:
+            for key in ("sim_2_vendor", "balance_sim2", "gsm_level_sim2"):
+                snapshot.pop(key, None)
+            for path in list(observed):
+                if path in {"sim_2_vendor", "balance_sim2", "gsm_level_sim2"} or path.startswith("balance_sim2."):
+                    observed.pop(path, None)
+                    monotonic.pop(path, None)
         self.device_states[device_id] = snapshot
         self.received_events += 1
         if self.received_events == 1:

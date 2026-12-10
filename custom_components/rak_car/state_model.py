@@ -4,7 +4,7 @@ from math import isfinite
 
 
 # Candidate nested patch semantics, to be verified against redacted fixtures.
-MERGE_OBJECTS = frozenset({"geo", "geo_ext", "balance"})
+MERGE_OBJECTS = frozenset({"geo", "geo_ext", "balance", "balance_sim2"})
 
 
 def merge_state(previous, patch):
@@ -74,3 +74,8 @@ def gsm_percent(value):
     """Owner-confirmed display scaling: provider level 0..10 to percent."""
     level = number_value(value, 0, 10)
     return None if level is None else level * 10
+
+
+def second_sim_present(state):
+    """Require actual boolean evidence of dual-SIM hardware and a plugged SIM2."""
+    return state.get("is_dual_sim") is True and state.get("sim_2_is_plugged") is True

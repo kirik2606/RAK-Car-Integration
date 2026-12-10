@@ -243,6 +243,17 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         await self.c._disconnect()
         self.assertEqual(self.c.device_states, {})
 
+    async def test_removed_sim2_does_not_restore_old_balance(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "is_dual_sim": True, "sim_2_is_plugged": True, "balance_sim2": {"value": 12}}}])
+        self.assertEqual(self.c.device_states[1]["balance_sim2"]["value"], 12)
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "sim_2_is_plugged": False, "balance_sim2": {"value": 0}}}])
+        self.assertNotIn("balance_sim2", self.c.device_states[1])
+        self.assertNotIn("balance_sim2.value", self.c.field_observed_at[1])
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"sim_2_is_plugged": True}}])
+        self.assertNotIn("balance_sim2", self.c.device_states[1])
+
     async def test_field_inventory_unknown_paths_without_values(self):
         self.c.handle_event_object([{"device_id": 1, "device_state": {
             "sim_2_vendor": "secret-provider-name",

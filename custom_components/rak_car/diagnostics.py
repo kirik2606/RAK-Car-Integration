@@ -1,7 +1,7 @@
 """Redacted aggregate diagnostics: never emit device or account identifiers."""
 from .const import DOMAIN
 from .capabilities import COMMANDS
-from .state_model import nested_value, number_value, gsm_percent
+from .state_model import nested_value, number_value, gsm_percent, second_sim_present
 
 async def async_get_config_entry_diagnostics(hass, entry):
     coordinator = hass.data[DOMAIN][entry.entry_id]
@@ -21,7 +21,15 @@ async def async_get_config_entry_diagnostics(hass, entry):
                 "available": coordinator.field_available(device_id, path),
                 "quality": coordinator.field_attributes(device_id, path)["quality"],
             }
-        readings.append({"current_readings": values,
+        # Only non-identifying presence flags and numeric signal levels.
+        sim = {key: current.get(key) if type(current.get(key)) is bool else None
+               for key in ("is_dual_sim", "sim_1_is_plugged", "sim_2_is_plugged")}
+        sim["sim2_entities_expected"] = second_sim_present(current)
+        for key in ("active_slot_number", "gsm_level_sim1", "gsm_level_sim2"):
+            sim[key] = number_value(current.get(key))
+        for key in ("balance", "balance_sim2"):
+            sim[key + "_numeric_present"] = number_value(nested_value(current, key + ".value")) is not None
+        readings.append({"current_readings": values, "sim": sim,
                          "commands": {cmd: client.command_availability_reason(device_id, cmd)
                                       for cmd in sorted(COMMANDS)}})
     return {

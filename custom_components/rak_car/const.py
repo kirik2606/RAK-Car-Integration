@@ -81,3 +81,11 @@ BUTTON_TYPES = {
     "autolaunch_on": ("Autolaunch On", "AutolaunchOn", "mdi:engine"),
     "autolaunch_off": ("Autolaunch Off", "AutolaunchOff", "mdi:engine-off"),
 }
+
+# Optional read-only SIM2 fields observed in owner diagnostics, not guessed.
+# Per-SIM level is kept in provider units pending scale verification.
+SIM2_SENSOR_TYPES = {
+    "sim2_vendor": ("SIM 2 Operator", None, None, "mdi:sim", "sim_2_vendor", None),
+    "sim2_balance": ("SIM 2 Balance", None, None, "mdi:cash", "balance_sim2.value", None),
+    "sim2_signal_level": ("SIM 2 Signal Level", None, None, "mdi:signal", "gsm_level_sim2", None),
+}

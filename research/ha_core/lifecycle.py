@@ -85,6 +85,26 @@ async def run():
             other = registry.async_get_entity_id("sensor", "rak_car", "rak_car_202_speed")
             assert original and other and original != other
             assert float(hass.states.get(original).state) == 0
+            # No SIM2 entities for single-SIM or unknown capability devices.
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_sim2_balance") is None
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_202_sim2_balance") is None
+            first = FakeClient.instances[0]
+            from datetime import datetime, timezone
+            from time import monotonic
+            sim = {"is_dual_sim": True, "sim_2_is_plugged": True, "balance_sim2": {"value": -1.5, "currency": "RUB"}, "sim_2_vendor": "Synthetic", "gsm_level_sim2": 4}
+            paths = ["is_dual_sim", "sim_2_is_plugged", "balance_sim2.value", "balance_sim2.currency", "sim_2_vendor", "gsm_level_sim2"]
+            first.field_observed_at[101].update({k: datetime.now(timezone.utc) for k in paths})
+            first.field_observed_monotonic[101].update({k: monotonic() for k in paths})
+            first.callback(101, {"connection_state": "Connected", "speed": 0, **sim})
+            await hass.async_block_till_done()
+            sim2 = registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_sim2_balance")
+            assert sim2 and float(hass.states.get(sim2).state) == -1.5
+            assert hass.states.get(sim2).attributes["currency"] == "RUB"
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_202_sim2_balance") is None
+            first.callback(101, {"connection_state": "Connected", "speed": 0, **sim, "sim_2_is_plugged": False})
+            await hass.async_block_till_done()
+            assert hass.states.get(sim2).state == "unavailable"
+            print("PASS: optional SIM2 discovery, single-SIM isolation and removal")
             # Test HA's own local-brand resolver, not merely ZIP file presence.
             from homeassistant.components.brands import _read_brand_file
             from PIL import Image

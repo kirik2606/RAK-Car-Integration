@@ -60,6 +60,15 @@ class StateTests(unittest.TestCase):
         self.assertTrue(state.binary_value("connection_state", "Connected"))
         self.assertFalse(state.binary_value("connection_state", "Disconnected"))
 
+    def test_optional_second_sim_requires_both_flags(self):
+        for state_value in ({}, {"is_dual_sim": True}, {"is_dual_sim": True, "sim_2_is_plugged": False},
+                            {"is_dual_sim": False, "sim_2_is_plugged": True},
+                            {"is_dual_sim": "true", "sim_2_is_plugged": True}):
+            self.assertFalse(state.second_sim_present(state_value))
+        self.assertTrue(state.second_sim_present({"is_dual_sim": True, "sim_2_is_plugged": True}))
+        merged = state.merge_state({"balance_sim2": {"currency": "RUB", "value": 4}}, {"balance_sim2": {"value": -2}})
+        self.assertEqual(merged["balance_sim2"], {"currency": "RUB", "value": -2})
+
     def test_numeric_invalid(self):
         for value in (None, True, "nan", "inf", "Unknown", -1):
             self.assertIsNone(state.number_value(value, 0))
