@@ -3,10 +3,9 @@
     "step": {
       "user": {
         "title": "RAK Car Integration",
-        "description": "Enter your monitoring.tecel.ru credentials",
+        "description": "Choose your vehicle telematics provider.",
         "data": {
-          "email": "Email",
-          "password": "Password"
+          "provider": "Vehicle alarm provider"
         }
       },
       "reauth_confirm": {
@@ -15,16 +14,93 @@
         "data": {
           "password": "Password"
         }
+      },
+      "prizrak": {
+        "title": "Prizrak (TEC)",
+        "description": "Enter the credentials of your vehicle account.",
+        "data": {
+          "email": "Login / email",
+          "password": "Password"
+        }
+      },
+      "pandora": {
+        "title": "Pandora / PanDECT",
+        "description": "Enter your Pandora Connect account. The community API may reject accounts requiring a new authentication challenge.",
+        "data": {
+          "email": "Login / email",
+          "password": "Password"
+        }
+      },
+      "starline": {
+        "title": "StarLine application",
+        "description": "Obtain your own App ID and App Secret in the [official developer portal](https://my.starline.ru/developer). Do not use another application's keys.",
+        "data": {
+          "app_id": "App ID",
+          "app_secret": "App Secret"
+        }
+      },
+      "starline_login": {
+        "title": "StarLine account",
+        "description": "Sign in with your StarLine ID. The server may request CAPTCHA or an SMS code.",
+        "data": {
+          "email": "Login",
+          "password": "Password"
+        }
+      },
+      "starline_captcha": {
+        "title": "StarLine CAPTCHA",
+        "description": "[Open the CAPTCHA from StarLine in your browser]({captcha_url}), then enter the displayed code here.",
+        "data": {
+          "captcha_code": "CAPTCHA code"
+        }
+      },
+      "starline_mfa": {
+        "title": "StarLine two-factor authentication",
+        "description": "Enter the SMS code sent by StarLine. Never share it outside this setup form.",
+        "data": {
+          "sms_code": "SMS code"
+        }
+      },
+      "zont": {
+        "title": "ZONT",
+        "description": "Use your own API token or obtain one with the documented password authentication.",
+        "menu_options": {
+          "zont_token": "Existing API token",
+          "zont_password": "Login and password"
+        }
+      },
+      "zont_token": {
+        "title": "ZONT API token",
+        "description": "Open the [ZONT account](https://my.zont.online/) if you need to manage your token. Use the developer/integrator contact email required by the ZONT API as X-ZONT-Client. The account login identifies this configuration.",
+        "data": {
+          "email": "Account login / email",
+          "client_email": "API developer / integrator contact email",
+          "token": "API token"
+        }
+      },
+      "zont_password": {
+        "title": "ZONT password authentication",
+        "description": "A token will be requested using the documented API. Your password is not stored. Enter the developer/integrator contact email required by the ZONT API.",
+        "data": {
+          "email": "Account login",
+          "client_email": "API developer / integrator contact email",
+          "password": "Password"
+        }
       }
     },
     "error": {
-      "invalid_auth": "Invalid email or password",
+      "invalid_auth": "Credentials or challenge code rejected",
       "cannot_connect": "Failed to connect to cloud service",
-      "unknown": "Unexpected error occurred"
+      "unknown": "Unexpected error occurred",
+      "access_denied": "Provider refused access. Review account permissions.",
+      "no_vehicles": "No compatible vehicles found"
     },
     "abort": {
       "already_configured": "This account is already configured",
-      "reauth_successful": "Reauthentication successful"
+      "reauth_successful": "Reauthentication successful",
+      "wrong_account": "Sign in to the same configured account.",
+      "no_vehicles": "No compatible vehicles found",
+      "unknown": "Unknown provider"
     }
   },
   "options": {

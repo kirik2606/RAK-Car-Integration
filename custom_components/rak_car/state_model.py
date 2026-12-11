@@ -35,6 +35,8 @@ _DOORS = {"driver_door", "front_pass_door", "rear_left_door", "rear_right_door",
 _UNKNOWN = {"", "unknown", "none", "null", "unavailable", "unrecognized"}
 
 def binary_value(key, value):
+    if key in {"engine_running", "doors", "siren"}:
+        return value if type(value) is bool else None
     if not isinstance(value, str) or value.strip().lower() in _UNKNOWN:
         return None
     if key in _DOORS:

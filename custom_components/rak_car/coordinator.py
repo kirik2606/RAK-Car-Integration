@@ -106,7 +106,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
 
     def _recompute_stale(self):
-        threshold = monotonic() - MAX_OBSERVATION_AGE
+        threshold = monotonic() - getattr(self.client, "max_observation_age", MAX_OBSERVATION_AGE)
         self._stale = {
             (device, key)
             for device, fields in self.observed_monotonic.items()

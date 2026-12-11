@@ -49,6 +49,8 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
         await client.authenticate()
     except InvalidCredentials:
         raise InvalidAuth from None
+    except AccessDenied:
+        raise
     except CloudError:
         raise CannotConnect from None
 
@@ -128,7 +130,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_update_reload_and_abort(self._reauth_entry, data_updates=data)
         await self.async_set_unique_id(unique)
         self._abort_if_unique_id_configured()
-        return self.async_create_entry(title=title, data=data)
+        label = data.get(CONF_EMAIL)
+        return self.async_create_entry(title=f"{title} · {label}" if label else title, data=data)
 
     async def _validate_external(self, data):
         client = make_external_client(self.hass, data, lambda device, state: None)

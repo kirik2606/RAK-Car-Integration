@@ -3,10 +3,9 @@
     "step": {
       "user": {
         "title": "RAK Car Integration",
-        "description": "Введите учетные данные от monitoring.tecel.ru",
+        "description": "Выберите производителя автомобильной сигнализации.",
         "data": {
-          "email": "Email",
-          "password": "Пароль"
+          "provider": "Производитель сигнализации"
         }
       },
       "reauth_confirm": {
@@ -15,16 +14,93 @@
         "data": {
           "password": "Пароль"
         }
+      },
+      "prizrak": {
+        "title": "Призрак (TEC)",
+        "description": "Введите данные своей учётной записи.",
+        "data": {
+          "email": "Логин / почта",
+          "password": "Пароль"
+        }
+      },
+      "pandora": {
+        "title": "Pandora / PanDECT",
+        "description": "Введите данные Pandora Connect. Неофициальный API может отклонить аккаунт при новом сценарии подтверждения входа.",
+        "data": {
+          "email": "Логин / почта",
+          "password": "Пароль"
+        }
+      },
+      "starline": {
+        "title": "Приложение StarLine",
+        "description": "Получите собственные App ID и App Secret в [официальном кабинете разработчика](https://my.starline.ru/developer). Не используйте чужие ключи приложения.",
+        "data": {
+          "app_id": "App ID",
+          "app_secret": "App Secret"
+        }
+      },
+      "starline_login": {
+        "title": "Учётная запись StarLine",
+        "description": "Войдите в StarLine ID. Сервер может запросить CAPTCHA или SMS-код.",
+        "data": {
+          "email": "Логин",
+          "password": "Пароль"
+        }
+      },
+      "starline_captcha": {
+        "title": "CAPTCHA StarLine",
+        "description": "[Откройте CAPTCHA, выданную StarLine, в браузере]({captcha_url}), затем введите показанный код здесь.",
+        "data": {
+          "captcha_code": "Код CAPTCHA"
+        }
+      },
+      "starline_mfa": {
+        "title": "Двухфакторная авторизация StarLine",
+        "description": "Введите SMS-код, присланный StarLine. Не передавайте код вне этой формы настройки.",
+        "data": {
+          "sms_code": "SMS-код"
+        }
+      },
+      "zont": {
+        "title": "ZONT",
+        "description": "Используйте собственный API-токен или получите его штатным методом авторизации по паролю.",
+        "menu_options": {
+          "zont_token": "Готовый API-токен",
+          "zont_password": "Логин и пароль"
+        }
+      },
+      "zont_token": {
+        "title": "API-токен ZONT",
+        "description": "При необходимости откройте [личный кабинет ZONT](https://my.zont.online/). Укажите контактную почту разработчика или интегратора, требуемую API в X-ZONT-Client. Логин аккаунта идентифицирует эту настройку.",
+        "data": {
+          "email": "Логин / почта аккаунта",
+          "client_email": "Контактная почта разработчика / интегратора API",
+          "token": "API-токен"
+        }
+      },
+      "zont_password": {
+        "title": "Авторизация ZONT по паролю",
+        "description": "Токен будет запрошен документированным методом API. Пароль не сохраняется. Укажите контактную почту разработчика или интегратора, требуемую API.",
+        "data": {
+          "email": "Логин аккаунта",
+          "client_email": "Контактная почта разработчика / интегратора API",
+          "password": "Пароль"
+        }
       }
     },
     "error": {
-      "invalid_auth": "Неверный email или пароль",
+      "invalid_auth": "Данные авторизации или код отклонены",
       "cannot_connect": "Не удалось подключиться к облачному сервису",
-      "unknown": "Произошла неизвестная ошибка"
+      "unknown": "Произошла неизвестная ошибка",
+      "access_denied": "Сервис отказал в доступе. Проверьте права аккаунта.",
+      "no_vehicles": "Совместимые автомобили не найдены"
     },
     "abort": {
       "already_configured": "Этот аккаунт уже настроен",
-      "reauth_successful": "Авторизация обновлена"
+      "reauth_successful": "Авторизация обновлена",
+      "wrong_account": "Войдите в тот же аккаунт, который был настроен ранее.",
+      "no_vehicles": "Совместимые автомобили не найдены",
+      "unknown": "Неизвестный производитель"
     }
   },
   "options": {

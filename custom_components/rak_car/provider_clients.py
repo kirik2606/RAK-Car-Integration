@@ -146,6 +146,10 @@ class ExternalClient:
             self.devices = catalog
             self.catalog_callback(catalog)
 
+    def entity_signature(self, device_id):
+        record = self.records.get(device_id)
+        return (frozenset(self.supported.get(device_id, set())), record[2] if record else frozenset())
+
     def supports_field(self, device_id, path):
         return path == "last_update" or path in self.supported.get(device_id, set())
 
@@ -188,12 +192,13 @@ class ExternalClient:
                 self.command_unknown += 1
         except (InvalidCredentials, TokenRejected):
             self.command_unknown += 1
-            self._ready = False
+            self._running = False
+            self._lost()
             self.auth_failed_callback()
         except AccessDenied:
             self.command_unknown += 1
-            self._ready = False
             self._running = False
+            self._lost()
         except asyncio.CancelledError:
             self.command_unknown += 1
             raise
@@ -218,7 +223,8 @@ class ExternalClient:
     async def run(self):
         self._running = True
         try:
-            self.publish(self.initial_records)
+            self.publish(self.initial_records, fresh=getattr(self, "fresh_paths", None))
+            self.initial_records = {}
             self.devices_ready.set()
             delay = self.interval
             while self._running:
@@ -264,6 +270,8 @@ class StarlineClient(ExternalClient):
     async def _authenticate(self):
         session = self.data["starline_session"]
         self.data["_account"] = str(session["user_id"])
+        if not self.account_id.isdigit():
+            raise CloudError("Invalid StarLine account ID")
         await self._renew()
 
     async def _renew(self):
@@ -325,7 +333,9 @@ class StarlineClient(ExternalClient):
             if raw.get("status") not in (0, 1, "0", "1"):
                 continue
             device = StarlineDevice()
-            device.update(raw)
+            device.update({**raw, "balance": raw.get("balance") or {},
+                           "functions": raw.get("functions") or [],
+                           "car_state": raw.get("car_state") or {}})
             if raw_id in self._obd:
                 device.update_obd(self._obd[raw_id])
             state = starline_state(device)
@@ -343,6 +353,10 @@ class StarlineClient(ExternalClient):
                 fresh_paths[key] -= {"route", "fuel_level", "fuel_percent"}
         self.fresh_paths = fresh_paths
         return records
+
+    def _lost(self):
+        self._obd.clear()
+        super()._lost()
 
     async def _send(self, source, command):
         await self._renew()
@@ -492,6 +506,7 @@ class PandoraClient(ExternalClient):
         self._running = True
         try:
             self.publish(self.initial_records)
+            self.initial_records = {}
             self.devices_ready.set()
             delay = self.interval
             while self._running:

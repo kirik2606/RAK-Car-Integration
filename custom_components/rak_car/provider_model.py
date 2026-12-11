@@ -40,7 +40,7 @@ def starline_state(device):
     put(out, "connection_state", boolean(device.online, "Connected", "Disconnected"))
     put(out, "guard", boolean(car.get("arm"), "SafeGuardOn", "SafeGuardOff"))
     put(out, "ignition_switch", boolean(car.get("run"), "EngineOn", "EngineOff"))
-    put(out, "engine_running", car.get("ign") if type(car.get("ign")) is bool else None)
+    # StarLine ign is the remote engine command state, not independent engine-running evidence.
     for key in ("hood", "trunk"):
         put(out, key, boolean(car.get(key), "Open", "Close"))
     put(out, "doors", car.get("door") if type(car.get("door")) is bool else None)
@@ -54,14 +54,16 @@ def starline_state(device):
     if device.balance:
         put(out, "balance", {"value": device.balance.get("value"),
                              "currency": device.balance.get("currency")})
-    gsm = num(device.gsm_level_percent)
+    gsm = num(device.gsm_level_percent) if device.online else None
     if gsm is not None and 0 <= gsm <= 100:
         out["gsm_level"] = gsm / 10
     # Fuel units vary. Do not treat percent as liters.
     if device.fuel:
         fuel = num(device.fuel.get("val"))
-        if device.fuel.get("type") == "percent" and fuel is not None and 0 <= fuel <= 100:
+        if device.fuel.get("type") == "percents" and fuel is not None and 0 <= fuel <= 100:
             out["fuel_percent"] = fuel
+        elif device.fuel.get("type") == "litres" and fuel is not None and fuel >= 0:
+            out["fuel_level"] = fuel
     return out
 
 
@@ -75,6 +77,9 @@ def pandora_state(device, flags):
                       "rpm": "engine_rpm", "speed": "speed", "route": "mileage"}.items():
         put(out, key, num(getattr(state, attr, None)))
     coordinates(out, state.latitude, state.longitude)
+    fuel = num(state.fuel)
+    if fuel is not None and 0 <= fuel <= 100:
+        out["fuel_percent"] = fuel
     put(out, "connection_state", boolean(state.is_online, "Connected", "Disconnected"))
     bits = state.bit_state
     if bits is not None:
