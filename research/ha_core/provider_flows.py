@@ -148,7 +148,7 @@ async def run():
             coordinator = hass.data["rak_car"][removed.entry_id]
             key = coordinator.catalog[0]["device_id"]
             device_registry = dr.async_get(hass)
-            device = device_registry.async_get_device(identifiers={("rak_car", key)})
+            device = device_registry.async_get_device_by_identifier(("rak_car", key), removed.entry_id)
             assert device is not None
             assert await rak_car.async_remove_config_entry_device(hass, removed, device)
             device_registry.async_remove_device(device.id)
@@ -157,7 +157,7 @@ async def run():
             coordinator.client.publish(await coordinator.client.refresh())
             await hass.async_block_till_done()
             assert not coordinator.catalog
-            assert device_registry.async_get_device(identifiers={("rak_car", key)}) is None
+            assert device_registry.async_get_device_by_identifier(("rak_car", key), removed.entry_id) is None
             assert await hass.config_entries.async_reload(removed.entry_id)
             await hass.async_block_till_done()
             assert not hass.data["rak_car"][removed.entry_id].catalog

@@ -193,7 +193,7 @@ async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEnt
     Removing the account itself uses HA's ordinary config-entry removal/unload.
     Persist hidden identifiers so an active cloud catalog cannot recreate them.
     """
-    if entry.entry_id not in device_entry.config_entries:
+    if getattr(device_entry, "config_entry_id", None) != entry.entry_id:
         return False
     identifiers = {str(identifier) for domain, identifier in device_entry.identifiers if domain == DOMAIN}
     if not identifiers:

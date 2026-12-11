@@ -219,6 +219,42 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.supports_field(key, "inside_temp"))
 
 
+    async def test_actual_provider_command_payloads_and_no_retry(self):
+        for cls, provider in ((clients.StarlineClient, "starline"), (clients.ZontClient, "zont")):
+            client = cls(None, {"provider": provider, "_account": "42"}, lambda *_: None)
+            client._renew = AsyncMock()
+            client._request = AsyncMock(return_value={"ok": True})
+            for command in ("GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"):
+                client._request.reset_mock()
+                accepted = await client._send("12", command)
+                self.assertEqual(client._request.await_count, 1)
+                args, kwargs = client._request.call_args
+                if provider == "starline":
+                    field = "arm" if command.startswith("Guard") else "ign"
+                    self.assertEqual(args, ("POST", "v1/device/12/set_param"))
+                    self.assertEqual(kwargs["json"], {"type": field, field: int(command.endswith("On"))})
+                    self.assertTrue(accepted)
+                else:
+                    self.assertEqual(args, ("POST", "set_io_port"))
+                    self.assertEqual(kwargs["json"], model.zont_command("12", command))
+                    self.assertFalse(accepted)
+
+    async def test_pandora_command_sent_is_only_cloud_ack(self):
+        package = types.ModuleType("pandora_cas")
+        package.__path__ = []
+        enums = types.ModuleType("pandora_cas.enums")
+        enums.CommandID = SimpleNamespace(LOCK=1, UNLOCK=2, START_ENGINE=3, STOP_ENGINE=4)
+        client = clients.PandoraClient(None, {"provider": "pandora", "_account": "42"}, lambda *_: None)
+        client.account = SimpleNamespace(BASE_URL="https://example.invalid", access_token="synthetic")
+        device = SimpleNamespace(device_id=12, is_online=True)
+        client.http = FakeHTTP([{"action_result": {"12": "sent"}}, {"action_result": {"12": "rejected"}}])
+        with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.enums": enums}):
+            self.assertTrue(await client._send(device, "GuardOn"))
+            self.assertFalse(await client._send(device, "GuardOff"))
+        self.assertEqual(len(client.http.calls), 2)
+        self.assertEqual(client.http.calls[0][2]["data"], {"id": 12, "command": 1})
+        self.assertEqual(client.http.calls[1][2]["data"], {"id": 12, "command": 2})
+
     async def test_polling_providers_guard_read_uses_cloud_only(self):
         cases = [
             (clients.StarlineClient, {"devices": [{"device_id": 12, "car_state": {"arm": True}}]},

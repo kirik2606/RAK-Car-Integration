@@ -77,6 +77,7 @@ class ExternalClient:
         self._guard_refresh_event = asyncio.Event()
         self._guard_refresh_pending = {}
         self._guard_refresh_not_before = 0.0
+        self._provider_not_before = 0.0
         self.stage = "authentication"
         self.websocket = None  # legacy reconnect service never touches another provider
         self.command_attempts = 0
@@ -174,8 +175,10 @@ class ExternalClient:
     def command_availability_reason(self, device_id, command):
         if not self.supports_command(device_id, command):
             return "unsupported"
-        if not self._ready or device_id in self.pending:
+        if not self._ready or device_id in self.pending or self._io_lock.locked():
             return "unavailable"
+        if monotonic() < self._provider_not_before:
+            return "rate_limited"
         if self.device_states.get(device_id, {}).get("connection_state") != "Connected":
             return "vehicle_offline"
         if monotonic() - self.last_seen.get(device_id, 0) > self.max_observation_age:
@@ -189,6 +192,8 @@ class ExternalClient:
         if command not in COMMANDS or not self.command_available(device_id, command):
             return False
         self.pending.add(device_id)
+        dispatched = False
+        sent_at = None
         try:
             async with self._io_lock:
                 # Revalidate after acquiring the account I/O lock. Do not retry.
@@ -197,11 +202,15 @@ class ExternalClient:
                         or record[1].get("connection_state") != "Connected"
                         or monotonic() - self.last_seen.get(device_id, 0) > self.max_observation_age):
                     return False
+                if monotonic() < self._provider_not_before:
+                    return False
                 self.command_attempts += 1
+                dispatched = True
+                sent_at = monotonic()
                 async with asyncio.timeout(timeout):
                     accepted = await self._send(record[3], command)
                 if command in ("GuardOn", "GuardOff") and self._running:
-                    self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command)
+                    self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
                 if accepted:
                     self.command_acknowledged += 1
                     return True
@@ -218,6 +227,18 @@ class ExternalClient:
         except asyncio.CancelledError:
             self.command_unknown += 1
             raise
+        except CloudError as exc:
+            self.command_unknown += 1
+            if exc.retry_after:
+                self._provider_not_before = max(self._provider_not_before, monotonic() + exc.retry_after)
+                self._guard_refresh_not_before = max(self._guard_refresh_not_before, self._provider_not_before)
+                self._guard_refresh_pending.clear()
+            elif dispatched and self._running and command in ("GuardOn", "GuardOff"):
+                self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
+        except (TimeoutError, aiohttp.ClientError, OSError):
+            self.command_unknown += 1
+            if dispatched and self._running and command in ("GuardOn", "GuardOff"):
+                self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
         except Exception:
             self.command_unknown += 1
         finally:
@@ -239,8 +260,8 @@ class ExternalClient:
         self.last_seen.clear()
         self.disconnect()
 
-    def _schedule_guard_refresh(self, source_id, command):
-        now = monotonic()
+    def _schedule_guard_refresh(self, source_id, command, *, sent_at=None):
+        now = monotonic() if sent_at is None else sent_at
         expected = "SafeGuardOn" if command == "GuardOn" else "SafeGuardOff"
         self._guard_refresh_pending[self.device_key(source_id)] = {
             "expected": expected, "sent": now, "deadline": now + self.guard_refresh_window,
@@ -786,17 +807,20 @@ class PandoraClient(ExternalClient):
 
     async def _send(self, source, command):
         from pandora_cas.enums import CommandID
-        from pandora_cas.errors import AuthenticationError
 
         mapping = {"GuardOn": CommandID.LOCK, "GuardOff": CommandID.UNLOCK,
                    "AutolaunchOn": CommandID.START_ENGINE, "AutolaunchOff": CommandID.STOP_ENGINE}
         if not source.is_online:
             return False
-        try:
-            await source.async_remote_command(mapping[command], ensure_complete=False)
-        except AuthenticationError:
-            raise InvalidCredentials("Pandora authentication rejected") from None
-        return True
+        # Same endpoint and payload as the upstream library. Use bounded
+        # transport because upstream conflates HTTP 400..403 and can obscure 429.
+        result, _ = await self.http.request(
+            "POST", self.account.BASE_URL + "/api/devices/command",
+            params={"access_token": self.account.access_token},
+            data={"id": source.device_id, "command": int(mapping[command])},
+        )
+        actions = result.get("action_result")
+        return isinstance(actions, dict) and actions.get(str(source.device_id)) == "sent"
 
 
 def make_external_client(hass, data, *args, **kwargs):
