@@ -1,0 +1,42 @@
+{
+  "scope": "standalone-rak-car-1.0.0",
+  "baseline": "eacd3ccaa7c4f88b2b02bca868fbcc5de8e459a6",
+  "owner_release_approval": {
+    "status": "approved",
+    "date": "2026-12-11",
+    "basis": "Владелец сообщил, что финальную ручную проверку провёл сам, всё работает, новую диагностику не требуется, выпуск завершить."
+  },
+  "owner_readonly_validation": {
+    "status": "owner_reported_pass",
+    "basis": "Общая ручная эксплуатационная проверка подтверждена владельцем; независимого протокола по каждому сценарию rc.6 нет."
+  },
+  "ci_baseline": {
+    "status": "passed",
+    "runs": [
+      48724548597,
+      48724548539,
+      48724548697
+    ],
+    "basis": "26 офлайн-тестов, HA Core 2026.12.0, упаковка, HACS, hassfest; финальная версия повторно проверяется до публикации."
+  },
+  "marketplace_ui": {
+    "status": "not_independently_verified",
+    "basis": "Пакет и HACS validation пройдены; отдельный UI-сценарий не записан."
+  },
+  "migration_rollback": {
+    "status": "not_independently_verified",
+    "basis": "Новый домен, ручная миграция и откат описаны; лабораторные reload/registry тесты не равны миграции старого домена."
+  },
+  "rak_ha_contract": {
+    "status": "deferred",
+    "basis": "Отдельный проект, PR #12 открыт; поддержка нового источника не входит в этот самостоятельный выпуск."
+  },
+  "provider_schema": {
+    "status": "partial",
+    "basis": "Реальная телеметрия и четыре команды проверялись в предыдущих RC; часть raw полей и модели оборудования не подтверждены."
+  },
+  "performance": {
+    "status": "partial",
+    "basis": "Trailing flush проверен в лаборатории; полного p95/p99, CPU/RSS и Recorder отчёта нет."
+  }
+}

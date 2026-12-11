@@ -1,5 +1,8 @@
 name: Publish stable RAK Car Integration
 on:
+  push:
+    branches: [main]
+    paths: ['release_evidence.json', 'custom_components/rak_car/manifest.json', 'docs/RELEASE_1.0.0.md']
   workflow_dispatch:
     inputs:
       confirm:
@@ -11,8 +14,53 @@ concurrency:
   group: rak-car-stable
   cancel-in-progress: false
 jobs:
-  release:
-    if: github.ref == 'refs/heads/main' && inputs.confirm == 'RELEASE-1.0.0'
+  preflight:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.confirm == 'RELEASE-1.0.0')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Require explicit owner approval, frozen runtime and truthful evidence
+        run: |
+          set -euo pipefail
+          python scripts/build_package.py --release --version 1.0.0 --output "$RUNNER_TEMP/rak_car.zip"
+      - name: Reject runtime changes relative to tested candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          baseline="$(gh api "repos/$REPO/git/ref/tags/v1.0.0-rc.6" --jq .object.sha)"
+          test "$baseline" = eacd3ccaa7c4f88b2b02bca868fbcc5de8e459a6
+          gh api "repos/$REPO/git/trees/$baseline?recursive=1" --jq '.tree[] | select(.type == "blob" and (.path | startswith("custom_components/rak_car/")) and .path != "custom_components/rak_car/manifest.json") | [.sha,.path] | @tsv' | sort > "$RUNNER_TEMP/rc-files"
+          git ls-tree -r HEAD custom_components/rak_car | awk '$4 != "custom_components/rak_car/manifest.json" {print $3 "\t" $4}' | sort > "$RUNNER_TEMP/stable-files"
+          diff -u "$RUNNER_TEMP/rc-files" "$RUNNER_TEMP/stable-files"
+          gh api "repos/$REPO/contents/custom_components/rak_car/manifest.json?ref=$baseline" --jq .content | base64 -d > "$RUNNER_TEMP/rc-manifest.json"
+          python -c 'import json,sys; old=json.load(open(sys.argv[1])); new=json.load(open("custom_components/rak_car/manifest.json")); assert old.pop("version")=="1.0.0-rc.6"; assert new.pop("version")=="1.0.0"; assert old==new' "$RUNNER_TEMP/rc-manifest.json"
+  core:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/core.yml
+  package:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package.yml
+  validation:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate.yml
+  publish:
+    needs: [preflight, core, package, validation]
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -24,7 +72,11 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.13'
-      - name: Require green main and complete evidence
+      - uses: actions/download-artifact@v4
+        with:
+          name: rak-car-lab-package
+          path: stable-assets
+      - name: Require exact tested package and all validation jobs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -32,12 +84,14 @@ jobs:
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$sha"
-          for workflow in core.yml package.yml validate.yml; do
-            result="$(gh api "repos/$REPO/actions/workflows/$workflow/runs?head_sha=$sha&event=push&branch=main&per_page=20" --jq '.workflow_runs | sort_by(.created_at) | last | .conclusion // ""')"
+          for job in 'core / offline' 'package / package' 'validation / hassfest' 'validation / hacs'; do
+            result="$(gh api "repos/$REPO/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq ".jobs[] | select(.name == \"$job\") | .conclusion")"
             test "$result" = success
           done
           python scripts/build_package.py --release --version 1.0.0 --output "$RUNNER_TEMP/rak_car.zip"
-          test -s docs/RELEASE_1.0.0.md
+          (cd stable-assets && sha256sum -c rak_car.zip.sha256)
+          cmp "$RUNNER_TEMP/rak_car.zip" stable-assets/rak_car.zip
+          cmp "$RUNNER_TEMP/rak_car.zip.sha256" stable-assets/rak_car.zip.sha256
       - name: Publish one immutable stable release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,4 +110,4 @@ jobs:
           else
             test "$?" -eq 2
           fi
-          gh release create v1.0.0 --repo "$REPO" --target "$sha" --title "RAK Car Integration 1.0.0" --notes-file docs/RELEASE_1.0.0.md "$RUNNER_TEMP/rak_car.zip" "$RUNNER_TEMP/rak_car.zip.sha256"
+          gh release create v1.0.0 --repo "$REPO" --target "$sha" --title "RAK Car Integration 1.0.0" --notes-file docs/RELEASE_1.0.0.md stable-assets/rak_car.zip stable-assets/rak_car.zip.sha256

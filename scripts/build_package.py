@@ -27,13 +27,25 @@ def build(output, version=None, release=False):
     if release:
         if manifest["version"] != "1.0.0":
             raise ValueError("Not the approved stable version")
-        if "- [ ]" in (ROOT / "ROADMAP.md").read_text():
-            raise ValueError("Release roadmap incomplete")
+        # Owner approved the frozen standalone scope; retain the broader roadmap
+        # and distinguish deferred/unverified work from actual passed checks.
         evidence = json.loads((ROOT / "release_evidence.json").read_text())
-        required = {"ha_core", "marketplace_ui", "migration_rollback", "rak_ha_contract",
-                    "provider_schema", "owner_readonly_validation", "owner_release_approval"}
-        if set(evidence) != required or not all(isinstance(v, str) and v.strip() for v in evidence.values()):
-            raise ValueError("Missing release evidence")
+        if evidence.get("scope") != "standalone-rak-car-1.0.0" or evidence.get("baseline") != "eacd3ccaa7c4f88b2b02bca868fbcc5de8e459a6":
+            raise ValueError("Unexpected release scope or baseline")
+        expected = {"owner_release_approval": "approved",
+                    "owner_readonly_validation": "owner_reported_pass",
+                    "ci_baseline": "passed",
+                    "marketplace_ui": "not_independently_verified",
+                    "migration_rollback": "not_independently_verified",
+                    "rak_ha_contract": "deferred",
+                    "provider_schema": "partial",
+                    "performance": "partial"}
+        for name, status in expected.items():
+            entry = evidence.get(name, {})
+            if entry.get("status") != status or not isinstance(entry.get("basis"), str) or not entry["basis"].strip():
+                raise ValueError(f"Missing or inconsistent release evidence: {name}")
+        if not (ROOT / "docs" / "RELEASE_1.0.0.md").is_file():
+            raise ValueError("Missing stable release notes")
     dirs = [p for p in (ROOT / "custom_components").iterdir() if p.is_dir()]
     if dirs != [COMPONENT]:
         raise ValueError("Expected one component")
