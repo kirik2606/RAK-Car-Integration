@@ -197,7 +197,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 key: self._reauth_entry.data[key] for key in (CONF_EMAIL, "client_email")
                 if key in self._reauth_entry.data
             })
-        return self.async_show_form(step_id=step, data_schema=schema, errors=errors)
+        return self.async_show_form(step_id=step, data_schema=schema, errors=errors,
+                                    description_placeholders={"zont_url": "https://my.zont.online/"} if step == "zont_token" else {})
 
     async def async_step_zont_token(self, user_input=None):
         return await self._zont_credentials("zont_token", user_input)
@@ -219,6 +220,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return await self.async_step_starline_login()
         return self.async_show_form(
             step_id="starline",
+            description_placeholders={"developer_url": "https://my.starline.ru/developer"},
             data_schema=vol.Schema({vol.Required("app_id"): str,
                                     vol.Required("app_secret"): self._secret()}),
             errors=errors,

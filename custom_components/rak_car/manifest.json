@@ -15,7 +15,7 @@
   "issue_tracker": "https://github.com/kirik2606/RAK-Car-Integration/issues",
   "requirements": [
     "websockets>=14.0,<17.0",
-    "starline==0.1.5",
+    "starline>=0.1.5",
     "pandora-cas==0.0.16"
   ],
   "version": "2.0.0-rc.1"

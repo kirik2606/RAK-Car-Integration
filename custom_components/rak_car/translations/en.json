@@ -33,7 +33,7 @@
       },
       "starline": {
         "title": "StarLine application",
-        "description": "Obtain your own App ID and App Secret in the [official developer portal](https://my.starline.ru/developer). Do not use another application's keys.",
+        "description": "Obtain your own App ID and App Secret in the [official developer portal]({developer_url}). Do not use another application's keys.",
         "data": {
           "app_id": "App ID",
           "app_secret": "App Secret"
@@ -71,7 +71,7 @@
       },
       "zont_token": {
         "title": "ZONT API token",
-        "description": "Open the [ZONT account](https://my.zont.online/) if you need to manage your token. Use the developer/integrator contact email required by the ZONT API as X-ZONT-Client. The account login identifies this configuration.",
+        "description": "Open the [ZONT account]({zont_url}) if you need to manage your token. Use the developer/integrator contact email required by the ZONT API as X-ZONT-Client. The account login identifies this configuration.",
         "data": {
           "email": "Account login / email",
           "client_email": "API developer / integrator contact email",
