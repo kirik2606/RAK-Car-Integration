@@ -15,6 +15,7 @@ from .state_model import number_value, gsm_percent, second_sim_present, optional
 from .optional_telemetry import OPTIONAL_TELEMETRY
 from .coordinator import RakCarDataUpdateCoordinator
 from .entity_discovery import register_device_entities
+from .custom_sensor import async_setup_custom_sensors
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -104,6 +105,8 @@ async def async_setup_entry(
     entry.async_on_unload(coordinator.async_add_listener(discover_telemetry))
     entry.async_on_unload(coordinator.async_add_catalog_listener(discover_telemetry))
     discover_telemetry()
+
+    async_setup_custom_sensors(hass, entry, coordinator, async_add_entities)
 
 
 def get_nested_value(data: dict, key: str) -> Any:

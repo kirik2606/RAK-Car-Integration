@@ -1,0 +1,15 @@
+{
+  "version": "1.1.0",
+  "owner_release_approval": {
+    "status": "approved",
+    "basis": "User explicitly requested a stable release and confirmed proceeding in the current conversation."
+  },
+  "owner_readonly_validation": {
+    "status": "not_verified_for_new_feature",
+    "basis": "No manual vehicle test of the new feature has been reported."
+  },
+  "ci": {
+    "status": "required_before_publish",
+    "basis": "Final release workflow requires successful core, package, hassfest and HACS checks."
+  }
+}
