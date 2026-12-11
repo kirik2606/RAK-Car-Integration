@@ -26,5 +26,60 @@
       "already_configured": "Этот аккаунт уже настроен",
       "reauth_successful": "Авторизация обновлена"
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Пользовательские датчики",
+        "menu_options": {
+          "add_custom_sensor": "Добавить датчик",
+          "edit_custom_sensor": "Редактировать датчик",
+          "delete_custom_sensor": "Удалить датчик"
+        }
+      },
+      "add_custom_sensor": {
+        "title": "Добавить датчик",
+        "description": "Используйте entity_id существующих сущностей. Например: {{ 60 - (states('sensor.rak_car_123_fuel_level') | float) }}. Результат должен быть числом; при ошибке датчик недоступен.",
+        "data": {
+          "device_id": "Автомобиль",
+          "name": "Название датчика",
+          "template": "Шаблон Jinja2",
+          "unit": "Единица измерения",
+          "icon": "Иконка"
+        }
+      },
+      "edit_custom_sensor": {
+        "title": "Выберите датчик",
+        "data": {
+          "sensor_id": "Датчик"
+        }
+      },
+      "edit_custom_sensor_details": {
+        "title": "Редактировать датчик",
+        "description": "Используйте entity_id существующих сущностей. Например: {{ 60 - (states('sensor.rak_car_123_fuel_level') | float) }}. Результат должен быть числом; при ошибке датчик недоступен.",
+        "data": {
+          "device_id": "Автомобиль",
+          "name": "Название датчика",
+          "template": "Шаблон Jinja2",
+          "unit": "Единица измерения",
+          "icon": "Иконка"
+        }
+      },
+      "delete_custom_sensor": {
+        "title": "Удалить датчик",
+        "description": "Выбранная сущность будет удалена из интеграции.",
+        "data": {
+          "sensor_id": "Датчик"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Введите название (до 100 символов).",
+      "invalid_vehicle": "Выберите доступный автомобиль.",
+      "invalid_template": "Некорректный шаблон."
+    },
+    "abort": {
+      "no_vehicles": "Нет обнаруженных автомобилей. Загрузите интеграцию и повторите попытку."
+    }
   }
 }
