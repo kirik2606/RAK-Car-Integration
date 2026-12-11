@@ -68,7 +68,7 @@ class RakCarCustomSensor(SensorEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, device_id)},
             "name": info.get("name", f"RakCar {device_id}"),
-            "manufacturer": "Vehicle telematics",
+            "manufacturer": info.get("manufacturer", "Vehicle telematics"),
             "model": info.get("model", "Unknown"),
         }
 

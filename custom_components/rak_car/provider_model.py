@@ -1,0 +1,172 @@
+"""Shared vehicle projection for independent cloud providers.
+
+Only explicit, documented values are projected. A missing value is not false.
+RAK sensor keys are retained; provider-specific IDs cannot collide.
+"""
+from math import isfinite
+
+PROVIDERS = {"prizrak": "Призрак (TEC)", "pandora": "Pandora / PanDECT",
+             "starline": "StarLine", "zont": "ZONT"}
+COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"})
+
+
+def num(value):
+    if type(value) not in (int, float):
+        return None
+    return value if isfinite(value) else None
+
+
+def put(out, key, value):
+    if value is not None:
+        out[key] = value
+
+
+def boolean(value, on, off):
+    return on if value is True else off if value is False else None
+
+
+def coordinates(out, lat, lon):
+    lat, lon = num(lat), num(lon)
+    if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:
+        out["geo"] = {"lat": lat, "lon": lon}
+
+
+def starline_state(device):
+    out = {}
+    car = device.car_state or {}
+    for key, attr in {"accum_voltage": "battery_level", "inside_temp": "temp_inner",
+                      "engine_temp": "temp_engine"}.items():
+        put(out, key, num(getattr(device, attr, None)))
+    put(out, "connection_state", boolean(device.online, "Connected", "Disconnected"))
+    put(out, "guard", boolean(car.get("arm"), "SafeGuardOn", "SafeGuardOff"))
+    put(out, "ignition_switch", boolean(car.get("run"), "EngineOn", "EngineOff"))
+    # StarLine ign is the remote engine command state, not independent engine-running evidence.
+    for key in ("hood", "trunk"):
+        put(out, key, boolean(car.get(key), "Open", "Close"))
+    put(out, "doors", car.get("door") if type(car.get("door")) is bool else None)
+    put(out, "alarm", boolean(car.get("alarm"), "On", "Off"))
+    put(out, "parking_brake", boolean(car.get("hbrake"), "On", "Off"))
+    if device.position:
+        coordinates(out, device.position.get("x"), device.position.get("y"))
+        put(out, "geo_ext", {"gnss_sat_used": num(device.position.get("sat_qty"))})
+    if device.mileage:
+        put(out, "route", num(device.mileage.get("val")))
+    if device.balance:
+        put(out, "balance", {"value": device.balance.get("value"),
+                             "currency": device.balance.get("currency")})
+    gsm = num(device.gsm_level_percent) if device.online else None
+    if gsm is not None and 0 <= gsm <= 100:
+        out["gsm_level"] = gsm / 10
+    # Fuel units vary. Do not treat percent as liters.
+    if device.fuel:
+        fuel = num(device.fuel.get("val"))
+        if device.fuel.get("type") == "percents" and fuel is not None and 0 <= fuel <= 100:
+            out["fuel_percent"] = fuel
+        elif device.fuel.get("type") == "litres" and fuel is not None and fuel >= 0:
+            out["fuel_level"] = fuel
+    return out
+
+
+def pandora_state(device, flags):
+    out = {}
+    state = device.state
+    if state is None:
+        return out
+    for key, attr in {"accum_voltage": "voltage", "inside_temp": "interior_temperature",
+                      "outside_temp": "exterior_temperature", "engine_temp": "engine_temperature",
+                      "rpm": "engine_rpm", "speed": "speed", "route": "mileage"}.items():
+        put(out, key, num(getattr(state, attr, None)))
+    coordinates(out, state.latitude, state.longitude)
+    fuel = num(state.fuel)
+    if fuel is not None and 0 <= fuel <= 100:
+        out["fuel_percent"] = fuel
+    put(out, "connection_state", boolean(state.is_online, "Connected", "Disconnected"))
+    bits = state.bit_state
+    if bits is not None:
+        for key, flag in {"driver_door": "DOOR_DRIVER_OPEN", "front_pass_door": "DOOR_PASSENGER_OPEN",
+                          "rear_left_door": "DOOR_BACK_LEFT_OPEN", "rear_right_door": "DOOR_BACK_RIGHT_OPEN",
+                          "hood": "HOOD_OPEN", "trunk": "TRUNK_OPEN"}.items():
+            out[key] = boolean(bool(bits & getattr(flags, flag)), "Open", "Close")
+        out["guard"] = boolean(bool(bits & flags.LOCKED), "SafeGuardOn", "SafeGuardOff")
+        out["alarm"] = boolean(bool(bits & flags.ALARM), "On", "Off")
+        out["ignition_switch"] = boolean(bool(bits & flags.IGNITION), "EngineOn", "EngineOff")
+        out["engine_running"] = bool(bits & flags.ENGINE_RUNNING)
+    return out
+
+
+def zont_state(device, online):
+    out = {}
+    io = device.get("io") or {}
+    put(out, "connection_state", boolean(online, "Connected", "Disconnected"))
+    guard = io.get("guard-state")
+    if guard in ("enabled", "disabled"):
+        out["guard"] = "SafeGuardOn" if guard == "enabled" else "SafeGuardOff"
+    for key in ("hood", "trunk"):
+        put(out, key, boolean(io.get(key), "Open", "Close"))
+    for key, source in {"engine_running": "engine-state", "doors": "doors"}.items():
+        if type(io.get(source)) is bool:
+            out[key] = io[source]
+    put(out, "ignition_switch", boolean(io.get("ignition-state"), "EngineOn", "EngineOff"))
+    # Siren is not necessarily a vehicle alarm; retain a distinct state.
+    if type(io.get("siren")) is bool:
+        out["siren"] = io["siren"]
+    assignments = (device.get("temperature_conf") or {}).get("assignments") or []
+    readings = io.get("temperature") or []
+    keys = {"cabin": "inside_temp", "engine": "engine_temp", "outside": "outside_temp"}
+    for assignment, reading in zip(assignments, readings):
+        if assignment in keys and isinstance(reading, dict) and reading.get("state") == "ok":
+            put(out, keys[assignment], num(reading.get("value")))
+    gsm = io.get("gsm-state") or {}
+    level = num(gsm.get("level"))
+    if level is not None and 0 <= level <= 31:
+        out["gsm_level"] = level * 10 / 31
+    put(out, "sim_1_vendor", gsm.get("operator"))
+    if io.get("balance-value") is not None:
+        out["balance"] = {"value": io["balance-value"]}
+    return out
+
+
+def latest_zont_voltage(response, now, max_age=660):
+    """Decode the documented ztc_state.voltage Delta-time Array.
+
+    Reject malformed or out-of-window observations instead of inventing a
+    reading or labeling an older cached sample as a current measurement.
+    """
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        return None
+    status = response.get("ztc_state")
+    if not isinstance(status, dict):
+        return None
+    values = status.get("voltage")
+    if not isinstance(values, list):
+        return None
+    stamp = None
+    latest = None
+    for sample in values:
+        if not isinstance(sample, list) or len(sample) != 2 or type(sample[0]) is not int:
+            return None
+        delta, raw = sample
+        if delta > 0:
+            current = delta
+        elif delta < 0 and stamp is not None:
+            current = stamp - delta
+        else:
+            return None
+        if stamp is not None and current < stamp:
+            return None
+        stamp = current
+        voltage = num(raw)
+        latest = (stamp, voltage) if voltage is not None and voltage >= 0 else None
+    if latest is None or not 0 <= now - latest[0] <= max_age:
+        return None
+    return latest
+
+
+def zont_command(device_id, command):
+    if command not in COMMANDS:
+        raise ValueError("Unsupported command")
+    if command in ("GuardOn", "GuardOff"):
+        return {"device_id": int(device_id), "portname": "guard-state",
+                "type": "string", "value": "enabled" if command == "GuardOn" else "disabled"}
+    return {"device_id": int(device_id), "portname": "auto-ignition",
+            "type": "auto-ignition", "value": {"state": "engine" if command == "AutolaunchOn" else "disabled"}}

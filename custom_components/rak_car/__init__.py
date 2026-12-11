@@ -14,6 +14,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .http_transport import CloudError, InvalidCredentials, AccessDenied
 
 from .client import RakCarClient
+from .provider_clients import make_external_client
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
 from .coordinator import RakCarDataUpdateCoordinator
 
@@ -48,8 +49,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Copy SVG files on first setup
     await _setup_www_files(hass)
 
-    email = entry.data[CONF_EMAIL]
-    password = entry.data[CONF_PASSWORD]
+    provider = entry.data.get("provider", "prizrak")
 
     # Create coordinator
     coordinator = RakCarDataUpdateCoordinator(hass, None, entry)
@@ -59,16 +59,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Schedule state update in HA event loop."""
         coordinator.handle_device_update(device_id, state)
 
-    client = RakCarClient(
-        email,
-        password,
-        state_update_callback,
-        coordinator.handle_disconnect,
-        session=async_get_clientsession(hass),
-        auth_failed_callback=lambda: entry.async_start_reauth(hass),
-        catalog_callback=coordinator.handle_catalog,
-        allow_commands=True,
-    )
+    if provider == "prizrak":
+        client = RakCarClient(
+            entry.data[CONF_EMAIL],
+            entry.data[CONF_PASSWORD],
+            state_update_callback,
+            coordinator.handle_disconnect,
+            session=async_get_clientsession(hass),
+            auth_failed_callback=lambda: entry.async_start_reauth(hass),
+            catalog_callback=coordinator.handle_catalog,
+            allow_commands=True,
+        )
+    else:
+        def save_provider_data(data):
+            if dict(entry.data) != data:
+                hass.config_entries.async_update_entry(entry, data=data)
+
+        client = make_external_client(
+            hass, entry.data, state_update_callback, coordinator.handle_disconnect,
+            coordinator.handle_catalog, lambda: entry.async_start_reauth(hass),
+            save_provider_data,
+        )
     try:
         await client.authenticate()
     except InvalidCredentials:
@@ -82,6 +93,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady(
             "Cloud authentication unavailable", retry_after=exc.retry_after or None
         ) from None
+
+    except Exception as exc:
+        _LOGGER.warning("Provider setup unavailable (%s)", type(exc).__name__)
+        raise ConfigEntryNotReady("Provider setup unavailable") from None
+
+    if provider != "prizrak":
+        save_provider_data(client.data)
 
     # Store client in coordinator
     coordinator.client = client

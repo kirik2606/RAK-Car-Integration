@@ -1,0 +1,608 @@
+"""Independent provider transports publishing the existing RAK entity contract.
+
+The provider's response is authoritative for capabilities. Never replay a
+vehicle command, including after a timeout or reconnection.
+"""
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from datetime import datetime, timezone
+from hashlib import sha256
+import logging
+from random import uniform
+from time import monotonic, time
+
+import aiohttp
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
+from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
+from .provider_model import COMMANDS, PROVIDERS, latest_zont_voltage, pandora_state, starline_state, zont_command, zont_state
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def leaves(snapshot, prefix=""):
+    """Return observed, non-null scalar paths, not entire nested objects."""
+    result = {}
+    for key, value in snapshot.items():
+        path = prefix + key
+        if isinstance(value, dict):
+            result.update(leaves(value, path + "."))
+        elif value is not None:
+            result[path] = value
+    return result
+
+
+class ExternalClient:
+    """Common catalog, observation and command lifecycle for an account."""
+
+    interval = 300
+    max_observation_age = 660
+
+    def __init__(self, hass, data, update, disconnect=lambda: None,
+                 catalog=lambda devices: None, reauth=lambda: None, save=lambda data: None):
+        self.hass = hass
+        self.data = dict(data)
+        self.provider = self.data["provider"]
+        self.manufacturer = PROVIDERS[self.provider]
+        self.session = async_get_clientsession(hass)
+        self.http = CloudHTTP(self.session)
+        self.update = update
+        self.disconnect = disconnect
+        self.catalog_callback = catalog
+        self.auth_failed_callback = reauth
+        self.save = save
+        self.devices_ready = asyncio.Event()
+        self.devices = []
+        self.device_states = {}
+        self.field_observed_at = {}
+        self.field_observed_monotonic = {}
+        self.field_measured_at = {}
+        self.records = {}
+        self.initial_records = {}
+        self.supported = {}
+        self.last_seen = {}
+        self.pending = set()
+        self._running = False
+        self._ready = False
+        self._io_lock = asyncio.Lock()
+        self.stage = "authentication"
+        self.websocket = None  # legacy reconnect service never touches another provider
+        self.command_attempts = 0
+        self.command_acknowledged = 0
+        self.command_unknown = 0
+        self.reconnect_count = 0
+
+    @property
+    def account_id(self):
+        return str(self.data["_account"])
+
+    def device_key(self, source_id):
+        # Distinguish shared vehicles on separately configured accounts.
+        digest = sha256((self.account_id + ":" + str(source_id)).encode()).hexdigest()[:20]
+        return self.provider + "_" + digest
+
+    def record(self, source_id, name, model, state, commands, source):
+        key = self.device_key(source_id)
+        return key, ({"device_id": key, "name": str(name or "Vehicle"),
+                      "model": str(model or "Unknown"), "manufacturer": self.manufacturer},
+                     state, frozenset(commands) & COMMANDS, source)
+
+    async def authenticate(self):
+        self.stage = "authentication"
+        try:
+            async with asyncio.timeout(90):
+                await self._authenticate()
+                self.stage = "discovery"
+                self.initial_records = await self.refresh()
+        except TokenRejected:
+            raise InvalidCredentials("Provider authentication rejected") from None
+        except (aiohttp.ClientError, TimeoutError, OSError):
+            raise CloudError("Provider unavailable") from None
+        self.stage = "ready"
+
+    async def _authenticate(self):
+        raise NotImplementedError
+
+    async def refresh(self):
+        raise NotImplementedError
+
+    def _publish_one(self, key, record, *, fresh=None):
+        info, snapshot, commands, source = record
+        previous = leaves(self.device_states.get(key, {}))
+        current = leaves(snapshot)
+        now, wall = monotonic(), datetime.now(timezone.utc)
+        observed = self.field_observed_at.setdefault(key, {})
+        received = self.field_observed_monotonic.setdefault(key, {})
+        # Remove fields that disappeared; never turn an absent value into off.
+        for path in set(observed) - set(current):
+            observed.pop(path, None)
+            received.pop(path, None)
+        for path, value in current.items():
+            if fresh is None or path in fresh or path not in previous or previous[path] != value:
+                observed[path] = wall
+                received[path] = now
+        self.device_states[key] = deepcopy(snapshot)
+        self.records[key] = record
+        self.supported.setdefault(key, set()).update(current)
+        self.last_seen[key] = now
+        self.update(key, snapshot)
+
+    def publish(self, records, *, fresh=None):
+        old = set(self.records)
+        self._ready = True
+        for key in old - set(records):
+            self.records.pop(key, None)
+            self.device_states.pop(key, None)
+            self.field_observed_at.pop(key, None)
+            self.field_observed_monotonic.pop(key, None)
+            self.field_measured_at.pop(key, None)
+            self.last_seen.pop(key, None)
+            self.update(key, {})
+        for key, record in records.items():
+            self._publish_one(key, record, fresh=None if fresh is None else fresh.get(key, set()))
+        catalog = [record[0] for record in records.values()]
+        if catalog != self.devices:
+            self.devices = catalog
+            self.catalog_callback(catalog)
+
+    def entity_signature(self, device_id):
+        record = self.records.get(device_id)
+        return (frozenset(self.supported.get(device_id, set())), record[2] if record else frozenset())
+
+    def supports_field(self, device_id, path):
+        return path == "last_update" or path in self.supported.get(device_id, set())
+
+    def supports_command(self, device_id, command):
+        record = self.records.get(device_id)
+        return record is not None and command in record[2]
+
+    def command_availability_reason(self, device_id, command):
+        if not self.supports_command(device_id, command):
+            return "unsupported"
+        if not self._ready or device_id in self.pending:
+            return "unavailable"
+        if self.device_states.get(device_id, {}).get("connection_state") != "Connected":
+            return "vehicle_offline"
+        if monotonic() - self.last_seen.get(device_id, 0) > self.max_observation_age:
+            return "stale"
+        return "available"
+
+    def command_available(self, device_id, command):
+        return self.command_availability_reason(device_id, command) == "available"
+
+    async def send_command(self, device_id, command, timeout=9.0):
+        if command not in COMMANDS or not self.command_available(device_id, command):
+            return False
+        self.pending.add(device_id)
+        try:
+            async with self._io_lock:
+                # Revalidate after acquiring the account I/O lock. Do not retry.
+                record = self.records.get(device_id)
+                if (not self._ready or record is None or command not in record[2]
+                        or record[1].get("connection_state") != "Connected"
+                        or monotonic() - self.last_seen.get(device_id, 0) > self.max_observation_age):
+                    return False
+                self.command_attempts += 1
+                async with asyncio.timeout(timeout):
+                    accepted = await self._send(record[3], command)
+                if accepted:
+                    self.command_acknowledged += 1
+                    return True
+                self.command_unknown += 1
+        except (InvalidCredentials, TokenRejected):
+            self.command_unknown += 1
+            self._running = False
+            self._lost()
+            self.auth_failed_callback()
+        except AccessDenied:
+            self.command_unknown += 1
+            self._running = False
+            self._lost()
+        except asyncio.CancelledError:
+            self.command_unknown += 1
+            raise
+        except Exception:
+            self.command_unknown += 1
+        finally:
+            self.pending.discard(device_id)
+        return False
+
+    async def _send(self, source, command):
+        raise NotImplementedError
+
+    def _lost(self):
+        self._ready = False
+        self.records.clear()
+        self.device_states.clear()
+        self.field_observed_at.clear()
+        self.field_observed_monotonic.clear()
+        self.field_measured_at.clear()
+        self.last_seen.clear()
+        self.disconnect()
+
+    async def run(self):
+        self._running = True
+        try:
+            self.publish(self.initial_records, fresh=getattr(self, "fresh_paths", None))
+            self.initial_records = {}
+            self.devices_ready.set()
+            delay = self.interval
+            while self._running:
+                await asyncio.sleep(delay)
+                if not self._running:
+                    break
+                try:
+                    async with self._io_lock:
+                        async with asyncio.timeout(90):
+                            records = await self.refresh()
+                    self.publish(records, fresh=getattr(self, "fresh_paths", None))
+                    delay = self.interval
+                except (InvalidCredentials, TokenRejected):
+                    self.auth_failed_callback()
+                    break
+                except AccessDenied:
+                    _LOGGER.warning("Provider refused access; automatic requests stopped")
+                    break
+                except Exception as exc:
+                    self._lost()
+                    self.reconnect_count += 1
+                    delay = max(self.interval, getattr(exc, "retry_after", 0) or 0,
+                                min(3600, delay * 2)) + uniform(0, 10)
+                    _LOGGER.warning("Provider update unavailable (%s)", type(exc).__name__)
+        finally:
+            self._lost()
+            self._running = False
+
+    def stop(self):
+        self._running = False
+        self._lost()
+
+
+class StarlineClient(ExternalClient):
+    """StarLine Open API, conservative account-wide cloud polling."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._obd = {}
+        self._obd_index = 0
+        self._next_obd = 0.0
+
+    async def _authenticate(self):
+        session = self.data["starline_session"]
+        self.data["_account"] = str(session["user_id"])
+        if not self.account_id.isdigit():
+            raise CloudError("Invalid StarLine account ID")
+        await self._renew()
+
+    async def _renew(self):
+        session = self.data["starline_session"]
+        if time() + self.interval < session["expires"]:
+            return
+        updated = await StarlineAuth(self.session).exchange(session["slid"])
+        if updated["user_id"] != self.account_id:
+            raise InvalidCredentials("StarLine account changed")
+        self.data["starline_session"] = updated
+        self.save(dict(self.data))
+
+    async def _request(self, method, path, **kwargs):
+        result, _ = await self.http.request(
+            method, STAR_API + path,
+            headers={"Cookie": "slnet=" + self.data["starline_session"]["slnet"]},
+            **kwargs,
+        )
+        star_code(result)
+        return result
+
+    async def refresh(self):
+        from starline import StarlineDevice
+
+        await self._renew()
+        result = await self._request("GET", "v2/user/" + self.account_id + "/user_info")
+        owned = result.get("devices")
+        shared = result.get("shared_devices")
+        if not isinstance(owned, list) or not isinstance(shared, list):
+            raise CloudError("Invalid StarLine device list")
+        # No more than one additional OBD request per ten minutes for the
+        # whole account. Rotate across cars; do not multiply requests per car.
+        all_devices = [(raw, True) for raw in owned] + [(raw, False) for raw in shared]
+        candidates = [raw for raw, _ in all_devices
+                      if isinstance(raw, dict) and str(raw.get("device_id", "")).isdigit()]
+        fresh_obd = None
+        if candidates and monotonic() >= self._next_obd:
+            raw = candidates[self._obd_index % len(candidates)]
+            self._obd_index += 1
+            self._next_obd = monotonic() + 600
+            raw_id = str(raw["device_id"])
+            try:
+                obd = await self._request("GET", "v1/device/" + raw_id + "/obd_params")
+                if isinstance(obd.get("obd_params"), dict):
+                    self._obd[raw_id] = obd["obd_params"]
+                    fresh_obd = raw_id
+            except (InvalidCredentials, TokenRejected, AccessDenied):
+                raise
+            except CloudError as exc:
+                if exc.retry_after:
+                    raise
+                # Unsupported OBD on a model does not hide core telemetry.
+                self._obd.pop(raw_id, None)
+        records, fresh_paths = {}, {}
+        for raw, is_owned in all_devices:
+            if not isinstance(raw, dict) or not str(raw.get("device_id", "")).isdigit():
+                continue
+            raw_id = str(raw["device_id"])
+            if raw.get("status") not in (0, 1, "0", "1"):
+                continue
+            device = StarlineDevice()
+            device.update({**raw, "balance": raw.get("balance") or {},
+                           "functions": raw.get("functions") or [],
+                           "car_state": raw.get("car_state") or {}})
+            if raw_id in self._obd:
+                device.update_obd(self._obd[raw_id])
+            state = starline_state(device)
+            commands = set()
+            if is_owned and device.support_state:
+                car = device.car_state
+                if type(car.get("arm")) is bool:
+                    commands.update(("GuardOn", "GuardOff"))
+                if type(car.get("ign")) is bool:
+                    commands.update(("AutolaunchOn", "AutolaunchOff"))
+            key, record = self.record(raw_id, device.name, device.typename, state, commands, raw_id)
+            records[key] = record
+            fresh_paths[key] = set(leaves(state))
+            if fresh_obd != raw_id:
+                fresh_paths[key] -= {"route", "fuel_level", "fuel_percent"}
+        self.fresh_paths = fresh_paths
+        return records
+
+    def _lost(self):
+        self._obd.clear()
+        super()._lost()
+
+    async def _send(self, source, command):
+        await self._renew()
+        field = "arm" if command.startswith("Guard") else "ign"
+        await self._request("POST", "v1/device/" + source + "/set_param",
+                            json={"type": field, field: 1 if command.endswith("On") else 0})
+        return True  # cloud acknowledgement only, not a physical state update
+
+
+class ZontClient(ExternalClient):
+    """Documented ZONT v1 vehicle states with v3 catalog and online status."""
+
+    async def _authenticate(self):
+        self.data["_account"] = self.data["email"].strip().casefold()
+
+    async def _request(self, method, path, **kwargs):
+        try:
+            result, _ = await self.http.request(
+                method, ZONT_API + path,
+                headers={"X-ZONT-Client": self.data["client_email"],
+                         "X-ZONT-Token": self.data["token"]},
+                **kwargs,
+            )
+        except AccessDenied:
+            # ZONT explicitly documents 403 for revoked tokens. Stop the
+            # current session and require interactive reauthentication.
+            raise TokenRejected("ZONT token rejected") from None
+        if path == "load_data":
+            if not isinstance(result.get("responses"), list):
+                raise CloudError("Invalid ZONT history response")
+        elif result.get("ok") is not True:
+            raise CloudError("ZONT request rejected")
+        return result
+
+    async def refresh(self):
+        modern = await self._request("GET", "widget/v3/devices")
+        legacy = await self._request("POST", "devices", json={"load_io": True})
+        if not isinstance(modern.get("devices"), list) or not isinstance(legacy.get("devices"), list):
+            raise CloudError("Invalid ZONT device list")
+        metadata = {str(item.get("id")): item for item in modern["devices"] if isinstance(item, dict)}
+        records = {}
+        for raw in legacy["devices"]:
+            if not isinstance(raw, dict):
+                continue
+            raw_id = str(raw.get("id", raw.get("device_id", "")))
+            if not raw_id.isdigit():
+                continue
+            current = metadata.get(raw_id, {})
+            info = current.get("device_info") or {}
+            model = info.get("model") or raw.get("devtype")
+            widget = info.get("widget_type") or raw.get("widget_type")
+            if widget != "ztc" and not (isinstance(model, str) and model.upper().startswith("ZTC-")):
+                continue  # never import a home/boiler security zone as a vehicle
+            state = zont_state(raw, current.get("online"))
+            io = raw.get("io") or {}
+            commands = set()
+            if io.get("guard-state") in ("enabled", "disabled"):
+                commands.update(("GuardOn", "GuardOff"))
+            autostart = io.get("auto-ignition")
+            if isinstance(autostart, dict) and autostart.get("available") is True:
+                commands.update(("AutolaunchOn", "AutolaunchOff"))
+            key, record = self.record(raw_id, raw.get("name") or current.get("name"), model,
+                                      state, commands, raw_id)
+            records[key] = record
+        # The public API documents battery voltage in ztc_state history.
+        # Batch all vehicle IDs into one bounded read per normal poll.
+        # Do not request physical updates from the vehicle.
+        self.field_measured_at = {}
+        if records:
+            now = int(time())
+            requests = [{"device_id": int(record[3]), "data_types": ["ztc_state"],
+                         "mintime": now - self.max_observation_age, "maxtime": now}
+                        for record in records.values()]
+            try:
+                history = await self._request("POST", "load_data", json={"requests": requests})
+            except (InvalidCredentials, TokenRejected, AccessDenied):
+                raise
+            except CloudError as exc:
+                if exc.retry_after:
+                    raise
+                # A model may not support ztc_state; core states still work.
+            else:
+                by_id = {str(item.get("device_id")): item for item in history["responses"]
+                         if isinstance(item, dict)}
+                for key, record in records.items():
+                    measurement = latest_zont_voltage(by_id.get(record[3]), now, self.max_observation_age)
+                    if measurement is not None:
+                        stamp, voltage = measurement
+                        record[1]["accum_voltage"] = voltage
+                        self.field_measured_at[key] = {"accum_voltage": datetime.fromtimestamp(stamp, timezone.utc)}
+        return records
+
+    async def _send(self, source, command):
+        await self._request("POST", "set_io_port", json=zont_command(source, command))
+        # The manufacturer's v1 documentation explicitly says ok=true even if
+        # delivery failed. Report outcome unknown, never claim acceptance.
+        return False
+
+
+class PandoraClient(ExternalClient):
+    """Existing Pandora Connect community API library, cloud WebSocket updates."""
+
+    max_observation_age = 180
+
+    async def _authenticate(self):
+        from pandora_cas.account import PandoraOnlineAccount
+        from pandora_cas.errors import AuthenticationError
+
+        # The upstream library logs raw requests, tokens and positions. Pass
+        # a private disabled logger rather than modifying global log levels.
+        logger = logging.Logger("rak_car.private_pandora")
+        logger.disabled = True
+        logger.propagate = False
+        self.account = PandoraOnlineAccount(
+            session=self.session, username=self.data["email"],
+            password=self.data["password"], access_token=self.data.get("access_token"),
+            logger=logger,
+        )
+        try:
+            await self.account.async_authenticate()
+            await self.account.async_refresh_devices()
+        except AuthenticationError:
+            raise InvalidCredentials("Pandora authentication rejected") from None
+        if self.account.user_id is None:
+            raise CloudError("Pandora account identity missing")
+        old_account = self.data.get("_account")
+        if old_account is not None and str(old_account) != str(self.account.user_id):
+            raise InvalidCredentials("Pandora account changed")
+        self.data["_account"] = str(self.account.user_id)
+        self.data["access_token"] = self.account.access_token
+
+    def _record(self, device):
+        from pandora_cas.enums import BitStatus, Features, PandoraDeviceTypes
+
+        if device.type != PandoraDeviceTypes.ALARM:
+            return None
+        state = pandora_state(device, BitStatus)
+        commands = set()
+        if device.state is not None and device.state.bit_state is not None:
+            commands.update(("GuardOn", "GuardOff"))
+            features = device.features
+            if features is not None and Features.AUTOSTART in features and Features.NO_AUTORUN not in features:
+                commands.update(("AutolaunchOn", "AutolaunchOff"))
+        return self.record(device.device_id, device.name, device.model, state, commands, device)
+
+    async def refresh(self):
+        from pandora_cas.errors import AuthenticationError
+
+        try:
+            await self.account.async_request_updates(timestamp=-1)
+        except AuthenticationError:
+            raise InvalidCredentials("Pandora authentication rejected") from None
+        records = {}
+        for device in self.account.devices.values():
+            item = self._record(device)
+            if item is not None:
+                key, record = item
+                records[key] = record
+        return records
+
+    def _state_changed(self, device, state, changes):
+        item = self._record(device)
+        if item is None:
+            return
+        key, record = item
+        # The library merges deltas with cached state. Only newly changed
+        # normalized values are observed here, never refresh all cached fields.
+        self._ready = True
+        self._publish_one(key, record, fresh=set())
+        catalog = [entry[0] for entry in self.records.values()]
+        if catalog != self.devices:
+            self.devices = catalog
+            self.catalog_callback(catalog)
+
+    def _point_changed(self, device, point, state, changes):
+        self._state_changed(device, state, changes)
+
+    async def run(self):
+        from pandora_cas.errors import AuthenticationError
+
+        self._running = True
+        try:
+            self.publish(self.initial_records)
+            self.initial_records = {}
+            self.devices_ready.set()
+            delay = self.interval
+            while self._running:
+                try:
+                    await self.account.async_listen_for_updates(
+                        state_callback=self._state_changed, point_callback=self._point_changed,
+                        reconnect_on_device_online=False, auto_reauth=False, auto_restart=False,
+                        effective_read_timeout=180.0,
+                    )
+                    raise CloudError("Pandora stream closed")
+                except asyncio.CancelledError:
+                    raise
+                except (AuthenticationError, InvalidCredentials, TokenRejected):
+                    self.auth_failed_callback()
+                    break
+                except AccessDenied:
+                    break
+                except Exception as exc:
+                    if isinstance(exc, aiohttp.ClientResponseError) and exc.status in (401, 403):
+                        if exc.status == 401:
+                            self.auth_failed_callback()
+                        break
+                    self._lost()
+                    self.reconnect_count += 1
+                    retry = retry_delay(exc.headers.get("Retry-After")) if isinstance(exc, aiohttp.ClientResponseError) and exc.headers else 0
+                    await asyncio.sleep(max(delay, retry) + uniform(0, 10))
+                    if not self._running:
+                        break
+                    delay = min(3600, delay * 2)
+                    try:
+                        async with self._io_lock:
+                            async with asyncio.timeout(60):
+                                self.publish(await self.refresh())
+                    except (AuthenticationError, InvalidCredentials, TokenRejected):
+                        self.auth_failed_callback()
+                        break
+                    except AccessDenied:
+                        break
+                    except Exception:
+                        continue
+        finally:
+            self._running = False
+            self._lost()
+
+    async def _send(self, source, command):
+        from pandora_cas.enums import CommandID
+        from pandora_cas.errors import AuthenticationError
+
+        mapping = {"GuardOn": CommandID.LOCK, "GuardOff": CommandID.UNLOCK,
+                   "AutolaunchOn": CommandID.START_ENGINE, "AutolaunchOff": CommandID.STOP_ENGINE}
+        if not source.is_online:
+            return False
+        try:
+            await source.async_remote_command(mapping[command], ensure_complete=False)
+        except AuthenticationError:
+            raise InvalidCredentials("Pandora authentication rejected") from None
+        return True
+
+
+def make_external_client(hass, data, *args, **kwargs):
+    cls = {"starline": StarlineClient, "zont": ZontClient, "pandora": PandoraClient}[data["provider"]]
+    return cls(hass, data, *args, **kwargs)

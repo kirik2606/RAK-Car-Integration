@@ -1,0 +1,211 @@
+"""Offline multi-provider regressions: no real accounts or vehicle commands."""
+import asyncio
+import importlib
+from pathlib import Path
+import sys
+import types
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+from time import monotonic
+
+ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "rak_car"
+pkg = types.ModuleType("test_rak_providers")
+pkg.__path__ = [str(ROOT)]
+aio = types.ModuleType("aiohttp")
+aio.BasicAuth = lambda username, password: (username, password)
+aio.ClientError = type("ClientError", (Exception,), {})
+aio.ClientResponseError = type("ClientResponseError", (aio.ClientError,), {})
+ha = types.ModuleType("homeassistant")
+ha.__path__ = []
+helpers = types.ModuleType("homeassistant.helpers")
+helpers.__path__ = []
+session = types.ModuleType("homeassistant.helpers.aiohttp_client")
+session.async_get_clientsession = lambda hass: object()
+with patch.dict(sys.modules, {"test_rak_providers": pkg, "aiohttp": aio,
+                             "homeassistant": ha, "homeassistant.helpers": helpers,
+                             "homeassistant.helpers.aiohttp_client": session}):
+    model = importlib.import_module("test_rak_providers.provider_model")
+    auth = importlib.import_module("test_rak_providers.provider_auth")
+    clients = importlib.import_module("test_rak_providers.provider_clients")
+
+
+class ModelTests(unittest.TestCase):
+    def test_zont_unknown_not_false_and_temperature_assignment(self):
+        raw = {"io": {"guard-state": "enabling", "engine-state": False, "hood": None,
+                      "trunk": True, "ignition-state": False, "doors": False,
+                      "temperature": [{"state": "ok", "value": -12},
+                                      {"state": "disconnected", "value": 0}],
+                      "gsm-state": {"level": 31}},
+               "temperature_conf": {"assignments": ["engine", "cabin"]}}
+        result = model.zont_state(raw, True)
+        self.assertNotIn("guard", result)
+        self.assertNotIn("hood", result)
+        self.assertNotIn("inside_temp", result)
+        self.assertEqual(result["engine_temp"], -12)
+        self.assertIs(result["engine_running"], False)
+        self.assertEqual(result["trunk"], "Open")
+        self.assertEqual(result["connection_state"], "Connected")
+        self.assertEqual(result["gsm_level"], 10)
+
+    def test_starline_fuel_units_and_no_inferred_engine_state(self):
+        device = SimpleNamespace(
+            car_state={"arm": True, "run": False, "ign": True, "door": False},
+            battery_level=12.4, temp_inner=0, temp_engine=30, online=True,
+            position={"x": 51.0, "y": 4.0}, mileage={"val": 123},
+            balance={}, gsm_level_percent=80, fuel={"val": 50, "type": "percents"})
+        state = model.starline_state(device)
+        self.assertEqual(state["fuel_percent"], 50)
+        self.assertNotIn("fuel_level", state)
+        self.assertNotIn("engine_running", state)
+        self.assertEqual(state["inside_temp"], 0)
+        self.assertEqual(state["geo"], {"lat": 51.0, "lon": 4.0})
+        device.fuel = {"val": 45, "type": "litres"}
+        state = model.starline_state(device)
+        self.assertEqual(state["fuel_level"], 45)
+        self.assertNotIn("fuel_percent", state)
+        device.online = False
+        self.assertNotIn("gsm_level", model.starline_state(device))
+
+    def test_pandora_bitfield_unknown_not_off(self):
+        flags = SimpleNamespace(LOCKED=1, ALARM=2, ENGINE_RUNNING=4, IGNITION=8,
+                                DOOR_DRIVER_OPEN=16, DOOR_PASSENGER_OPEN=32,
+                                DOOR_BACK_LEFT_OPEN=64, DOOR_BACK_RIGHT_OPEN=128,
+                                HOOD_OPEN=256, TRUNK_OPEN=512)
+        state = SimpleNamespace(latitude=None, longitude=None, fuel=60, bit_state=None,
+                                is_online=True, voltage=12.6, engine_rpm=0)
+        device = SimpleNamespace(state=state)
+        out = model.pandora_state(device, flags)
+        self.assertNotIn("guard", out)
+        self.assertNotIn("driver_door", out)
+        self.assertEqual(out["fuel_percent"], 60)
+        state.bit_state = flags.LOCKED | flags.ENGINE_RUNNING
+        out = model.pandora_state(device, flags)
+        self.assertEqual(out["guard"], "SafeGuardOn")
+        self.assertIs(out["engine_running"], True)
+        self.assertEqual(out["ignition_switch"], "EngineOff")
+
+    def test_zont_voltage_history_and_source_time(self):
+        now = 1735603320
+        value = {"ok": True, "ztc_state": {"voltage": [[now - 120, 12.1], [-60, 12.4]]}}
+        self.assertEqual(model.latest_zont_voltage(value, now), (now - 60, 12.4))
+        for rows in ([[-60, 12.4]], [[now + 5, 12.4]], [[now - 661, 12.4]],
+                     [[now - 60, 12.4], [-60, None]], [[now - 60, True]]):
+            self.assertIsNone(model.latest_zont_voltage(
+                {"ok": True, "ztc_state": {"voltage": rows}}, now))
+
+    def test_zont_command_allowlist(self):
+        self.assertEqual(model.zont_command("42", "GuardOff"),
+                         {"device_id": 42, "portname": "guard-state",
+                          "type": "string", "value": "disabled"})
+        self.assertEqual(model.zont_command("42", "AutolaunchOn")["value"], {"state": "engine"})
+        with self.assertRaises(ValueError):
+            model.zont_command("42", "EngineBlock")
+
+
+class FakeHTTP:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    async def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
+        return self.replies.pop(0), {}
+
+
+class AuthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_starline_challenges_and_explicit_confirmation(self):
+        api = auth.StarlineAuth(None)
+        api.http = FakeHTTP([
+            {"state": 0, "desc": {"captchaSid": "challenge",
+                                 "captchaImg": "http://id.starline.ru/apiV3/captcha/challenge"}},
+            {"state": 2, "desc": {"phone": "redacted"}},
+            {"state": 1, "desc": {"user_token": "synthetic-token"}},
+        ])
+        result = await api.login("synthetic-app-token", "user", "password")
+        self.assertEqual(result, ("captcha", ("challenge",
+                         "https://id.starline.ru/apiV3/captcha/challenge")))
+        result = await api.login("synthetic-app-token", "user", "password",
+                                 captcha_sid="challenge", captcha_code="abc")
+        self.assertEqual(result[0], "mfa")
+        result = await api.login("synthetic-app-token", "user", "password",
+                                 sms="1234", captcha_sid="challenge", captcha_code="abc")
+        self.assertEqual(result, ("complete", "synthetic-token"))
+        self.assertEqual(len(api.http.calls), 3)
+        self.assertNotIn("smsCode", api.http.calls[0][2]["data"])
+        self.assertEqual(api.http.calls[1][2]["data"]["captchaCode"], "abc")
+        self.assertEqual(api.http.calls[2][2]["data"]["smsCode"], "1234")
+        self.assertNotEqual(api.http.calls[0][2]["data"]["pass"], "password")
+
+    async def test_untrusted_captcha_rejected(self):
+        for url in ("https://example.invalid/captcha", "https://id.starline.ru.evil.invalid/apiV3/captcha/x",
+                    "https://id.starline.ru@evil.invalid/apiV3/captcha/x"):
+            with self.assertRaises(auth.CloudError):
+                auth.captcha_link(url)
+
+    async def test_starline_application_two_steps(self):
+        api = auth.StarlineAuth(None)
+        api.http = FakeHTTP([{"state": 1, "desc": {"code": "challenge"}},
+                             {"state": 1, "desc": {"token": "synthetic"}}])
+        self.assertEqual(await api.application("app", "secret"), "synthetic")
+        self.assertEqual(len(api.http.calls), 2)
+        self.assertNotEqual(api.http.calls[0][2]["params"]["secret"], "secret")
+        self.assertNotEqual(api.http.calls[0][2]["params"]["secret"],
+                            api.http.calls[1][2]["params"]["secret"])
+
+
+class StubClient(clients.ExternalClient):
+    async def _send(self, source, command):
+        self.sent.append((source, command))
+        await self.release.wait()
+        return False
+
+
+class LifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_namespaced_ids_and_no_repeat_after_unknown_outcome(self):
+        events = []
+        client = StubClient(None, {"provider": "zont", "_account": "owner-a"},
+                            lambda key, state: events.append((key, state)))
+        client.sent = []
+        client.release = asyncio.Event()
+        key, record = client.record("12", "Synthetic", "Test",
+                                    {"connection_state": "Connected", "inside_temp": 0},
+                                    {"GuardOn"}, "12")
+        client.publish({key: record})
+        self.assertTrue(client.command_available(key, "GuardOn"))
+        self.assertFalse(client.command_available(key, "GuardOff"))
+        self.assertNotEqual(key, StubClient(None, {"provider": "zont", "_account": "owner-b"},
+                                            lambda *_: None).device_key("12"))
+        task = asyncio.create_task(client.send_command(key, "GuardOn"))
+        await asyncio.sleep(0)
+        self.assertFalse(await client.send_command(key, "GuardOn"))
+        client.release.set()
+        self.assertFalse(await task)
+        self.assertEqual(client.sent, [("12", "GuardOn")])
+        self.assertEqual(client.command_unknown, 1)
+        client.last_seen[key] = monotonic() - client.max_observation_age - 1
+        self.assertFalse(client.command_available(key, "GuardOn"))
+        client.stop()
+        self.assertFalse(client.command_available(key, "GuardOn"))
+        self.assertEqual(client.records, {})
+
+    async def test_partial_observation_not_refreshed(self):
+        client = StubClient(None, {"provider": "pandora", "_account": "a"},
+                            lambda *_: None)
+        key, first = client.record("12", "Synthetic", "Test",
+                                   {"inside_temp": 10, "speed": 0}, set(), "12")
+        client.publish({key: first})
+        old = client.field_observed_at[key]["inside_temp"]
+        _, second = client.record("12", "Synthetic", "Test",
+                                  {"inside_temp": 10, "speed": 3}, set(), "12")
+        client._publish_one(key, second, fresh=set())
+        self.assertEqual(client.field_observed_at[key]["inside_temp"], old)
+        self.assertTrue(client.supports_field(key, "speed"))
+        _, third = client.record("12", "Synthetic", "Test", {"speed": 3}, set(), "12")
+        client.publish({key: third})
+        self.assertNotIn("inside_temp", client.field_observed_at[key])
+        self.assertTrue(client.supports_field(key, "inside_temp"))
+
+
+if __name__ == "__main__":
+    unittest.main()

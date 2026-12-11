@@ -40,6 +40,14 @@ jobs:
           python -m zipfile -e "$RUNNER_TEMP/rak_car.zip" "$config_dir/custom_components/rak_car"
           cp research/ha_core/lifecycle.py "$config_dir/lifecycle.py"
           docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/lifecycle.py
+      - name: Exercise all provider setup flows in real HA (synthetic transport)
+        run: |
+          set -eu
+          config_dir="$(mktemp -d)"
+          mkdir -p "$config_dir/custom_components/rak_car"
+          python -m zipfile -e "$RUNNER_TEMP/rak_car.zip" "$config_dir/custom_components/rak_car"
+          cp research/ha_core/provider_flows.py "$config_dir/provider_flows.py"
+          docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/provider_flows.py
       - name: Upload laboratory package (not a release)
         uses: actions/upload-artifact@v4
         with:

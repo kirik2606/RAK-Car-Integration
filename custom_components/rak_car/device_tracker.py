@@ -13,7 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .state_model import nested_value, number_value
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import register_device_entities
+from .entity_discovery import provider_supports_field, register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +32,9 @@ async def async_setup_entry(
         device_name = device_info.get('name', f"RakCar {device_id}")
         device_model = device_info.get('model', 'Unknown')
 
+        if not (provider_supports_field(coordinator, device_id, "geo.lat")
+                and provider_supports_field(coordinator, device_id, "geo.lon")):
+            return entities
         entities.append(
             RakCarDeviceTracker(
                 coordinator,
@@ -71,7 +74,7 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Vehicle telematics",
+            "manufacturer": getattr(coordinator.client, "manufacturer", "Vehicle telematics"),
             "model": device_model,
             "suggested_area": "Garage",
         }
