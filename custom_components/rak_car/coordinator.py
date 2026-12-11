@@ -138,9 +138,14 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             self.client, "max_observation_age", MAX_OBSERVATION_AGE
         ):
             quality = "stale"
-        return {"field_observed_at": observed.isoformat() if observed else None,
-                "vehicle_measured_at": measured.isoformat() if measured else None, "quality": quality,
-                "last_known": quality == "stale"}
+        attributes = {"field_observed_at": observed.isoformat() if observed else None,
+                      "vehicle_measured_at": measured.isoformat() if measured else None,
+                      "quality": quality, "last_known": quality == "stale"}
+        if key == "central_lock":
+            source = self.devices.get(device_id, {}).get("central_lock_source", "provider")
+            attributes["state_source"] = source
+            attributes["assumed_state"] = source == "derived_from_guard"
+        return attributes
 
     def field_available(self, device_id, key):
         state = self.devices.get(device_id)

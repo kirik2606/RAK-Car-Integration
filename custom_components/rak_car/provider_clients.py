@@ -18,7 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
-from .provider_model import COMMANDS, PROVIDERS, latest_zont_voltage, pandora_state, starline_state, zont_command, zont_state
+from .provider_model import COMMANDS, PROVIDERS, latest_zont_voltage, pandora_state, starline_state, with_lock_fallback, zont_command, zont_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -63,6 +63,7 @@ class ExternalClient:
         self.records = {}
         self.initial_records = {}
         self.supported = {}
+        self._native_locks = set()
         self.last_seen = {}
         self.pending = set()
         self._running = False
@@ -86,6 +87,9 @@ class ExternalClient:
 
     def record(self, source_id, name, model, state, commands, source):
         key = self.device_key(source_id)
+        if "central_lock" in state:
+            self._native_locks.add(key)
+        state = with_lock_fallback(state, key in self._native_locks)
         return key, ({"device_id": key, "name": str(name or "Vehicle"),
                       "model": str(model or "Unknown"), "manufacturer": self.manufacturer},
                      state, frozenset(commands) & COMMANDS, source)
@@ -463,6 +467,14 @@ class PandoraClient(ExternalClient):
     """Existing Pandora Connect community API library, cloud WebSocket updates."""
 
     max_observation_age = 180
+    guard_refresh_delay = 5
+    guard_refresh_min_interval = 15
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._guard_refresh_event = asyncio.Event()
+        self._guard_refresh_pending = {}
+        self._guard_refresh_not_before = 0.0
 
     async def _authenticate(self):
         from pandora_cas.account import PandoraOnlineAccount
@@ -521,6 +533,8 @@ class PandoraClient(ExternalClient):
         return records
 
     def _state_changed(self, device, state, changes):
+        if not self._running:
+            return
         item = self._record(device)
         if item is None:
             return
@@ -528,7 +542,9 @@ class PandoraClient(ExternalClient):
         # The library merges deltas with cached state. Only newly changed
         # normalized values are observed here, never refresh all cached fields.
         self._ready = True
-        self._publish_one(key, record, fresh=set())
+        # A bit-state observation also observes the derived central lock.
+        fresh = {"guard", "central_lock"} if changes and "bit_state" in changes else set()
+        self._publish_one(key, record, fresh=fresh)
         catalog = [entry[0] for entry in self.records.values()]
         if catalog != self.devices:
             self.devices = catalog
@@ -537,10 +553,70 @@ class PandoraClient(ExternalClient):
     def _point_changed(self, device, point, state, changes):
         self._state_changed(device, state, changes)
 
+    async def _guard_refresh_loop(self):
+        """One bounded account-wide cloud read after a missing guard transition."""
+        from pandora_cas.errors import AuthenticationError
+
+        while self._running:
+            await self._guard_refresh_event.wait()
+            self._guard_refresh_event.clear()
+            await asyncio.sleep(max(self.guard_refresh_delay,
+                                    self._guard_refresh_not_before - monotonic()))
+            async with self._io_lock:
+                if not self._running or not self._ready:
+                    self._guard_refresh_pending.clear()
+                    continue
+                pending, self._guard_refresh_pending = self._guard_refresh_pending, {}
+                targets = {key: expected for key, expected in pending.items()
+                           if self.device_states.get(key, {}).get("guard") != expected}
+                if not targets:
+                    continue
+                before = {key: self.field_observed_monotonic.get(key, {}).get("guard")
+                          for key in targets}
+                self._guard_refresh_not_before = monotonic() + self.guard_refresh_min_interval
+                try:
+                    async with asyncio.timeout(15):
+                        changed, _ = await self.account.async_request_updates(timestamp=-1)
+                except (AuthenticationError, InvalidCredentials, TokenRejected):
+                    self._running = False
+                    self._lost()
+                    self.auth_failed_callback()
+                    return
+                except AccessDenied:
+                    self._running = False
+                    self._lost()
+                    return
+                except aiohttp.ClientResponseError as exc:
+                    if exc.status in (401, 403):
+                        self._running = False
+                        self._lost()
+                        if exc.status == 401:
+                            self.auth_failed_callback()
+                        return
+                    if exc.status == 429:
+                        self._guard_refresh_not_before = monotonic() + max(
+                            self.interval, retry_delay((exc.headers or {}).get("Retry-After")))
+                    continue
+                except Exception:
+                    # No retry of the command or the fallback read.
+                    continue
+                if not self._running or not self._ready:
+                    continue
+                for device_id, changes in changed.items():
+                    key = self.device_key(device_id)
+                    if key not in targets or "bit_state" not in changes:
+                        continue
+                    if self.field_observed_monotonic.get(key, {}).get("guard") != before[key]:
+                        continue  # prefer a newer WS observation
+                    device = self.account.devices.get(device_id)
+                    if device is not None:
+                        self._state_changed(device, device.state, changes)
+
     async def run(self):
         from pandora_cas.errors import AuthenticationError
 
         self._running = True
+        refresh_task = asyncio.create_task(self._guard_refresh_loop())
         try:
             self.publish(self.initial_records)
             self.initial_records = {}
@@ -586,6 +662,9 @@ class PandoraClient(ExternalClient):
                         continue
         finally:
             self._running = False
+            refresh_task.cancel()
+            await asyncio.gather(refresh_task, return_exceptions=True)
+            self._guard_refresh_pending.clear()
             self._lost()
 
     async def _send(self, source, command):
@@ -600,6 +679,10 @@ class PandoraClient(ExternalClient):
             await source.async_remote_command(mapping[command], ensure_complete=False)
         except AuthenticationError:
             raise InvalidCredentials("Pandora authentication rejected") from None
+        if command in ("GuardOn", "GuardOff") and self._running:
+            self._guard_refresh_pending[self.device_key(source.device_id)] = (
+                "SafeGuardOn" if command == "GuardOn" else "SafeGuardOff")
+            self._guard_refresh_event.set()
         return True
 
 

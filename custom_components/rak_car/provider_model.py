@@ -31,6 +31,22 @@ def coordinates(out, lat, lon):
         out["geo"] = {"lat": lat, "lon": lon}
 
 
+def with_lock_fallback(snapshot, native_lock=False):
+    """Expose an explicitly derived display state, never a physical lock reading."""
+    out = dict(snapshot)
+    if "central_lock" in out:
+        if out["central_lock"] in ("Open", "Close"):
+            out["central_lock_source"] = "provider"
+        return out
+    if native_lock:
+        return out
+    guard = out.get("guard")
+    if guard in ("SafeGuardOn", "SafeGuardOff"):
+        out["central_lock"] = "Close" if guard == "SafeGuardOn" else "Open"
+        out["central_lock_source"] = "derived_from_guard"
+    return out
+
+
 def starline_state(device):
     out = {}
     car = device.car_state or {}

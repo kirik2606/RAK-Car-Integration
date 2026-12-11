@@ -31,6 +31,18 @@ with patch.dict(sys.modules, {"test_rak_providers": pkg, "aiohttp": aio,
 
 
 class ModelTests(unittest.TestCase):
+    def test_guard_lock_fallback_and_native_precedence(self):
+        for guard, lock in (("SafeGuardOn", "Close"), ("SafeGuardOff", "Open")):
+            out = model.with_lock_fallback({"guard": guard})
+            self.assertEqual(out["central_lock"], lock)
+            self.assertEqual(out["central_lock_source"], "derived_from_guard")
+        self.assertNotIn("central_lock", model.with_lock_fallback({"guard": None}))
+        self.assertNotIn("central_lock", model.with_lock_fallback({"guard": "SafeGuardOn"}, True))
+        out = model.with_lock_fallback({"guard": "SafeGuardOn", "central_lock": "Open"})
+        self.assertEqual(out["central_lock"], "Open")
+        self.assertEqual(out["central_lock_source"], "provider")
+        self.assertIsNone(model.with_lock_fallback({"guard": "SafeGuardOn", "central_lock": None})["central_lock"])
+
     def test_zont_unknown_not_false_and_temperature_assignment(self):
         raw = {"io": {"guard-state": "enabling", "engine-state": False, "hood": None,
                       "trunk": True, "ignition-state": False, "doors": False,
