@@ -148,6 +148,77 @@ async def run():
             await hass.async_block_till_done()
             assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_speed") == original
             assert FakeClient.instances[0].stopped
+            # Exercise the actual options flow and a numeric template sensor.
+            hass.states.async_set("sensor.synthetic_tank_capacity", 60)
+            hass.states.async_set("sensor.synthetic_fuel", 35)
+            flow = await hass.config_entries.options.async_init(one.entry_id)
+            assert flow["step_id"] == "init", flow
+            flow = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"next_step_id": "add_custom_sensor"}
+            )
+            assert flow["step_id"] == "add_custom_sensor", flow
+            definition = {
+                "device_id": "101",
+                "name": "Free fuel capacity",
+                "template": "{{ states('sensor.synthetic_tank_capacity') | float - states('sensor.synthetic_fuel') | float }}",
+                "unit": "L",
+                "icon": "mdi:gas-station",
+            }
+            invalid = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {**definition, "template": "{{ broken"}
+            )
+            assert invalid["errors"]["template"] == "invalid_template", invalid
+            result = await hass.config_entries.options.async_configure(
+                flow["flow_id"], definition
+            )
+            assert result["type"] == "create_entry", result
+            await hass.async_block_till_done()
+            sensor_id, = one.options["custom_sensors"]
+            unique_id = f"rak_car_custom_{one.entry_id}_{sensor_id}"
+            custom = registry.async_get_entity_id("sensor", "rak_car", unique_id)
+            assert custom and float(hass.states.get(custom).state) == 25
+            assert hass.states.get(custom).attributes["unit_of_measurement"] == "L"
+            assert registry.async_get(custom).device_id == registry.async_get(original).device_id
+            hass.states.async_set("sensor.synthetic_fuel", 40)
+            await hass.async_block_till_done()
+            assert float(hass.states.get(custom).state) == 20
+            hass.states.async_set("sensor.synthetic_fuel", "unavailable")
+            await hass.async_block_till_done()
+            assert hass.states.get(custom).state == "unavailable"
+            hass.states.async_set("sensor.synthetic_fuel", 45)
+            await hass.async_block_till_done()
+            assert float(hass.states.get(custom).state) == 15
+            assert await hass.config_entries.async_reload(one.entry_id)
+            await hass.async_block_till_done()
+            assert registry.async_get_entity_id("sensor", "rak_car", unique_id) == custom
+            assert float(hass.states.get(custom).state) == 15
+            flow = await hass.config_entries.options.async_init(one.entry_id)
+            flow = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"next_step_id": "edit_custom_sensor"}
+            )
+            flow = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"sensor_id": sensor_id}
+            )
+            result = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {**definition, "template": "{{ 60 - (states('sensor.synthetic_fuel') | float) + 1 }}"}
+            )
+            assert result["type"] == "create_entry", result
+            await hass.async_block_till_done()
+            assert registry.async_get_entity_id("sensor", "rak_car", unique_id) == custom
+            assert float(hass.states.get(custom).state) == 16
+            flow = await hass.config_entries.options.async_init(one.entry_id)
+            flow = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"next_step_id": "delete_custom_sensor"}
+            )
+            result = await hass.config_entries.options.async_configure(
+                flow["flow_id"], {"sensor_id": sensor_id}
+            )
+            assert result["type"] == "create_entry", result
+            await hass.async_block_till_done()
+            assert registry.async_get_entity_id("sensor", "rak_car", unique_id) is None
+            assert hass.states.get(custom) is None
+            assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_speed") == original
+            print("PASS: custom sensor options, template updates, errors, persistence, edit and registry deletion")
             assert await hass.config_entries.async_unload(one.entry_id)
             await hass.async_block_till_done()
             assert hass.services.has_service("rak_car", "reconnect")
