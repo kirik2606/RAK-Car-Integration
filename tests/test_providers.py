@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
 from time import monotonic
 
@@ -217,6 +217,53 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         client.publish({key: third})
         self.assertNotIn("inside_temp", client.field_observed_at[key])
         self.assertTrue(client.supports_field(key, "inside_temp"))
+
+
+    async def test_pandora_guard_read_window_and_early_confirmation(self):
+        errors = types.ModuleType("pandora_cas.errors")
+        errors.AuthenticationError = type("AuthenticationError", (Exception,), {})
+        package = types.ModuleType("pandora_cas")
+        package.__path__ = []
+        client = clients.PandoraClient(None, {"provider": "pandora", "_account": "owner"},
+                                       lambda *_: None)
+        client.guard_refresh_delay = .01
+        client.guard_refresh_min_interval = .02
+        client.guard_refresh_window = .14
+        client.guard_refresh_timeout = .01
+        key, record = client.record(12, "Synthetic", "Test",
+            {"guard": "SafeGuardOff", "connection_state": "Connected"}, {"GuardOn"}, 12)
+        client.publish({key: record})
+        client._running = True
+        device = SimpleNamespace(device_id=12, state=None)
+        async def read(**kwargs):
+            if client.account.async_request_updates.await_count == 2:
+                return {12: {"bit_state": 1}}, []
+            return {}, []
+        client.account = SimpleNamespace(devices={12: device},
+            async_request_updates=AsyncMock(side_effect=read))
+        def update(device, state, changes):
+            _, new = client.record(12, "Synthetic", "Test",
+                {"guard": "SafeGuardOn", "connection_state": "Connected"}, {"GuardOn"}, 12)
+            client._publish_one(key, new, fresh={"guard", "central_lock"})
+        client._state_changed = update
+        with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}):
+            worker = asyncio.create_task(client._guard_refresh_loop())
+            try:
+                client._schedule_guard_refresh(12, "GuardOn")
+                await asyncio.sleep(.17)
+                self.assertEqual(client.account.async_request_updates.await_count, 2)
+                self.assertEqual(client.device_states[key]["central_lock"], "Close")
+                self.assertFalse(client._guard_refresh_pending)
+                client.account.async_request_updates = AsyncMock(return_value=({}, []))
+                client._schedule_guard_refresh(12, "GuardOff")
+                await asyncio.sleep(.17)
+                self.assertEqual(client.account.async_request_updates.await_count, 3)
+                self.assertEqual(client.device_states[key]["central_lock"], "Close")
+                self.assertFalse(client._guard_refresh_pending)
+            finally:
+                client.stop()
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
 
 if __name__ == "__main__":
