@@ -106,7 +106,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema({
                 vol.Required("provider"): selector.SelectSelector(
                     selector.SelectSelectorConfig(
-                        options=[{"value": key, "label": name} for key, name in PROVIDERS.items()],
+                        options=[{"value": key, "label": f"{name} · Experimental"}
+                                 for key, name in PROVIDERS.items()],
                         mode=selector.SelectSelectorMode.DROPDOWN,
                     )
                 ),

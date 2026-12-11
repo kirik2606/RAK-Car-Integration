@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "RAK Car Integration",
-        "description": "Choose your vehicle telematics provider.",
+        "description": "Choose your vehicle telematics provider. All direct connections are experimental.",
         "data": {
           "provider": "Vehicle alarm provider"
         }
@@ -16,24 +16,24 @@
         }
       },
       "prizrak": {
-        "title": "Prizrak (TEC)",
-        "description": "Enter the credentials of your vehicle account.",
+        "title": "Prizrak (TEC) · Experimental",
+        "description": "Enter the credentials of your vehicle account. Independent experimental connection; availability and compatibility depend on the cloud service.",
         "data": {
           "email": "Login / email",
           "password": "Password"
         }
       },
       "pandora": {
-        "title": "Pandora / PanDECT",
-        "description": "Enter your Pandora Connect account. The community API may reject accounts requiring a new authentication challenge.",
+        "title": "Pandora / PanDECT · Experimental",
+        "description": "Enter your Pandora Connect account. The community API may reject accounts requiring a new authentication challenge. Independent experimental connection; availability and compatibility depend on the cloud service.",
         "data": {
           "email": "Login / email",
           "password": "Password"
         }
       },
       "starline": {
-        "title": "StarLine application",
-        "description": "Obtain your own App ID and App Secret in the [official developer portal]({developer_url}). Do not use another application's keys.",
+        "title": "StarLine application · Experimental",
+        "description": "Obtain your own App ID and App Secret in the [official developer portal]({developer_url}). Do not use another application's keys. Independent experimental connection; availability and compatibility depend on the cloud service.",
         "data": {
           "app_id": "App ID",
           "app_secret": "App Secret"
@@ -62,8 +62,8 @@
         }
       },
       "zont": {
-        "title": "ZONT",
-        "description": "Use your own API token or obtain one with the documented password authentication.",
+        "title": "ZONT · Experimental",
+        "description": "Use your own API token or obtain one with the documented password authentication. Independent experimental connection; availability and compatibility depend on the cloud service.",
         "menu_options": {
           "zont_token": "Existing API token",
           "zont_password": "Login and password"
