@@ -10,7 +10,7 @@ from homeassistant import loader
 from homeassistant.bootstrap import async_from_config_dict
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er, device_registry as dr
 
 from custom_components import rak_car
 from custom_components.rak_car import config_flow, provider_clients
@@ -144,6 +144,24 @@ async def run():
                 assert not registry.async_get_entity_id("button", "rak_car", f"rak_car_{key}_guard_off")
                 assert registry.async_get_entity_id("device_tracker", "rak_car", f"rak_car_{key}_tracker")
             assert len(keys) == 3
+            removed = next(entry for entry in entries if entry.data["provider"] == "pandora")
+            coordinator = hass.data["rak_car"][removed.entry_id]
+            key = coordinator.catalog[0]["device_id"]
+            device_registry = dr.async_get(hass)
+            device = device_registry.async_get_device(identifiers={("rak_car", key)})
+            assert device is not None
+            assert await rak_car.async_remove_config_entry_device(hass, removed, device)
+            device_registry.async_remove_device(device.id)
+            assert key in removed.options["hidden_devices"]
+            assert not coordinator.catalog
+            coordinator.client.publish(await coordinator.client.refresh())
+            await hass.async_block_till_done()
+            assert not coordinator.catalog
+            assert device_registry.async_get_device(identifiers={("rak_car", key)}) is None
+            assert await hass.config_entries.async_reload(removed.entry_id)
+            await hass.async_block_till_done()
+            assert not hass.data["rak_car"][removed.entry_id].catalog
+            assert all(hass.data["rak_car"][e.entry_id].catalog for e in entries if e is not removed)
             for entry in entries:
                 assert await hass.config_entries.async_unload(entry.entry_id)
             await hass.async_block_till_done()

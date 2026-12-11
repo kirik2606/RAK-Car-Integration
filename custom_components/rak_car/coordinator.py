@@ -38,6 +38,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.coalesced_events = 0
         self._catalog_listeners = set()
         self._catalog = []
+        self._hidden_devices = set(config_entry.options.get("hidden_devices", [])) if config_entry else set()
 
     @callback
     def async_add_catalog_listener(self, listener):
@@ -46,9 +47,27 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
 
     @callback
     def handle_catalog(self, devices):
-        self._catalog = deepcopy(devices)
+        self._catalog = deepcopy([d for d in devices if str(d["device_id"]) not in self._hidden_devices])
         for listener in tuple(self._catalog_listeners):
             listener()
+
+    @callback
+    def hide_device(self, device_id):
+        key = str(device_id)
+        self._hidden_devices.add(key)
+        self.handle_catalog(self._catalog)
+        for current in list(self.devices):
+            if str(current) == key:
+                timer = self._flushes.pop(current, None)
+                if timer:
+                    timer.cancel()
+                self._pending.pop(current, None)
+                self.devices.pop(current, None)
+                self.observed.pop(current, None)
+                self.observed_monotonic.pop(current, None)
+                self._connection_epoch.pop(current, None)
+        self._recompute_stale()
+        self.async_set_updated_data(self.devices)
 
     @property
     def catalog(self):
@@ -56,6 +75,8 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
 
     @callback
     def handle_device_update(self, device_id, snapshot) -> None:
+        if str(device_id) in self._hidden_devices:
+            return
         state = deepcopy(snapshot)
         state["last_update"] = dt_util.utcnow()
         timestamp = state.get("last_device_exchange_time")

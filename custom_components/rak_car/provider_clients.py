@@ -40,6 +40,11 @@ class ExternalClient:
 
     interval = 300
     max_observation_age = 660
+    guard_refresh_delay = 5
+    guard_refresh_min_interval = 5
+    guard_refresh_window = 20
+    guard_refresh_attempts = 3
+    guard_refresh_timeout = 4
 
     def __init__(self, hass, data, update, disconnect=lambda: None,
                  catalog=lambda devices: None, reauth=lambda: None, save=lambda data: None):
@@ -69,6 +74,9 @@ class ExternalClient:
         self._running = False
         self._ready = False
         self._io_lock = asyncio.Lock()
+        self._guard_refresh_event = asyncio.Event()
+        self._guard_refresh_pending = {}
+        self._guard_refresh_not_before = 0.0
         self.stage = "authentication"
         self.websocket = None  # legacy reconnect service never touches another provider
         self.command_attempts = 0
@@ -192,6 +200,8 @@ class ExternalClient:
                 self.command_attempts += 1
                 async with asyncio.timeout(timeout):
                     accepted = await self._send(record[3], command)
+                if command in ("GuardOn", "GuardOff") and self._running:
+                    self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command)
                 if accepted:
                     self.command_acknowledged += 1
                     return True
@@ -218,6 +228,8 @@ class ExternalClient:
         raise NotImplementedError
 
     def _lost(self):
+        self._guard_refresh_pending.clear()
+        self._guard_refresh_event.set()
         self._ready = False
         self.records.clear()
         self.device_states.clear()
@@ -227,8 +239,130 @@ class ExternalClient:
         self.last_seen.clear()
         self.disconnect()
 
+    def _schedule_guard_refresh(self, source_id, command):
+        now = monotonic()
+        expected = "SafeGuardOn" if command == "GuardOn" else "SafeGuardOff"
+        self._guard_refresh_pending[self.device_key(source_id)] = {
+            "expected": expected, "sent": now, "deadline": now + self.guard_refresh_window,
+            "next": now + self.guard_refresh_delay, "attempts": 0,
+        }
+        self._guard_refresh_event.set()
+
+    def _guard_confirmed(self, key, pending):
+        return (self.device_states.get(key, {}).get("guard") == pending["expected"]
+                and self.field_observed_monotonic.get(key, {}).get("guard", -1)
+                >= pending["sent"])
+
+    async def _guard_refresh_loop(self):
+        """Read cloud state within 20s; never replay a vehicle command.
+
+        One account-wide request at a time, nominally at +5/+10/+15s.
+        Always attempt the first read even if WS has already confirmed the
+        transition. Stop after a fresh matching observation, 3 reads, the
+        absolute deadline, disconnect or provider access/rate-limit refusal.
+        """
+        while self._running:
+            self._guard_refresh_event.clear()
+            now = monotonic()
+            for key, pending in list(self._guard_refresh_pending.items()):
+                if (now >= pending["deadline"] or pending["attempts"] >= self.guard_refresh_attempts
+                        or (pending["attempts"] and self._guard_confirmed(key, pending))):
+                    self._guard_refresh_pending.pop(key, None)
+            if not self._guard_refresh_pending:
+                await self._guard_refresh_event.wait()
+                continue
+            next_at = max(self._guard_refresh_not_before,
+                          min(p["next"] for p in self._guard_refresh_pending.values()))
+            wake_at = min(next_at, min(p["deadline"] for p in self._guard_refresh_pending.values()))
+            if wake_at > now:
+                try:
+                    await asyncio.wait_for(self._guard_refresh_event.wait(), wake_at - now)
+                except TimeoutError:
+                    pass
+                continue
+            try:
+                # The deadline also bounds waiting for the account I/O lock.
+                async with asyncio.timeout(max(0, min(p["deadline"] for p in
+                            self._guard_refresh_pending.values()) - now)):
+                    async with self._io_lock:
+                        if not self._running or not self._ready:
+                            self._guard_refresh_pending.clear()
+                            continue
+                        now = monotonic()
+                        if now < self._guard_refresh_not_before:
+                            continue
+                        targets = {key: p for key, p in self._guard_refresh_pending.items()
+                                   if p["next"] <= now < p["deadline"]
+                                   and p["attempts"] < self.guard_refresh_attempts
+                                   and not (p["attempts"] and self._guard_confirmed(key, p))}
+                        if not targets:
+                            continue
+                        before = {key: self.field_observed_monotonic.get(key, {}).get("guard")
+                                  for key in targets}
+                        self._guard_refresh_not_before = now + self.guard_refresh_min_interval
+                        for pending in targets.values():
+                            pending["attempts"] += 1
+                            pending["next"] = now + self.guard_refresh_min_interval
+                        timeout = min(self.guard_refresh_timeout,
+                                      min(p["deadline"] for p in targets.values()) - now)
+                        async with asyncio.timeout(timeout):
+                            await self._read_guard_state(targets, before)
+            except (InvalidCredentials, TokenRejected):
+                self._running = False
+                self._lost()
+                self.auth_failed_callback()
+                return
+            except AccessDenied:
+                self._running = False
+                self._lost()
+                return
+            except aiohttp.ClientResponseError as exc:
+                if exc.status in (401, 403):
+                    self._running = False
+                    self._lost()
+                    if exc.status == 401:
+                        self.auth_failed_callback()
+                    return
+                if exc.status == 429:
+                    self._guard_refresh_pending.clear()
+                    self._guard_refresh_not_before = monotonic() + max(
+                        self.interval, retry_delay((exc.headers or {}).get("Retry-After")))
+            except CloudError as exc:
+                if exc.retry_after:
+                    self._guard_refresh_pending.clear()
+                    self._guard_refresh_not_before = monotonic() + exc.retry_after
+                continue
+            except (TimeoutError, aiohttp.ClientError, OSError):
+                continue
+            except Exception:
+                # Unexpected protocol shape: do not keep querying.
+                self._guard_refresh_pending.clear()
+                _LOGGER.warning("Provider guard state reconciliation unavailable")
+
+    def _apply_guard_read(self, key, guard, before):
+        if (guard not in ("SafeGuardOn", "SafeGuardOff")
+                or self.field_observed_monotonic.get(key, {}).get("guard") != before[key]
+                or key not in self.records):
+            return
+        info, old, commands, source = self.records[key]
+        snapshot = dict(old)
+        snapshot["guard"] = guard
+        if key not in self._native_locks:
+            snapshot.pop("central_lock", None)
+            snapshot.pop("central_lock_source", None)
+            snapshot = with_lock_fallback(snapshot)
+        fresh = {"guard"}
+        if snapshot.get("central_lock_source") == "derived_from_guard":
+            fresh.add("central_lock")
+        self._publish_one(key, (info, snapshot, commands, source), fresh=fresh)
+
+    async def _read_guard_state(self, targets, before):
+        """Provider-specific account-wide read; no physical update request."""
+        return
+
     async def run(self):
         self._running = True
+        refresh_task = asyncio.create_task(self._guard_refresh_loop())
         try:
             self.publish(self.initial_records, fresh=getattr(self, "fresh_paths", None))
             self.initial_records = {}
@@ -257,8 +391,10 @@ class ExternalClient:
                                 min(3600, delay * 2)) + uniform(0, 10)
                     _LOGGER.warning("Provider update unavailable (%s)", type(exc).__name__)
         finally:
-            self._lost()
             self._running = False
+            refresh_task.cancel()
+            await asyncio.gather(refresh_task, return_exceptions=True)
+            self._lost()
 
     def stop(self):
         self._running = False
@@ -361,6 +497,20 @@ class StarlineClient(ExternalClient):
         self.fresh_paths = fresh_paths
         return records
 
+    async def _read_guard_state(self, targets, before):
+        # Account cloud state only; no extra OBD or vehicle requests.
+        await self._renew()
+        result = await self._request("GET", "v2/user/" + self.account_id + "/user_info")
+        for raw in result.get("devices") or []:
+            if not isinstance(raw, dict):
+                continue
+            key = self.device_key(raw.get("device_id"))
+            if key not in targets or monotonic() >= targets[key]["deadline"]:
+                continue
+            arm = (raw.get("car_state") or {}).get("arm")
+            if type(arm) is bool:
+                self._apply_guard_read(key, "SafeGuardOn" if arm else "SafeGuardOff", before)
+
     def _lost(self):
         self._obd.clear()
         super()._lost()
@@ -456,6 +606,19 @@ class ZontClient(ExternalClient):
                         self.field_measured_at[key] = {"accum_voltage": datetime.fromtimestamp(stamp, timezone.utc)}
         return records
 
+    async def _read_guard_state(self, targets, before):
+        # Only the existing read-only v1 IO query, not history/catalog.
+        result = await self._request("POST", "devices", json={"load_io": True})
+        for raw in result.get("devices") or []:
+            if not isinstance(raw, dict):
+                continue
+            key = self.device_key(raw.get("id", raw.get("device_id")))
+            if key not in targets or monotonic() >= targets[key]["deadline"]:
+                continue
+            guard = (raw.get("io") or {}).get("guard-state")
+            if guard in ("enabled", "disabled"):
+                self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
+
     async def _send(self, source, command):
         await self._request("POST", "set_io_port", json=zont_command(source, command))
         # The manufacturer's v1 documentation explicitly says ok=true even if
@@ -467,18 +630,6 @@ class PandoraClient(ExternalClient):
     """Existing Pandora Connect community API library, cloud WebSocket updates."""
 
     max_observation_age = 180
-    guard_refresh_delay = 5
-    guard_refresh_min_interval = 5
-    guard_refresh_window = 20
-    guard_refresh_attempts = 3
-    guard_refresh_timeout = 4
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._guard_refresh_event = asyncio.Event()
-        self._guard_refresh_pending = {}
-        self._guard_refresh_not_before = 0.0
-
     async def _authenticate(self):
         from pandora_cas.account import PandoraOnlineAccount
         from pandora_cas.errors import AuthenticationError
@@ -558,121 +709,25 @@ class PandoraClient(ExternalClient):
     def _point_changed(self, device, point, state, changes):
         self._state_changed(device, state, changes)
 
-    def _schedule_guard_refresh(self, source_id, command):
-        now = monotonic()
-        expected = "SafeGuardOn" if command == "GuardOn" else "SafeGuardOff"
-        self._guard_refresh_pending[self.device_key(source_id)] = {
-            "expected": expected, "sent": now, "deadline": now + self.guard_refresh_window,
-            "next": now + self.guard_refresh_delay, "attempts": 0,
-        }
-        self._guard_refresh_event.set()
-
-    def _guard_confirmed(self, key, pending):
-        return (self.device_states.get(key, {}).get("guard") == pending["expected"]
-                and self.field_observed_monotonic.get(key, {}).get("guard", -1)
-                >= pending["sent"])
-
-    async def _guard_refresh_loop(self):
-        """Read cloud state within 20s; never replay a vehicle command.
-
-        One account-wide request at a time, nominally at +5/+10/+15s.
-        Always attempt the first read even if WS has already confirmed the
-        transition. Stop after a fresh matching observation, 3 reads, the
-        absolute deadline, disconnect or provider access/rate-limit refusal.
-        """
+    async def _read_guard_state(self, targets, before):
         from pandora_cas.errors import AuthenticationError
-
-        while self._running:
-            self._guard_refresh_event.clear()
-            now = monotonic()
-            for key, pending in list(self._guard_refresh_pending.items()):
-                if (now >= pending["deadline"] or pending["attempts"] >= self.guard_refresh_attempts
-                        or (pending["attempts"] and self._guard_confirmed(key, pending))):
-                    self._guard_refresh_pending.pop(key, None)
-            if not self._guard_refresh_pending:
-                await self._guard_refresh_event.wait()
+        try:
+            changed, _ = await self.account.async_request_updates(timestamp=-1)
+        except AuthenticationError:
+            raise InvalidCredentials("Pandora authentication rejected") from None
+        if not self._running or not self._ready:
+            return
+        for device_id, changes in changed.items():
+            key = self.device_key(device_id)
+            pending = targets.get(key)
+            if (pending is None or self._guard_refresh_pending.get(key) is not pending
+                    or monotonic() >= pending["deadline"] or "bit_state" not in changes):
                 continue
-            next_at = max(self._guard_refresh_not_before,
-                          min(p["next"] for p in self._guard_refresh_pending.values()))
-            wake_at = min(next_at, min(p["deadline"] for p in self._guard_refresh_pending.values()))
-            if wake_at > now:
-                try:
-                    await asyncio.wait_for(self._guard_refresh_event.wait(), wake_at - now)
-                except TimeoutError:
-                    pass
-                continue
-            try:
-                # The deadline also bounds waiting for the account I/O lock.
-                async with asyncio.timeout(max(0, min(p["deadline"] for p in
-                            self._guard_refresh_pending.values()) - now)):
-                    async with self._io_lock:
-                        if not self._running or not self._ready:
-                            self._guard_refresh_pending.clear()
-                            continue
-                        now = monotonic()
-                        if now < self._guard_refresh_not_before:
-                            continue
-                        targets = {key: p for key, p in self._guard_refresh_pending.items()
-                                   if p["next"] <= now < p["deadline"]
-                                   and p["attempts"] < self.guard_refresh_attempts
-                                   and not (p["attempts"] and self._guard_confirmed(key, p))}
-                        if not targets:
-                            continue
-                        before = {key: self.field_observed_monotonic.get(key, {}).get("guard")
-                                  for key in targets}
-                        self._guard_refresh_not_before = now + self.guard_refresh_min_interval
-                        for pending in targets.values():
-                            pending["attempts"] += 1
-                            pending["next"] = now + self.guard_refresh_min_interval
-                        timeout = min(self.guard_refresh_timeout,
-                                      min(p["deadline"] for p in targets.values()) - now)
-                        async with asyncio.timeout(timeout):
-                            changed, _ = await self.account.async_request_updates(timestamp=-1)
-                        if not self._running or not self._ready:
-                            continue
-                        for device_id, changes in changed.items():
-                            key = self.device_key(device_id)
-                            pending = targets.get(key)
-                            if (pending is None or self._guard_refresh_pending.get(key) is not pending
-                                    or monotonic() >= pending["deadline"] or "bit_state" not in changes):
-                                continue
-                            if self.field_observed_monotonic.get(key, {}).get("guard") != before[key]:
-                                continue  # prefer a newer WS observation
-                            device = self.account.devices.get(device_id)
-                            if device is not None:
-                                self._state_changed(device, device.state, changes)
-            except (AuthenticationError, InvalidCredentials, TokenRejected):
-                self._running = False
-                self._lost()
-                self.auth_failed_callback()
-                return
-            except AccessDenied:
-                self._running = False
-                self._lost()
-                return
-            except aiohttp.ClientResponseError as exc:
-                if exc.status in (401, 403):
-                    self._running = False
-                    self._lost()
-                    if exc.status == 401:
-                        self.auth_failed_callback()
-                    return
-                if exc.status == 429:
-                    self._guard_refresh_pending.clear()
-                    self._guard_refresh_not_before = monotonic() + max(
-                        self.interval, retry_delay((exc.headers or {}).get("Retry-After")))
-            except (TimeoutError, aiohttp.ClientError, OSError, CloudError):
-                # Only further bounded read attempts; no command retry.
-                continue
-            except Exception:
-                # Unexpected protocol shape: do not keep querying.
-                self._guard_refresh_pending.clear()
-                _LOGGER.warning("Pandora guard state reconciliation unavailable")
-
-    def _lost(self):
-        super()._lost()
-        self._guard_refresh_pending.clear()
-        self._guard_refresh_event.set()
+            if self.field_observed_monotonic.get(key, {}).get("guard") != before[key]:
+                continue  # prefer a newer WS observation
+            device = self.account.devices.get(device_id)
+            if device is not None:
+                self._state_changed(device, device.state, changes)
 
     async def run(self):
         from pandora_cas.errors import AuthenticationError
@@ -741,8 +796,6 @@ class PandoraClient(ExternalClient):
             await source.async_remote_command(mapping[command], ensure_complete=False)
         except AuthenticationError:
             raise InvalidCredentials("Pandora authentication rejected") from None
-        if command in ("GuardOn", "GuardOff") and self._running:
-            self._schedule_guard_refresh(source.device_id, command)
         return True
 
 

@@ -219,6 +219,30 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(client.supports_field(key, "inside_temp"))
 
 
+    async def test_polling_providers_guard_read_uses_cloud_only(self):
+        cases = [
+            (clients.StarlineClient, {"devices": [{"device_id": 12, "car_state": {"arm": True}}]},
+             "GET", "v2/user/42/user_info"),
+            (clients.ZontClient, {"devices": [{"id": 12, "io": {"guard-state": "enabled"}}]},
+             "POST", "devices"),
+        ]
+        for cls, response, method, path in cases:
+            provider = "starline" if cls is clients.StarlineClient else "zont"
+            client = cls(None, {"provider": provider, "_account": "42"}, lambda *_: None)
+            client._renew = AsyncMock()
+            client._request = AsyncMock(return_value=response)
+            key, record = client.record("12", "Synthetic", "Test",
+                {"guard": "SafeGuardOff", "inside_temp": 5}, {"GuardOn"}, "12")
+            client.publish({key: record})
+            before = {key: client.field_observed_monotonic[key]["guard"]}
+            temp = client.field_observed_at[key]["inside_temp"]
+            await client._read_guard_state({key: {"deadline": monotonic()+1}}, before)
+            self.assertEqual(client.device_states[key]["guard"], "SafeGuardOn")
+            self.assertEqual(client.device_states[key]["central_lock"], "Close")
+            self.assertEqual(client.field_observed_at[key]["inside_temp"], temp)
+            self.assertEqual(client._request.await_count, 1)
+            self.assertEqual(client._request.call_args.args, (method, path))
+
     async def test_pandora_guard_read_window_and_early_confirmation(self):
         errors = types.ModuleType("pandora_cas.errors")
         errors.AuthenticationError = type("AuthenticationError", (Exception,), {})

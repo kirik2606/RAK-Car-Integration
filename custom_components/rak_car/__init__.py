@@ -185,3 +185,23 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not hass.data[DOMAIN]:
         hass.services.async_remove(DOMAIN, "reconnect")
     return True
+
+
+async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device_entry) -> bool:
+    """Remove a local vehicle device through HA, never from the provider account.
+
+    Removing the account itself uses HA's ordinary config-entry removal/unload.
+    Persist hidden identifiers so an active cloud catalog cannot recreate them.
+    """
+    if entry.entry_id not in device_entry.config_entries:
+        return False
+    identifiers = {str(identifier) for domain, identifier in device_entry.identifiers if domain == DOMAIN}
+    if not identifiers:
+        return False
+    hidden = set(entry.options.get("hidden_devices", [])) | identifiers
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "hidden_devices": sorted(hidden)})
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        for identifier in identifiers:
+            coordinator.hide_device(identifier)
+    return True
