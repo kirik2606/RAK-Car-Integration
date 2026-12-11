@@ -11,7 +11,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
+from .state_model import nested_value, number_value
 from .coordinator import RakCarDataUpdateCoordinator
+from .entity_discovery import register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,9 +26,8 @@ async def async_setup_entry(
     """Set up RakCar device tracker based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
-    # Create device tracker for each device
-    entities = []
-    for device_info in coordinator.client.devices:
+    def factory(device_info):
+        entities = []
         device_id = device_info['device_id']
         device_name = device_info.get('name', f"RakCar {device_id}")
         device_model = device_info.get('model', 'Unknown')
@@ -40,7 +41,9 @@ async def async_setup_entry(
             )
         )
 
-    async_add_entities(entities)
+        return entities
+
+    register_device_entities(entry, coordinator, async_add_entities, factory)
 
 
 class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
@@ -75,37 +78,13 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
 
     @property
     def latitude(self) -> float | None:
-        """Return latitude value of the device."""
-        device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo", {})
-        lat = geo.get("lat")
-
-        # Validate latitude range
-        if lat is not None:
-            try:
-                lat_float = float(lat)
-                if -90 <= lat_float <= 90:
-                    return lat_float
-            except (ValueError, TypeError):
-                pass
-        return None
+        state = self.coordinator.devices.get(self._device_id, {})
+        return number_value(nested_value(state, "geo.lat"), -90, 90)
 
     @property
     def longitude(self) -> float | None:
-        """Return longitude value of the device."""
-        device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo", {})
-        lon = geo.get("lon")
-
-        # Validate longitude range
-        if lon is not None:
-            try:
-                lon_float = float(lon)
-                if -180 <= lon_float <= 180:
-                    return lon_float
-            except (ValueError, TypeError):
-                pass
-        return None
+        state = self.coordinator.devices.get(self._device_id, {})
+        return number_value(nested_value(state, "geo.lon"), -180, 180)
 
     @property
     def source_type(self) -> SourceType:
@@ -117,7 +96,8 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
         """Return if entity is available."""
         # Device tracker is available if we have valid coordinates
         return (
-            self._device_id in self.coordinator.devices
+            self.coordinator.field_available(self._device_id, "geo.lat")
+            and self.coordinator.field_available(self._device_id, "geo.lon")
             and self.latitude is not None
             and self.longitude is not None
         )
@@ -126,10 +106,12 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return additional state attributes."""
         device_state = self.coordinator.devices.get(self._device_id, {})
-        geo = device_state.get("geo", {})
-        geo_ext = device_state.get("geo_ext", {})
+        geo = device_state.get("geo")
+        geo = geo if isinstance(geo, dict) else {}
+        geo_ext = device_state.get("geo_ext")
+        geo_ext = geo_ext if isinstance(geo_ext, dict) else {}
 
-        attributes = {}
+        attributes = self.coordinator.field_attributes(self._device_id, "geo.lat")
 
         # GPS quality info
         if "gps_state" in geo:

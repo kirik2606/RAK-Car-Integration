@@ -12,6 +12,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN, BUTTON_TYPES
 from .coordinator import RakCarDataUpdateCoordinator
+from .entity_discovery import register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,9 +25,8 @@ async def async_setup_entry(
     """Set up RakCar button based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
-    # Create buttons for each device
-    entities = []
-    for device_info in coordinator.client.devices:
+    def factory(device_info):
+        entities = []
         device_id = device_info['device_id']
 
         device_name = device_info.get('name', f"RakCar {device_id}") if device_info else f"RakCar {device_id}"
@@ -46,7 +46,9 @@ async def async_setup_entry(
                 )
             )
 
-    async_add_entities(entities)
+        return entities
+
+    register_device_entities(entry, coordinator, async_add_entities, factory)
 
 
 class RakCarButton(CoordinatorEntity, ButtonEntity):
@@ -86,46 +88,12 @@ class RakCarButton(CoordinatorEntity, ButtonEntity):
         }
 
     async def async_press(self) -> None:
-        """Handle the button press."""
-        _LOGGER.info(f"Button pressed: {self._command} for device {self._device_id}")
-
-        # Check if coordinator is available
-        if not self.coordinator.client.websocket:
-            _LOGGER.error(f"Cannot send command {self._command}: WebSocket not connected")
-            raise HomeAssistantError(
-                f"Cannot execute command: Not connected to RakCar server. "
-                f"Please check your internet connection and try again."
-            )
-
-        # Disable throttling temporarily to show immediate feedback in browser
-        self.coordinator.disable_throttling_temporarily(duration=30.0)
-
-        # Send command via client with timeout
-        try:
-            success = await self.coordinator.client.send_command(
-                self._device_id,
-                self._command,
-                timeout=10.0
-            )
-
-            if success:
-                _LOGGER.info(f"Command {self._command} executed successfully on device {self._device_id}")
-            else:
-                _LOGGER.error(f"Command {self._command} failed on device {self._device_id}")
-                raise HomeAssistantError(
-                    f"Command failed: Server rejected the command or device is offline. "
-                    f"Please check device status and try again."
-                )
-
-        except Exception as e:
-            _LOGGER.error(f"Error executing command {self._command}: {e}")
-            if isinstance(e, HomeAssistantError):
-                raise
-            raise HomeAssistantError(
-                f"Command execution error: {str(e)}"
-            )
+        """A successful return only indicates a cloud completion."""
+        if not self.available:
+            raise HomeAssistantError("Command unavailable")
+        if not await self.coordinator.client.send_command(self._device_id, self._command):
+            raise HomeAssistantError("Cloud command outcome unavailable; do not retry automatically")
 
     @property
     def available(self) -> bool:
-        """Return if entity is available."""
-        return self._device_id in self.coordinator.devices
+        return self.coordinator.client.command_available(self._device_id, self._command)

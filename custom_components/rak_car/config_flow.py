@@ -13,6 +13,8 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
 from .client import RakCarClient
+from .http_transport import CloudError, InvalidCredentials
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,14 +35,15 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     client = RakCarClient(
         data[CONF_EMAIL],
         data[CONF_PASSWORD],
-        lambda device_id, state: None  # Dummy callback for validation
+        lambda device_id, state: None,
+        session=async_get_clientsession(hass),
     )
-
-    # authenticate() is now async, so we can call it directly
-    auth_result = await client.authenticate()
-
-    if not auth_result:
-        raise InvalidAuth
+    try:
+        await client.authenticate()
+    except InvalidCredentials:
+        raise InvalidAuth from None
+    except CloudError:
+        raise CannotConnect from None
 
     # Return info that you want to store in the config entry.
     return {"title": data[CONF_EMAIL]}
@@ -50,6 +53,28 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for RAK Car Integration."""
 
     VERSION = 1
+
+    async def async_step_reauth(self, entry_data):
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(self, user_input=None):
+        entry = self._get_reauth_entry()
+        errors = {}
+        if user_input is not None:
+            data = {**entry.data, CONF_PASSWORD: user_input[CONF_PASSWORD]}
+            try:
+                await validate_input(self.hass, data)
+            except InvalidAuth:
+                errors["base"] = "invalid_auth"
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+            else:
+                return self.async_update_reload_and_abort(entry, data_updates=data)
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=vol.Schema({vol.Required(CONF_PASSWORD): str}),
+            errors=errors,
+        )
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -64,7 +89,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
             except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception("Unexpected exception")
+                _LOGGER.warning("Unexpected cloud validation error")
                 errors["base"] = "unknown"
             else:
                 # Check if already configured

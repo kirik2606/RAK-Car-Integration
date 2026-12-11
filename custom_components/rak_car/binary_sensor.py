@@ -11,7 +11,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, BINARY_SENSOR_TYPES
+from .state_model import binary_value, nested_value
 from .coordinator import RakCarDataUpdateCoordinator
+from .entity_discovery import register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,9 +26,8 @@ async def async_setup_entry(
     """Set up RakCar binary sensor based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
-    # Create binary sensors for each device
-    entities = []
-    for device_info in coordinator.client.devices:
+    def factory(device_info):
+        entities = []
         device_id = device_info['device_id']
 
         device_name = device_info.get('name', f"RakCar {device_id}") if device_info else f"RakCar {device_id}"
@@ -46,7 +47,9 @@ async def async_setup_entry(
                 )
             )
 
-    async_add_entities(entities)
+        return entities
+
+    register_device_entities(entry, coordinator, async_add_entities, factory)
 
 
 class RakCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
@@ -86,54 +89,15 @@ class RakCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
         }
 
     @property
-    def is_on(self) -> bool:
-        """Return true if the binary sensor is on."""
-        device_state = self.coordinator.devices.get(self._device_id, {})
+    def is_on(self) -> bool | None:
+        state = self.coordinator.devices.get(self._device_id, {})
+        return binary_value(self._state_key, nested_value(state, self._state_key))
 
-        # Handle nested keys (e.g., "geo.gps_state")
-        if '.' in self._state_key:
-            keys = self._state_key.split('.')
-            value = device_state
-            for key in keys:
-                if isinstance(value, dict):
-                    value = value.get(key)
-                else:
-                    value = None
-                    break
-        else:
-            value = device_state.get(self._state_key)
-
-        # Doors/locks: "Open" = ON (open)
-        if value == "Open":
-            return True
-
-        # Connection: Connected = ON, Disconnected = OFF
-        if self._state_key == "connection_state":
-            return value == "Connected"
-
-        # Guard: any state except SafeGuardOff = ON
-        if self._state_key == "guard":
-            return value not in ["SafeGuardOff", "Unknown", None, ""]
-
-        # Alarm: anything except "Off" = ON
-        if self._state_key == "alarm":
-            return value not in ["Off", "Unknown", None, ""]
-
-        # GPS: "Actual" = ON
-        if self._state_key == "geo.gps_state":
-            return value == "Actual"
-
-        # Ignition: any state except engine off states = ON
-        if self._state_key == "ignition_switch":
-            return value not in ["EngineOffNoKey", "EngineOff", "Unknown", None, ""]
-
-        # Parking brake: "On" = problem (ON)
-        if self._state_key == "parking_brake":
-            return value == "On"
-
-        return False
+    @property
+    def extra_state_attributes(self):
+        return self.coordinator.field_attributes(self._device_id, self._state_key)
 
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self._device_id in self.coordinator.devices
+        return self.coordinator.field_available(self._device_id, self._state_key)

@@ -1,0 +1,106 @@
+"""HA Core real-runtime smoke test. Network disabled by Docker."""
+import asyncio
+from datetime import datetime, timezone, timedelta
+from unittest.mock import patch
+from time import perf_counter, monotonic
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+
+from homeassistant.core import HomeAssistant
+from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
+from custom_components.rak_car.coordinator import RakCarDataUpdateCoordinator
+from custom_components.rak_car.sensor import RakCarSensor
+from custom_components.rak_car.binary_sensor import RakCarBinarySensor
+from custom_components.rak_car.device_tracker import RakCarDeviceTracker
+from custom_components.rak_car.button import RakCarButton
+from custom_components.rak_car.config_flow import ConfigFlow
+from custom_components.rak_car.client import RakCarClient
+from custom_components.rak_car.http_transport import CloudHTTP
+from custom_components.rak_car.diagnostics import async_get_config_entry_diagnostics
+from websockets.asyncio.client import connect
+
+
+async def run():
+    with tempfile.TemporaryDirectory() as tmp:
+        hass = HomeAssistant(tmp)
+        client = RakCarClient("synthetic@example.invalid", "synthetic", lambda *_: None)
+        coordinator = RakCarDataUpdateCoordinator(hass, client)
+        sensor = RakCarSensor(coordinator, 1, "Synthetic", "Test", "speed", "Speed",
+                              "km/h", SensorDeviceClass.SPEED, "mdi:speedometer",
+                              "speed", SensorStateClass.MEASUREMENT)
+        binary = RakCarBinarySensor(coordinator, 1, "Synthetic", "Test", "guard",
+                                    "Guard", None, "guard")
+        tracker = RakCarDeviceTracker(coordinator, 1, "Synthetic", "Test")
+        button = RakCarButton(coordinator, 1, "Synthetic", "Test", "guard_on",
+                              "Guard On", "GuardOn", "mdi:shield")
+        seen = []
+        remove = coordinator.async_add_listener(lambda: seen.append(sensor.native_value))
+        now = datetime.now(timezone.utc)
+        client.field_observed_at = {1: {key: now for key in ("speed", "connection_state", "geo.lat", "geo.lon")}}
+        client.field_observed_monotonic = {1: {key: monotonic() for key in client.field_observed_at[1]}}
+        for value in (0, 20, 0):
+            coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": value,
+                                                  "geo": {"lat": 51.0, "lon": 4.0}})
+        assert seen == [0, 20, 0], seen
+        assert sensor.available and sensor.native_unit_of_measurement == "km/h"
+        voltage = RakCarSensor(coordinator, 1, "Synthetic", "Test", "battery_voltage", "Battery", "V", SensorDeviceClass.VOLTAGE, None, "accum_voltage", SensorStateClass.MEASUREMENT)
+        assert voltage.suggested_display_precision == 1
+        assert sensor.extra_state_attributes["field_observed_at"] == now.isoformat()
+        assert binary.is_on is None
+        assert tracker.available and tracker.latitude == 51.0
+        assert not button.available
+        # Low-priority updates coalesce without resetting the trailing deadline.
+        client.field_observed_at[1]["accum_voltage"] = now
+        client.field_observed_monotonic[1]["accum_voltage"] = monotonic()
+        start = perf_counter()
+        coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
+                                              "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.1})
+        coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
+                                              "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.2})
+        assert "accum_voltage" not in coordinator.devices[1]
+        await asyncio.sleep(0.85)
+        assert coordinator.devices[1]["accum_voltage"] == 12.2
+        print("PASS: trailing flush, elapsed ms:", round((perf_counter() - start) * 1000, 1))
+        # An expiry is a local policy, not a cloud disconnection or source timestamp.
+        coordinator.observed_monotonic[1]["speed"] = monotonic() - 121
+        coordinator._age_timer.cancel()
+        coordinator._check_age()
+        assert sensor.available and sensor.native_value == 0
+        assert sensor.extra_state_attributes["quality"] == "stale"
+        assert sensor.extra_state_attributes["last_known"] is True
+        # Keep last-known fields during a vehicle-only outage.
+        client.field_observed_at[1]["connection_state"] = datetime.now(timezone.utc)
+        client.field_observed_monotonic[1]["connection_state"] = monotonic()
+        parked = {"connection_state": "Disconnected", "speed": 0,
+                  "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.2, "gsm_level": 4}
+        client.field_observed_at[1]["gsm_level"] = now
+        client.field_observed_monotonic[1]["gsm_level"] = monotonic()
+        coordinator.handle_device_update(1, parked)
+        assert sensor.available and tracker.available and voltage.available
+        assert voltage.native_value == 12.2
+        assert voltage.extra_state_attributes["quality"] == "stale"
+        gsm = RakCarSensor(coordinator, 1, "Synthetic", "Test", "gsm_level", "GSM", "%", None, None, "gsm_level", SensorStateClass.MEASUREMENT)
+        assert gsm.native_value == 40
+        client.field_observed_monotonic[1]["connection_state"] = monotonic()
+        coordinator.handle_device_update(1, {**parked, "connection_state": "Connected"})
+        assert voltage.available and voltage.extra_state_attributes["quality"] == "stale"
+        print("PASS: parked/offline last-known values, observation age and GSM scaling")
+        # Pending snapshots must never reappear after disconnect.
+        coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
+                                              "geo": {"lat": 51.0, "lon": 4.0}, "accum_voltage": 12.3})
+        coordinator.handle_disconnect()
+        await asyncio.sleep(0.8)
+        assert coordinator.devices == {}
+        assert not sensor.available and not tracker.available
+        remove()
+        hass.data["rak_car"] = {"test": coordinator}
+        diag = await async_get_config_entry_diagnostics(hass, SimpleNamespace(entry_id="test"))
+        assert "synthetic" not in repr(diag).lower()
+        assert diag["physical_confirmation_available"] is False
+        assert hasattr(connect, "process_redirect")
+        print("PASS: real HA imports, coordinator transitions, units, unknown, tracker, disconnect, diagnostics")
+
+
+asyncio.run(run())

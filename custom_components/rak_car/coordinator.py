@@ -1,122 +1,166 @@
-"""DataUpdateCoordinator for RakCar integration."""
+"""Publish critical transitions immediately; bound slow-field coalescing."""
 from __future__ import annotations
 
-import asyncio
 import logging
-import time
-from datetime import datetime
-from typing import Any
+from copy import deepcopy
+from time import monotonic
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .client import RakCarClient
 from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+# Only explicitly reviewed low-rate display fields may be coalesced.
+# Unknown fields, location, connection, safety and movement are immediate.
+SLOW_FIELDS = frozenset({"accum_voltage", "fuel_level", "inside_temp",
+                         "outside_temp", "engine_temp", "gsm_level", "balance"})
+FLUSH_SECONDS = 0.75
+# Local observation-age metadata only; do not expire last-known display values.
+MAX_OBSERVATION_AGE = 120
+AGE_CHECK_SECONDS = 5
 
 
 class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
-    """Class to manage fetching RakCar data."""
-
-    def __init__(self, hass: HomeAssistant, client: RakCarClient) -> None:
-        """Initialize the coordinator."""
-        super().__init__(
-            hass,
-            _LOGGER,
-            name=DOMAIN,
-            # No update_interval - updates come via WebSocket
-        )
+    def __init__(self, hass: HomeAssistant, client, config_entry=None) -> None:
+        super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=config_entry)
         self.client = client
-        self.devices: dict[int, dict[str, Any]] = {}
-
-        # Throttling for frontend updates to prevent browser memory issues
-        # Data is always up-to-date on HA server, but browser UI updates are throttled
-        self.last_frontend_update: float = 0.0
-        self.frontend_update_interval: float = 30.0  # seconds
-        self.throttling_enabled: bool = True
-        self.throttling_disable_task: Any | None = None
+        self.devices = {}
+        self.observed = {}
+        self.observed_monotonic = {}
+        self._pending = {}
+        self._flushes = {}
+        self._age_timer = None
+        self._stale = set()
+        self._connection_epoch = {}
+        self.published_events = 0
+        self.coalesced_events = 0
+        self._catalog_listeners = set()
+        self._catalog = []
 
     @callback
-    def handle_device_update(self, device_id: int, device_state: dict[str, Any]) -> None:
-        """Handle device state update from WebSocket.
+    def async_add_catalog_listener(self, listener):
+        self._catalog_listeners.add(listener)
+        return lambda: self._catalog_listeners.discard(listener)
 
-        Args:
-            device_id: Device ID
-            device_state: New device state (partial update)
-        """
-        # Use client.device_states which accumulates ALL fields
-        # instead of coordinator.devices which only gets partial updates
-        full_device_state = self.client.device_states.get(device_id, {})
+    @callback
+    def handle_catalog(self, devices):
+        self._catalog = deepcopy(devices)
+        for listener in tuple(self._catalog_listeners):
+            listener()
 
-        if full_device_state:
-            # Add timestamp of last update (as datetime object for TIMESTAMP device_class)
-            full_device_state["last_update"] = dt_util.utcnow()
+    @property
+    def catalog(self):
+        return self._catalog
 
-            # Convert timestamp strings to datetime objects
-            time_key = "last_device_exchange_time"
-            if time_key in full_device_state and isinstance(full_device_state[time_key], str):
-                try:
-                    full_device_state[time_key] = dt_util.parse_datetime(full_device_state[time_key])
-                except (ValueError, TypeError):
-                    _LOGGER.warning(f"Could not parse {time_key}: {full_device_state[time_key]}")
-                    full_device_state[time_key] = None
-
-            # ALWAYS update coordinator's cache (server-side data)
-            # This ensures automations, scripts, and history have real-time data
-            self.devices[device_id] = full_device_state
-
-            # Throttle frontend updates to prevent browser memory issues
-            # Only notify frontend (browser UI) if enough time has passed
-            current_time = time.time()
-            time_since_last_update = current_time - self.last_frontend_update
-
-            # Check if throttling is enabled and enough time has passed
-            should_update = not self.throttling_enabled or time_since_last_update >= self.frontend_update_interval
-
-            if should_update:
-                # Notify all listeners (entities) about the update → triggers browser UI redraw
-                self.async_set_updated_data(self.devices)
-                self.last_frontend_update = current_time
-                throttle_status = "disabled" if not self.throttling_enabled else f"throttled: {time_since_last_update:.1f}s since last"
-                _LOGGER.debug(f"Frontend update sent ({throttle_status})")
-            else:
-                # Data updated on server, but browser UI not notified yet (throttled)
-                _LOGGER.debug(
-                    f"Frontend update skipped (throttled: {time_since_last_update:.1f}s < {self.frontend_update_interval}s)"
+    @callback
+    def handle_device_update(self, device_id, snapshot) -> None:
+        state = deepcopy(snapshot)
+        state["last_update"] = dt_util.utcnow()
+        timestamp = state.get("last_device_exchange_time")
+        if isinstance(timestamp, str):
+            try:
+                parsed = dt_util.parse_datetime(timestamp)
+                state["last_device_exchange_time"] = (
+                    parsed if parsed is not None and parsed.tzinfo is not None else None
                 )
+            except (ValueError, TypeError, OverflowError):
+                state["last_device_exchange_time"] = None
+        previous = self.devices.get(device_id)
+        observed = dict(self.client.field_observed_at.get(device_id, {}))
+        received = dict(self.client.field_observed_monotonic.get(device_id, {}))
+        self._pending[device_id] = (state, observed, received)
+        immediate = previous is None or any(
+            previous.get(key) != state.get(key) or (key in previous) != (key in state)
+            for key in (previous.keys() | state.keys()) - SLOW_FIELDS - {"last_update"}
+        )
+        if immediate:
+            self._flush(device_id)
         else:
-            _LOGGER.warning(f"Device {device_id} not found in client.device_states")
+            self.coalesced_events += 1
+            if device_id not in self._flushes:
+                self._flushes[device_id] = self.hass.loop.call_later(
+                    FLUSH_SECONDS, self._flush, device_id
+                )
 
-    def disable_throttling_temporarily(self, duration: float = 30.0) -> None:
-        """Temporarily disable frontend update throttling.
+    @callback
+    def _flush(self, device_id):
+        timer = self._flushes.pop(device_id, None)
+        if timer is not None:
+            timer.cancel()
+        pending = self._pending.pop(device_id, None)
+        if pending is None:
+            return
+        state, observed, received = pending
+        previous = self.devices.get(device_id, {})
+        if previous.get("connection_state") != state.get("connection_state"):
+            self._connection_epoch[device_id] = received.get("connection_state", monotonic())
+        self.devices = {**self.devices, device_id: state}
+        self.observed = {**self.observed, device_id: observed}
+        self.observed_monotonic = {**self.observed_monotonic, device_id: received}
+        self._recompute_stale()
+        self.published_events += 1
+        self.async_set_updated_data(self.devices)
+        if self._age_timer is None and self.devices:
+            self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
 
-        Used after sending commands (Guard, Autolaunch) to show immediate feedback.
-        Throttling is re-enabled after specified duration.
+    def _recompute_stale(self):
+        threshold = monotonic() - MAX_OBSERVATION_AGE
+        self._stale = {
+            (device, key)
+            for device, fields in self.observed_monotonic.items()
+            for key, received in fields.items()
+            if received <= threshold or (
+                key != "connection_state" and (
+                    self.devices.get(device, {}).get("connection_state") != "Connected"
+                    or received < self._connection_epoch.get(device, float("-inf"))
+                )
+            )
+        }
 
-        Args:
-            duration: How long to disable throttling (seconds)
-        """
-        # Cancel previous task if exists
-        if self.throttling_disable_task and not self.throttling_disable_task.done():
-            self.throttling_disable_task.cancel()
+    @callback
+    def _check_age(self):
+        self._age_timer = None
+        old = self._stale
+        self._recompute_stale()
+        if old != self._stale:
+            self.async_set_updated_data(self.devices)
+        if self.devices:
+            self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
 
-        # Disable throttling
-        self.throttling_enabled = False
-        _LOGGER.info(f"Throttling disabled for {duration}s (command sent)")
+    def field_attributes(self, device_id, key):
+        observed = self.observed.get(device_id, {}).get(key)
+        quality = ("stale" if (device_id, key) in self._stale else
+                   "unverified" if observed is not None else "unknown")
+        return {"field_observed_at": observed.isoformat() if observed else None,
+                "vehicle_measured_at": None, "quality": quality,
+                "last_known": quality == "stale"}
 
-        # Schedule re-enable
-        async def re_enable_throttling():
-            await asyncio.sleep(duration)
-            self.throttling_enabled = True
-            _LOGGER.info("Throttling re-enabled")
+    def field_available(self, device_id, key):
+        state = self.devices.get(device_id)
+        if state is None:
+            return False
+        if key in {"last_update", "last_device_exchange_time", "serial_no"}:
+            return True
+        # Availability is field presence in this cloud session, not physical freshness.
+        return key in self.observed_monotonic.get(device_id, {})
 
-        self.throttling_disable_task = self.hass.async_create_task(re_enable_throttling())
+    @callback
+    def handle_disconnect(self) -> None:
+        for timer in self._flushes.values():
+            timer.cancel()
+        self._flushes.clear()
+        self._pending.clear()
+        if self._age_timer is not None:
+            self._age_timer.cancel()
+            self._age_timer = None
+        self.devices = {}
+        self.observed = {}
+        self.observed_monotonic = {}
+        self._stale.clear()
+        self._connection_epoch.clear()
+        self.async_set_updated_data(self.devices)
 
-    async def _async_update_data(self) -> dict[int, dict[str, Any]]:
-        """Update data via library.
-
-        This is only used as a fallback. Real updates come via WebSocket callbacks.
-        """
+    async def _async_update_data(self):
         return self.devices

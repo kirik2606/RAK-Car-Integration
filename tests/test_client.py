@@ -1,0 +1,276 @@
+"""Synthetic session/command regressions; no external service or HA imports."""
+import asyncio
+import importlib
+import json
+from pathlib import Path
+import sys
+import types
+import unittest
+from datetime import datetime, timezone
+from time import monotonic
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "rak_car"
+
+# Load the client without importing HA entry setup or installing network libs.
+pkg = types.ModuleType("test_rak_car")
+pkg.__path__ = [str(ROOT)]
+ws = types.ModuleType("websockets")
+wse = types.ModuleType("websockets.exceptions")
+wse.ConnectionClosed = type("ConnectionClosed", (Exception,), {})
+aio = types.ModuleType("aiohttp")
+with patch.dict(sys.modules, {"test_rak_car": pkg, "websockets": ws, "websockets.exceptions": wse, "aiohttp": aio}):
+    client_module = importlib.import_module("test_rak_car.client")
+
+Client = client_module.RakCarClient
+
+
+class FakeSocket:
+    def __init__(self):
+        self.sent = []
+        self.closed = False
+        self.messages = asyncio.Queue()
+
+    async def send(self, value):
+        self.sent.append(json.loads(value.rstrip("\x1e")))
+
+    async def recv(self):
+        return await self.messages.get()
+
+    async def close(self):
+        self.closed = True
+
+
+class ClientTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.events = []
+        self.disconnects = []
+        self.c = Client("test@example.invalid", "synthetic",
+                        lambda device, snapshot: self.events.append((device, snapshot)),
+                        lambda: self.disconnects.append(True), allow_commands=True)
+        self.ws = self.c.websocket = FakeSocket()
+        self.c.devices = [{"device_id": 1, "possible_commands": ["GuardOn", "GuardOff"]}]
+        self.c._session_discovered = True
+        self.c.watch_confirmed = True
+
+    async def asyncTearDown(self):
+        await self.c._disconnect()
+
+    async def test_old_session_and_unknown_device_are_ignored(self):
+        self.c._session_discovered = False
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"speed": 0}}])
+        self.assertEqual(self.events, [])
+        self.c._session_discovered = True
+        self.c.handle_event_object([{"device_id": 2, "device_state": {"speed": 0}}])
+        self.assertEqual(self.events, [])
+
+    async def test_each_transition_has_separate_snapshot(self):
+        for speed in (0, 25, 0):
+            self.c.handle_event_object([{"device_id": 1, "device_state": {"speed": speed}}])
+        self.assertEqual([data["speed"] for _, data in self.events], [0, 25, 0])
+
+    async def test_handshake_keeps_post_handshake_records(self):
+        self.ws.messages.put_nowait('{}\x1e{"type":6}\x1e')
+        self.assertTrue(await self.c.receive_handshake_response())
+        self.assertEqual(self.c._early_records, [{"type": 6}])
+
+    async def test_command_single_attempt_and_disconnect(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.assertFalse(await self.c.send_command(1, "GuardOff"))
+        self.assertFalse(await self.c.send_command(1, "Unexpected"))
+        await self.c._disconnect()
+        self.assertFalse(await attempt)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.assertTrue(self.ws.closed)
+        self.assertEqual(self.c.device_states, {})
+        self.assertEqual(self.c.pending_invocations, {})
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
+
+    async def test_completion_with_explicit_error_not_success(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        invocation_id = self.ws.sent[-1]["invocationId"]
+        await self.c._handle_record({"type": 3, "invocationId": invocation_id,
+                                     "result": {"success": False}})
+        self.assertFalse(await attempt)
+        self.assertEqual(len(self.ws.sent), 1)
+
+    async def test_discovery_validates_before_watch(self):
+        self.c._session_discovered = False
+        self.c.watch_confirmed = False
+        self.c.get_devices_invocation_id = "1"
+        await self.c._handle_record({"type": 3, "invocationId": "1",
+                                     "result": {"data": {"devices": [{"device_id": 1}]}}})
+        self.assertFalse(self.c.devices_ready.is_set())
+        self.assertEqual(self.ws.sent[-1]["target"], "WatchDevice")
+        await self.c._handle_record({"type": 3, "invocationId": self.c.watch_invocation_id})
+        self.assertTrue(self.c.devices_ready.is_set())
+        self.assertTrue(self.c.watch_confirmed)
+
+    async def test_bare_completion_is_acknowledged_not_command_acceptance(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        invocation_id = self.ws.sent[-1]["invocationId"]
+        await self.c._handle_record({"type": 3, "invocationId": invocation_id})
+        self.assertTrue(await attempt)
+        self.assertEqual(self.c.command_acknowledged, 1)
+        self.assertEqual(self.c.command_completed, 0)
+        self.assertEqual(self.c.command_unknown, 0)
+        self.assertEqual(len(self.ws.sent), 1)
+
+    async def test_object_completion_restores_original_button_contract(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOff"))
+        await asyncio.sleep(0)
+        await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[-1]["invocationId"],
+                                     "result": {"code": 0, "data": {"private": "token@private.invalid"}}})
+        self.assertTrue(await attempt)
+        self.assertEqual(self.c.command_acknowledged, 1)
+        self.assertEqual(self.c.command_completed, 0)
+        report = self.c.command_response_shapes["GuardOff"]
+        self.assertEqual(report["fields"]["code"]["value"], 0)
+        self.assertNotIn("token@", repr(report))
+        self.assertNotIn("private", repr(report))
+        self.assertEqual(len(self.ws.sent), 1)
+
+    async def test_explicit_acceptance_is_not_physical_confirmation(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        invocation_id = self.ws.sent[-1]["invocationId"]
+        await self.c._handle_record({"type": 3, "invocationId": invocation_id, "result": {"success": True}})
+        self.assertTrue(await attempt)
+        self.assertEqual(self.c.command_completed, 1)
+        self.assertEqual(len(self.events), 0)
+
+    async def test_provider_http_policy(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("policy_http", ROOT / "http_transport.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"aiohttp": aio}):
+            spec.loader.exec_module(module)
+        with self.assertRaises(module.AccessDenied):
+            module.check_status(403, {})
+        with self.assertRaises(module.TokenRejected):
+            module.check_status(401, {})
+        with self.assertRaises(module.CloudError) as error:
+            module.check_status(429, {"Retry-After": "180"})
+        self.assertEqual(error.exception.retry_after, 180)
+        with self.assertRaises(module.CloudError) as error:
+            module.check_status(429, {})
+        self.assertEqual(error.exception.retry_after, 60)
+        with self.assertRaises(module.CloudError):
+            module.require_cooldown_complete()
+
+    async def test_read_only_blocks_even_supported_command(self):
+        self.c.allow_commands = False
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
+        self.assertFalse(await self.c.send_command(1, "GuardOn"))
+        self.assertEqual(self.ws.sent, [])
+
+    async def test_schema_evidence_never_records_identifiers_or_numeric_values(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "connection_state": "Connected", "guard": "SafeGuardOff",
+            "speed": 123.456, "geo": {"lat": 51.123456}, "serial_no": "sensitive123",
+            "alarm": "secret@example.invalid"}}])
+        report = self.c.schema_evidence.report()
+        self.assertEqual(report["enum_candidates"]["alarm"], ["<redacted>"])
+        self.assertEqual(report["field_types"]["speed"], ["number"])
+        for secret in ("123.456", "51.123456", "sensitive123", "secret@example"):
+            self.assertNotIn(secret, repr(report))
+
+    async def test_downloadable_event_journal_is_bounded_and_redacted(self):
+        self.c.event_log.add("command_sent", command="GuardOn", stage="receive")
+        self.c.event_log.add("command_sent", command="private@example.invalid",
+                             stage="secret-token", error_kind="secret-token")
+        self.c.event_log.add("private@example.invalid")
+        report = self.c.event_log.report()
+        self.assertEqual(len(report), 2)
+        self.assertEqual(report[0]["command"], "GuardOn")
+        self.assertNotIn("private@", repr(report))
+        self.assertNotIn("secret-token", repr(report))
+        for _ in range(500):
+            self.c.event_log.add("session_closed")
+        self.assertEqual(len(self.c.event_log.report()), 400)
+
+    async def test_object_capabilities_use_normal_fixed_command_path(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.devices = [{"device_id": 1, "possible_commands": {"opaque": {}}}]
+        self.assertEqual(self.c.command_availability_reason(1, "GuardOn"), "server_authorization_required")
+        attempt = asyncio.create_task(self.c.send_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.assertEqual(self.ws.sent[0]["target"], "GuardOn")
+        await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[0]["invocationId"], "error": "denied"})
+        self.assertFalse(await attempt)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.c.devices = [{"device_id": 1, "possible_commands": {"GuardOn": False}}]
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
+        self.assertFalse(await self.c.send_command(1, "GuardOn"))
+        self.assertEqual(len(self.ws.sent), 1)
+
+    async def test_unverified_capabilities_block_command(self):
+        self.c.device_states = {1: {"connection_state": "Connected"}}
+        self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
+        self.c.field_observed_monotonic = {1: {"connection_state": monotonic()}}
+        self.c.devices = [{"device_id": 1}]
+        self.assertFalse(await self.c.send_command(1, "GuardOn"))
+        self.assertEqual(self.ws.sent, [])
+
+    async def test_vehicle_disconnected_retains_previous_fields_without_refreshing_receipt(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"connection_state": "Connected", "speed": 0}}])
+        observed = self.c.field_observed_at[1]["speed"]
+        received = self.c.field_observed_monotonic[1]["speed"]
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"connection_state": "Disconnected"}}])
+        self.assertEqual(self.c.device_states[1]["speed"], 0)
+        self.assertEqual(self.c.field_observed_at[1]["speed"], observed)
+        self.assertEqual(self.c.field_observed_monotonic[1]["speed"], received)
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
+        await self.c._disconnect()
+        self.assertEqual(self.c.device_states, {})
+
+    async def test_removed_sim2_does_not_restore_old_balance(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "is_dual_sim": True, "sim_2_is_plugged": True, "balance_sim2": {"value": 12}}}])
+        self.assertEqual(self.c.device_states[1]["balance_sim2"]["value"], 12)
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "sim_2_is_plugged": False, "balance_sim2": {"value": 0}}}])
+        self.assertNotIn("balance_sim2", self.c.device_states[1])
+        self.assertNotIn("balance_sim2.value", self.c.field_observed_at[1])
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"sim_2_is_plugged": True}}])
+        self.assertNotIn("balance_sim2", self.c.device_states[1])
+
+    async def test_field_inventory_unknown_paths_without_values(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {
+            "sim_2_vendor": "secret-provider-name",
+            "balance2": {"value": 987.654, "currency": "secret-currency"},
+            "private@example.invalid": {"other": "secret-token"},
+            "custom_fields": {"private_name": "secret-token"},
+            "geo": {"lat": 51.123456}, "serial_no": "sensitive123",
+        }}])
+        report = self.c.schema_evidence.inventory.report()
+        paths = report["paths"]
+        self.assertEqual(paths["event.device_state.sim_2_vendor"]["types"], ["string"])
+        self.assertEqual(paths["event.device_state.balance2.value"]["types"], ["number"])
+        self.assertTrue(paths["event.device_state.custom_fields"]["opaque"])
+        for secret in ("secret-provider-name", "987.654", "secret-currency", "private@example",
+                       "secret-token", "private_name", "51.123456", "sensitive123"):
+            self.assertNotIn(secret, repr(report))
+
+
+if __name__ == "__main__":
+    unittest.main()

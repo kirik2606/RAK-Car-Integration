@@ -8,6 +8,13 @@
           "email": "Email",
           "password": "Пароль"
         }
+      },
+      "reauth_confirm": {
+        "title": "Повторная авторизация",
+        "description": "Введите новый пароль своей учётной записи.",
+        "data": {
+          "password": "Пароль"
+        }
       }
     },
     "error": {
@@ -16,7 +23,8 @@
       "unknown": "Произошла неизвестная ошибка"
     },
     "abort": {
-      "already_configured": "Этот аккаунт уже настроен"
+      "already_configured": "Этот аккаунт уже настроен",
+      "reauth_successful": "Авторизация обновлена"
     }
   }
 }
