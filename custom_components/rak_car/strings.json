@@ -26,5 +26,60 @@
       "already_configured": "This account is already configured",
       "reauth_successful": "Reauthentication successful"
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Custom sensors",
+        "menu_options": {
+          "add_custom_sensor": "Add sensor",
+          "edit_custom_sensor": "Edit sensor",
+          "delete_custom_sensor": "Delete sensor"
+        }
+      },
+      "add_custom_sensor": {
+        "title": "Add sensor",
+        "description": "Use existing entity IDs, for example: {{ 60 - (states('sensor.rak_car_123_fuel_level') | float) }}. The result must be numeric; errors make the sensor unavailable.",
+        "data": {
+          "device_id": "Vehicle",
+          "name": "Sensor name",
+          "template": "Jinja2 template",
+          "unit": "Unit of measurement",
+          "icon": "Icon"
+        }
+      },
+      "edit_custom_sensor": {
+        "title": "Select sensor",
+        "data": {
+          "sensor_id": "Sensor"
+        }
+      },
+      "edit_custom_sensor_details": {
+        "title": "Edit sensor",
+        "description": "Use existing entity IDs, for example: {{ 60 - (states('sensor.rak_car_123_fuel_level') | float) }}. The result must be numeric; errors make the sensor unavailable.",
+        "data": {
+          "device_id": "Vehicle",
+          "name": "Sensor name",
+          "template": "Jinja2 template",
+          "unit": "Unit of measurement",
+          "icon": "Icon"
+        }
+      },
+      "delete_custom_sensor": {
+        "title": "Delete sensor",
+        "description": "The selected entity will be removed from the integration.",
+        "data": {
+          "sensor_id": "Sensor"
+        }
+      }
+    },
+    "error": {
+      "invalid_name": "Enter a name (up to 100 characters).",
+      "invalid_vehicle": "Choose an available vehicle.",
+      "invalid_template": "Invalid template."
+    },
+    "abort": {
+      "no_vehicles": "No vehicles discovered. Load the integration and try again."
+    }
   }
 }
