@@ -1,57 +1,27 @@
-# RAK Car Integration 2.0.0-rc.1 — development candidate
+# RAK Car Integration 2.0.0-rc.1 — экспериментальный предрелиз
 
-**Status: development branch, not a published release.** Real provider authentication,
-telemetry and physical command results have not been independently tested.
-No real cloud credentials, vehicles or commands are used in automated tests.
+**Только для добровольного тестирования.** Не заменяет стабильную версию 1.1.0. Перед установкой сделайте резервную копию Home Assistant, отключите автоматизации управления автомобилем и будьте готовы удалить старую запись интеграции и подключить автомобиль заново. Автоматический перенос настроек, истории и привязок RAK HA не гарантируется.
 
-## Scope
+## Установка непосредственно из Marketplace
 
-- One integration domain `rak_car`, four provider choices in the HA config flow.
-- Prizrak (TEC): existing client and existing commands.
-- StarLine: documented developer application keys, StarLine ID, server-selected CAPTCHA
-  and SMS challenge. The CAPTCHA link opens the identity server in a browser.
-  SLID/SLNet session is persisted; password, App Secret and one-time codes are not.
-  Cloud polling at 300 seconds, at most one OBD request per account per 600 seconds.
-  Shared cars are read-only pending verification of delegated permissions.
-- Pandora / PanDECT: community Python library `pandora-cas==0.0.16`; username/password,
-  cloud WebSocket updates and conditional autostart support. No official browser-based
-  authorization or MFA flow has been verified; unsupported authentication challenges
-  must fail rather than be bypassed. The implementation is unofficial.
-- ZONT: documented API token or password-to-token exchange; contact email required by
-  the API as X-ZONT-Client. v3 catalog plus documented v1 vehicle states; polling every
-  300 seconds. Only ZTC devices are imported. The v1 command API can return success
-  even if delivery failed; RAK reports unknown outcome, never retries automatically.
-- Shared entity suffixes for comparable readings; liters and percentages are separate.
-  New provider IDs are namespaced by provider and account; unsupported readings are
-  omitted until observed. Individual doors are not inferred from a single common signal.
-  Extra data and capabilities vary by model and configuration.
+1. Home Assistant 2026.12.0 или новее: Настройки → Marketplace → RAK Car Integration.
+2. Если репозиторий не добавлен, добавьте пользовательский репозиторий https://github.com/kirik2606/RAK-Car-Integration типа Integration с подключением GitHub.
+3. В меню репозитория включите предрелизы (Pre-release) и выберите «Установить другую версию» / Install another version, затем v2.0.0-rc.1. Если версия ещё не отображается, обновите данные репозитория доступным в UI способом. Обновление каталога и пользовательских репозиториев не мгновенное.
+4. После установки перезапустите HA, если требуется. Добавьте RAK Car Integration в «Устройства и службы» и выберите нужного производителя.
+5. Сначала проверьте только чтение данных. Не используйте автозапуск в закрытом помещении. Команды не повторяйте при неопределённом результате. Проверяйте фактическое состояние автомобиля отдельно.
 
-## Native authorization references
+## Что изменилось
 
-- StarLine: https://starline.ru/open-api/ and https://my.starline.ru/developer
-- ZONT: https://zont-online.ru/api/docs/ and https://zont-online.ru/api/widget/v3/
-- Pandora community API: https://github.com/alryaz/python-pandora-cas
-- StarLine device model library: https://github.com/Anonym-tsk/starline
+- Четыре варианта подключения, независимые адаптеры и унифицированные сущности автомобилей.
+- Отдельные формы авторизации, в том числе ключи приложения, CAPTCHA по ссылке производителя и SMS-код там, где их запрашивает сервер; API-токен либо пароль с получением токена для соответствующего поставщика.
+- Датчики, GPS и кнопки по обнаруженным возможностям; литры и проценты топлива не смешиваются. Одновременно можно добавить несколько аккаунтов.
+- Для одного из новых поставщиков напряжение аккумулятора берётся из истории измерений с отметкой времени. Доступность полей зависит от оборудования.
+- Русская и английская локализация. Существующая интеграция RAK HA и Android не изменены.
 
-The project remains independent and unofficial. Do not copy tokens or passwords into
-issues or CI. Open only links issued by the provider, enter challenge codes into HA,
-and never circumvent an access denial.
+## Известные ограничения
 
-## Limits and release gate
+Реальные подключения новых аккаунтов и физические команды не проверены. Сценарии CAPTCHA/SMS проверены с синтетическими ответами. Для Pandora используется неофициальная библиотека; отдельная MFA/браузерная авторизация не подтверждена. GPS ZONT ещё не реализован. Не все модели поддерживают каждую команду и датчик. Отдельные права делегированного управления не подтверждены. Облачный ответ не доказывает физического исполнения. Привязка RAK HA и миграция/откат не проверены на реальной установке. Проект независимый, без официального партнёрства с производителями.
 
-- Real sign-in, actual account challenge variations and cloud responses remain unverified
-  for new providers; StarLine CAPTCHA HTTPS link must be verified with a real challenge.
-- ZONT battery voltage is projected from the documented ztc_state history, when
-  available on the vehicle, with its source timestamp and a bounded query window.
-  Moving GPS and further vehicle telemetry remain unverified; stationary coordinates
-  are not substituted for vehicle location.
-- No universal physical command confirmation or Android / RAK HA contract claim.
-  Existing explicit provider command acknowledgements are not physical confirmation.
-- Do not use autostart in an enclosed space. Physical commands require separate,
-  controlled owner testing. Read-only validation should precede command testing.
-- Existing setup can be removed and re-added (owner accepted the break); do not delete
-  any HA configuration automatically. Make a backup; new account/device IDs can change
-  entity references and history. Reconfigure dashboard and RAK HA bindings manually.
-- Release only after offline tests, real HA load, dependency/package and validation
-  checks, owner approval, and explicit documentation of live-test limitations.
+Публикация этого пакета обусловлена прохождением offline regression, Hassfest, проверок сборки и HA Core с синтетическим транспортом, установки зависимостей в целевом runtime и проверки HACS. Это не результаты испытаний реального автомобиля.
 
+Архив `rak_car.zip` и контрольная сумма SHA-256 приложены к релизу. Для отката выберите v1.1.0 в Marketplace, перезапустите HA и при необходимости восстановите резервную копию. Общий каталог Marketplace не является частью этого выпуска; установка из пользовательского репозитория поддерживается форматом пакета.
