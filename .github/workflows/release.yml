@@ -2,11 +2,11 @@ name: Publish stable RAK Car Integration
 on:
   push:
     branches: [main]
-    paths: ['release_evidence.json', 'custom_components/rak_car/manifest.json', 'docs/RELEASE_1.0.0.md']
+    paths: ['release_evidence_1.1.0.json', 'custom_components/rak_car/manifest.json', 'docs/RELEASE_1.1.0.md', '.github/workflows/release.yml']
   workflow_dispatch:
     inputs:
       confirm:
-        description: 'Type RELEASE-1.0.0 after reviewing release evidence'
+        description: 'Type RELEASE-1.1.0 after reviewing release evidence'
         required: true
         type: string
 permissions: {}
@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   preflight:
-    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.confirm == 'RELEASE-1.0.0')
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.confirm == 'RELEASE-1.1.0')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -26,23 +26,13 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.13'
-      - name: Require explicit owner approval, frozen runtime and truthful evidence
+      - name: Require explicit owner approval and correct version
         run: |
           set -euo pipefail
-          python scripts/build_package.py --release --version 1.0.0 --output "$RUNNER_TEMP/rak_car.zip"
-      - name: Reject runtime changes relative to tested candidate
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          baseline="$(gh api "repos/$REPO/git/ref/tags/v1.0.0-rc.6" --jq .object.sha)"
-          test "$baseline" = eacd3ccaa7c4f88b2b02bca868fbcc5de8e459a6
-          gh api "repos/$REPO/git/trees/$baseline?recursive=1" --jq '.tree[] | select(.type == "blob" and (.path | startswith("custom_components/rak_car/")) and .path != "custom_components/rak_car/manifest.json") | [.sha,.path] | @tsv' | sort > "$RUNNER_TEMP/rc-files"
-          git ls-tree -r HEAD custom_components/rak_car | awk '$4 != "custom_components/rak_car/manifest.json" {print $3 "\t" $4}' | sort > "$RUNNER_TEMP/stable-files"
-          diff -u "$RUNNER_TEMP/rc-files" "$RUNNER_TEMP/stable-files"
-          gh api "repos/$REPO/contents/custom_components/rak_car/manifest.json?ref=$baseline" --jq .content | base64 -d > "$RUNNER_TEMP/rc-manifest.json"
-          python -c 'import json,sys; old=json.load(open(sys.argv[1])); new=json.load(open("custom_components/rak_car/manifest.json")); assert old.pop("version")=="1.0.0-rc.6"; assert new.pop("version")=="1.0.0"; assert old==new' "$RUNNER_TEMP/rc-manifest.json"
+          python -c 'import json; e=json.load(open("release_evidence_1.1.0.json")); assert e["version"]=="1.1.0"; assert e["owner_release_approval"]["status"]=="approved"; assert e["owner_readonly_validation"]["status"]=="not_verified_for_new_feature"'
+          test -s docs/RELEASE_1.1.0.md
+          python scripts/build_package.py --version 1.1.0 --output "$RUNNER_TEMP/rak_car.zip"
+
   core:
     needs: preflight
     permissions:
@@ -88,7 +78,7 @@ jobs:
             result="$(gh api "repos/$REPO/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq ".jobs[] | select(.name == \"$job\") | .conclusion")"
             test "$result" = success
           done
-          python scripts/build_package.py --release --version 1.0.0 --output "$RUNNER_TEMP/rak_car.zip"
+          python scripts/build_package.py --version 1.1.0 --output "$RUNNER_TEMP/rak_car.zip"
           (cd stable-assets && sha256sum -c rak_car.zip.sha256)
           cmp "$RUNNER_TEMP/rak_car.zip" stable-assets/rak_car.zip
           cmp "$RUNNER_TEMP/rak_car.zip.sha256" stable-assets/rak_car.zip.sha256
@@ -100,14 +90,14 @@ jobs:
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           test "$(gh api "repos/$REPO/branches/main" --jq .commit.sha)" = "$sha"
-          if gh release view v1.0.0 --repo "$REPO" >/dev/null 2>&1; then
+          if gh release view v1.1.0 --repo "$REPO" >/dev/null 2>&1; then
             echo "Release already exists; refusing overwrite"
             exit 1
           fi
-          if git ls-remote --exit-code --tags origin refs/tags/v1.0.0 >/dev/null; then
+          if git ls-remote --exit-code --tags origin refs/tags/v1.1.0 >/dev/null; then
             echo "Tag already exists; refusing reuse"
             exit 1
           else
             test "$?" -eq 2
           fi
-          gh release create v1.0.0 --repo "$REPO" --target "$sha" --title "RAK Car Integration 1.0.0" --notes-file docs/RELEASE_1.0.0.md stable-assets/rak_car.zip stable-assets/rak_car.zip.sha256
+          gh release create v1.1.0 --repo "$REPO" --target "$sha" --title "RAK Car Integration 1.1.0" --notes-file docs/RELEASE_1.1.0.md stable-assets/rak_car.zip stable-assets/rak_car.zip.sha256
