@@ -82,10 +82,10 @@ class StarlineAuth:
             raise InvalidCredentials("User authorization rejected")
         if result.get("state") in (1, "1") and isinstance(desc.get("user_token"), str):
             return "complete", desc["user_token"]
-        if isinstance(desc.get("captchaSid"), str):
-            return "captcha", (desc["captchaSid"], captcha_link(desc.get("captchaImg")))
         if "phone" in desc:
             return "mfa", None
+        if isinstance(desc.get("captchaSid"), str):
+            return "captcha", (desc["captchaSid"], captcha_link(desc.get("captchaImg")))
         raise InvalidCredentials("User authorization rejected")
 
     async def exchange(self, slid):

@@ -41,8 +41,10 @@ and never circumvent an access denial.
 
 - Real sign-in, actual account challenge variations and cloud responses remain unverified
   for new providers; StarLine CAPTCHA HTTPS link must be verified with a real challenge.
-- ZONT GPS, battery voltage and additional vehicle telemetry are not mapped in this
-  first implementation: document and verify real API fields before exposing them.
+- ZONT battery voltage is projected from the documented ztc_state history, when
+  available on the vehicle, with its source timestamp and a bounded query window.
+  Moving GPS and further vehicle telemetry remain unverified; stationary coordinates
+  are not substituted for vehicle location.
 - No universal physical command confirmation or Android / RAK HA contract claim.
   Existing explicit provider command acknowledgements are not physical confirmation.
 - Do not use autostart in an enclosed space. Physical commands require separate,

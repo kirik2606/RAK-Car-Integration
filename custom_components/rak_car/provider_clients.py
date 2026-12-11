@@ -18,7 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
-from .provider_model import COMMANDS, PROVIDERS, pandora_state, starline_state, zont_command, zont_state
+from .provider_model import COMMANDS, PROVIDERS, latest_zont_voltage, pandora_state, starline_state, zont_command, zont_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +59,7 @@ class ExternalClient:
         self.device_states = {}
         self.field_observed_at = {}
         self.field_observed_monotonic = {}
+        self.field_measured_at = {}
         self.records = {}
         self.initial_records = {}
         self.supported = {}
@@ -137,6 +138,7 @@ class ExternalClient:
             self.device_states.pop(key, None)
             self.field_observed_at.pop(key, None)
             self.field_observed_monotonic.pop(key, None)
+            self.field_measured_at.pop(key, None)
             self.last_seen.pop(key, None)
             self.update(key, {})
         for key, record in records.items():
@@ -217,6 +219,7 @@ class ExternalClient:
         self.device_states.clear()
         self.field_observed_at.clear()
         self.field_observed_monotonic.clear()
+        self.field_measured_at.clear()
         self.last_seen.clear()
         self.disconnect()
 
@@ -373,13 +376,21 @@ class ZontClient(ExternalClient):
         self.data["_account"] = self.data["email"].strip().casefold()
 
     async def _request(self, method, path, **kwargs):
-        result, _ = await self.http.request(
-            method, ZONT_API + path,
-            headers={"X-ZONT-Client": self.data["client_email"],
-                     "X-ZONT-Token": self.data["token"]},
-            **kwargs,
-        )
-        if result.get("ok") is not True:
+        try:
+            result, _ = await self.http.request(
+                method, ZONT_API + path,
+                headers={"X-ZONT-Client": self.data["client_email"],
+                         "X-ZONT-Token": self.data["token"]},
+                **kwargs,
+            )
+        except AccessDenied:
+            # ZONT explicitly documents 403 for revoked tokens. Stop the
+            # current session and require interactive reauthentication.
+            raise TokenRejected("ZONT token rejected") from None
+        if path == "load_data":
+            if not isinstance(result.get("responses"), list):
+                raise CloudError("Invalid ZONT history response")
+        elif result.get("ok") is not True:
             raise CloudError("ZONT request rejected")
         return result
 
@@ -413,6 +424,32 @@ class ZontClient(ExternalClient):
             key, record = self.record(raw_id, raw.get("name") or current.get("name"), model,
                                       state, commands, raw_id)
             records[key] = record
+        # The public API documents battery voltage in ztc_state history.
+        # Batch all vehicle IDs into one bounded read per normal poll.
+        # Do not request physical updates from the vehicle.
+        self.field_measured_at = {}
+        if records:
+            now = int(time())
+            requests = [{"device_id": int(record[3]), "data_types": ["ztc_state"],
+                         "mintime": now - self.max_observation_age, "maxtime": now}
+                        for record in records.values()]
+            try:
+                history = await self._request("POST", "load_data", json={"requests": requests})
+            except (InvalidCredentials, TokenRejected, AccessDenied):
+                raise
+            except CloudError as exc:
+                if exc.retry_after:
+                    raise
+                # A model may not support ztc_state; core states still work.
+            else:
+                by_id = {str(item.get("device_id")): item for item in history["responses"]
+                         if isinstance(item, dict)}
+                for key, record in records.items():
+                    measurement = latest_zont_voltage(by_id.get(record[3]), now, self.max_observation_age)
+                    if measurement is not None:
+                        stamp, voltage = measurement
+                        record[1]["accum_voltage"] = voltage
+                        self.field_measured_at[key] = {"accum_voltage": datetime.fromtimestamp(stamp, timezone.utc)}
         return records
 
     async def _send(self, source, command):

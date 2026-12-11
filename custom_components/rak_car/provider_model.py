@@ -126,6 +126,42 @@ def zont_state(device, online):
     return out
 
 
+def latest_zont_voltage(response, now, max_age=660):
+    """Decode the documented ztc_state.voltage Delta-time Array.
+
+    Reject malformed or out-of-window observations instead of inventing a
+    reading or labeling an older cached sample as a current measurement.
+    """
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        return None
+    status = response.get("ztc_state")
+    if not isinstance(status, dict):
+        return None
+    values = status.get("voltage")
+    if not isinstance(values, list):
+        return None
+    stamp = None
+    latest = None
+    for sample in values:
+        if not isinstance(sample, list) or len(sample) != 2 or type(sample[0]) is not int:
+            return None
+        delta, raw = sample
+        if delta > 0:
+            current = delta
+        elif delta < 0 and stamp is not None:
+            current = stamp - delta
+        else:
+            return None
+        if stamp is not None and current < stamp:
+            return None
+        stamp = current
+        voltage = num(raw)
+        latest = (stamp, voltage) if voltage is not None and voltage >= 0 else None
+    if latest is None or not 0 <= now - latest[0] <= max_age:
+        return None
+    return latest
+
+
 def zont_command(device_id, command):
     if command not in COMMANDS:
         raise ValueError("Unsupported command")

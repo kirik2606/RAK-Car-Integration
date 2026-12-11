@@ -85,6 +85,15 @@ class ModelTests(unittest.TestCase):
         self.assertIs(out["engine_running"], True)
         self.assertEqual(out["ignition_switch"], "EngineOff")
 
+    def test_zont_voltage_history_and_source_time(self):
+        now = 1735603320
+        value = {"ok": True, "ztc_state": {"voltage": [[now - 120, 12.1], [-60, 12.4]]}}
+        self.assertEqual(model.latest_zont_voltage(value, now), (now - 60, 12.4))
+        for rows in ([[-60, 12.4]], [[now + 5, 12.4]], [[now - 661, 12.4]],
+                     [[now - 60, 12.4], [-60, None]], [[now - 60, True]]):
+            self.assertIsNone(model.latest_zont_voltage(
+                {"ok": True, "ztc_state": {"voltage": rows}}, now))
+
     def test_zont_command_allowlist(self):
         self.assertEqual(model.zont_command("42", "GuardOff"),
                          {"device_id": 42, "portname": "guard-state",
