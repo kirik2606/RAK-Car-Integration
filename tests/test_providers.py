@@ -131,7 +131,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         api.http = FakeHTTP([
             {"state": 0, "desc": {"captchaSid": "challenge",
                                  "captchaImg": "http://id.starline.ru/apiV3/captcha/challenge"}},
-            {"state": 2, "desc": {"phone": "redacted"}},
+            {"state": 2, "desc": {"message": "Need confirmation"}},
             {"state": 1, "desc": {"user_token": "synthetic-token"}},
         ])
         result = await api.login("synthetic-app-token", "user", "password")
@@ -144,6 +144,10 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
                                  sms="1234", captcha_sid="challenge", captcha_code="abc")
         self.assertEqual(result, ("complete", "synthetic-token"))
         self.assertEqual(len(api.http.calls), 3)
+        for method, url, kwargs in api.http.calls:
+            self.assertEqual((method, url), ("POST", auth.STAR_ID + "user/login"))
+            self.assertEqual(kwargs["headers"], {"token": "synthetic-app-token"})
+            self.assertNotIn("params", kwargs)
         self.assertNotIn("smsCode", api.http.calls[0][2]["data"])
         self.assertEqual(api.http.calls[1][2]["data"]["captchaCode"], "abc")
         self.assertEqual(api.http.calls[2][2]["data"]["smsCode"], "1234")
@@ -161,6 +165,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
                              {"state": 1, "desc": {"token": "synthetic"}}])
         self.assertEqual(await api.application("app", "secret"), "synthetic")
         self.assertEqual(len(api.http.calls), 2)
+        self.assertEqual([call[:2] for call in api.http.calls], [("GET", auth.STAR_ID + "application/getCode"), ("GET", auth.STAR_ID + "application/getToken")])
         self.assertNotEqual(api.http.calls[0][2]["params"]["secret"], "secret")
         self.assertNotEqual(api.http.calls[0][2]["params"]["secret"],
                             api.http.calls[1][2]["params"]["secret"])

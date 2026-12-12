@@ -52,7 +52,7 @@ class StarlineAuth:
 
     async def application(self, app_id, app_secret):
         digest = md5(app_secret.encode("utf-8"), usedforsecurity=False).hexdigest()
-        result, _ = await self.http.request("GET", STAR_ID + "application/getCode/",
+        result, _ = await self.http.request("GET", STAR_ID + "application/getCode",
                                             params={"appId": app_id, "secret": digest})
         if result.get("state") not in (1, "1"):
             raise InvalidCredentials("Application authorization rejected")
@@ -60,7 +60,7 @@ class StarlineAuth:
         if not isinstance(code, str) or not code:
             raise CloudError("Application challenge missing")
         digest = md5((app_secret + code).encode("utf-8"), usedforsecurity=False).hexdigest()
-        result, _ = await self.http.request("GET", STAR_ID + "application/getToken/",
+        result, _ = await self.http.request("GET", STAR_ID + "application/getToken",
                                             params={"appId": app_id, "secret": digest})
         if result.get("state") not in (1, "1"):
             raise InvalidCredentials("Application authorization rejected")
@@ -75,17 +75,17 @@ class StarlineAuth:
             data["smsCode"] = sms
         if captcha_sid is not None and captcha_code is not None:
             data.update(captchaSid=captcha_sid, captchaCode=captcha_code)
-        result, _ = await self.http.request("POST", STAR_ID + "user/login/",
-                                            params={"token": app_token}, data=data)
+        result, _ = await self.http.request("POST", STAR_ID + "user/login",
+                                            headers={"token": app_token}, data=data)
         desc = result.get("desc")
         if not isinstance(desc, dict):
             raise InvalidCredentials("User authorization rejected")
-        if result.get("state") in (1, "1") and isinstance(desc.get("user_token"), str):
+        if result.get("state") in (1, "1") and isinstance(desc.get("user_token"), str) and desc["user_token"]:
             return "complete", desc["user_token"]
-        if "phone" in desc:
-            return "mfa", None
-        if isinstance(desc.get("captchaSid"), str):
+        if isinstance(desc.get("captchaSid"), str) and desc["captchaSid"]:
             return "captcha", (desc["captchaSid"], captcha_link(desc.get("captchaImg")))
+        if desc.get("message") == "Need confirmation" or "phone" in desc:
+            return "mfa", None
         raise InvalidCredentials("User authorization rejected")
 
     async def exchange(self, slid):
@@ -96,9 +96,9 @@ class StarlineAuth:
         for header in headers.getall("Set-Cookie", []):
             cookies.load(header)
         cookie = cookies.get("slnet")
-        if not cookie or not cookie.value or not result.get("user_id"):
+        if not cookie or not cookie.value or not str(result.get("user_id", "")).isdigit():
             raise CloudError("StarLine session missing")
-        expires = time() + 4 * 3600  # HA Core library fallback if the server omits expiry.
+        expires = time() + 4 * 3600  # Conservative fallback if the server omits expiry.
         if cookie["max-age"]:
             try:
                 expires = time() + int(cookie["max-age"])

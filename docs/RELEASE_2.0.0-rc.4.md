@@ -1,0 +1,5 @@
+# RAK Car Integration 2.0.0-rc.4 — StarLine Open API
+
+Исправление авторизации в экспериментальном предрелизе. StarLine ID получает app code и app token через канонические GET endpoints; вход пользователя через POST user/login с HTTP-заголовком token и SHA1 пароля. Поддерживаются CAPTCHA и SMS-код, включая ответ Need confirmation. Далее SLID меняется на cookie slnet, сохраняется только сессия; секрет приложения и пароль не сохраняются. Собственные ключи разработчика обязательны. Существующие записи и другие поставщики сохраняются. Команды не повторяются автоматически.
+
+Ссылки: https://developer.starline.ru/; https://gitlab.com/starline/openapi; https://rapidapi.com/starline-starline-default/api/starline-telematics/playground/UserLogin; https://starline.ru/open-api/ . Основная страница документации не отдала читаемую схему; исправление подтверждается опубликованным контрактом UserLogin. Не заявляется полная проверка API, реальная авторизация или физические команды. CI — синтетические данные, HA 2026.12.0, упаковка, hassfest и HACS. Предрелиз, не stable.
