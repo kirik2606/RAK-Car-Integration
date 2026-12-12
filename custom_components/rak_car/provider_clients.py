@@ -18,7 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
-from .provider_model import COMMANDS, PROVIDERS, latest_zont_voltage, pandora_state, starline_state, with_lock_fallback, zont_command, zont_state
+from .provider_model import COMMANDS, PROVIDERS, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_state, with_lock_fallback, zont_command, zont_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -430,6 +430,8 @@ class StarlineClient(ExternalClient):
         self._obd = {}
         self._obd_index = 0
         self._next_obd = 0.0
+        self._star_controls = {}
+        self._star_activity = {}
 
     async def _authenticate(self):
         session = self.data["starline_session"]
@@ -470,7 +472,8 @@ class StarlineClient(ExternalClient):
         # whole account. Rotate across cars; do not multiply requests per car.
         all_devices = [(raw, True) for raw in owned] + [(raw, False) for raw in shared]
         candidates = [raw for raw, _ in all_devices
-                      if isinstance(raw, dict) and str(raw.get("device_id", "")).isdigit()]
+                      if isinstance(raw, dict) and str(raw.get("device_id", "")).isdigit()
+                      and isinstance(raw.get("functions"), list) and "obd_params" in raw["functions"]]
         fresh_obd = None
         if candidates and monotonic() >= self._next_obd:
             raw = candidates[self._obd_index % len(candidates)]
@@ -489,11 +492,15 @@ class StarlineClient(ExternalClient):
                     raise
                 # Unsupported OBD on a model does not hide core telemetry.
                 self._obd.pop(raw_id, None)
-        records, fresh_paths = {}, {}
+        records, fresh_paths, payloads, activity = {}, {}, {}, {}
+        seen = set()
         for raw, is_owned in all_devices:
             if not isinstance(raw, dict) or not str(raw.get("device_id", "")).isdigit():
                 continue
             raw_id = str(raw["device_id"])
+            if raw_id in seen:
+                continue
+            seen.add(raw_id)
             if raw.get("status") not in (0, 1, "0", "1"):
                 continue
             device = StarlineDevice()
@@ -503,20 +510,25 @@ class StarlineClient(ExternalClient):
             if raw_id in self._obd:
                 device.update_obd(self._obd[raw_id])
             state = starline_state(device)
-            commands = set()
-            if is_owned and device.support_state:
-                car = device.car_state
-                if type(car.get("arm")) is bool:
-                    commands.update(("GuardOn", "GuardOff"))
-                if type(car.get("ign")) is bool:
-                    commands.update(("AutolaunchOn", "AutolaunchOff"))
+            commands = starline_command_payloads(raw, is_owned)
+            payloads[raw_id] = commands
+            activity[raw_id] = {"ts_activity": raw.get("ts_activity")}
             key, record = self.record(raw_id, device.name, device.typename, state, commands, raw_id)
             records[key] = record
             fresh_paths[key] = set(leaves(state))
             if fresh_obd != raw_id:
                 fresh_paths[key] -= {"route", "fuel_level", "fuel_percent"}
+        self._star_controls = payloads
+        self._star_activity = activity
         self.fresh_paths = fresh_paths
         return records
+
+    def command_availability_reason(self, device_id, command):
+        reason = super().command_availability_reason(device_id, command)
+        record = self.records.get(device_id)
+        if reason == "available" and (record is None or not starline_activity_fresh(self._star_activity.get(record[3], {}), time())):
+            return "stale"
+        return reason
 
     async def _read_guard_state(self, targets, before):
         # Account cloud state only; no extra OBD or vehicle requests.
@@ -528,19 +540,26 @@ class StarlineClient(ExternalClient):
             key = self.device_key(raw.get("device_id"))
             if key not in targets or monotonic() >= targets[key]["deadline"]:
                 continue
+            if not starline_activity_fresh(raw, time()):
+                continue
             arm = (raw.get("car_state") or {}).get("arm")
             if type(arm) is bool:
                 self._apply_guard_read(key, "SafeGuardOn" if arm else "SafeGuardOff", before)
 
     def _lost(self):
         self._obd.clear()
+        self._star_controls.clear()
+        self._star_activity.clear()
         super()._lost()
 
     async def _send(self, source, command):
+        payload = self._star_controls.get(source, {}).get(command)
+        if payload is None or not starline_activity_fresh(self._star_activity.get(source, {}), time()):
+            return False
         await self._renew()
-        field = "arm" if command.startswith("Guard") else "ign"
-        await self._request("POST", "v1/device/" + source + "/set_param",
-                            json={"type": field, field: 1 if command.endswith("On") else 0})
+        if not starline_activity_fresh(self._star_activity.get(source, {}), time()):
+            return False
+        await self._request("POST", "v1/device/" + source + "/set_param", json=payload)
         return True  # cloud acknowledgement only, not a physical state update
 
 

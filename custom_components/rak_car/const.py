@@ -70,6 +70,7 @@ BINARY_SENSOR_TYPES = {
 
     # Engine & Systems
     "engine_running": ("Engine Running", BinarySensorDeviceClass.RUNNING, "engine_running"),
+    "remote_start": ("Remote Start", None, "remote_start"),
     "siren": ("Siren", None, "siren"),
     "ignition": ("Ignition", BinarySensorDeviceClass.RUNNING, "ignition_switch"),
     "parking_brake": ("Parking Brake", BinarySensorDeviceClass.PROBLEM, "parking_brake"),

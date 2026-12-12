@@ -47,6 +47,47 @@ def with_lock_fallback(snapshot, native_lock=False):
     return out
 
 
+def starline_command_payloads(raw, owned):
+    """Only controls advertised by the selected device; never infer from car_state alone."""
+    if not owned or not isinstance(raw, dict):
+        return {}
+    functions, controls, car = raw.get("functions"), raw.get("controls"), raw.get("car_state")
+    if not isinstance(functions, list) or "state" not in functions or not isinstance(car, dict):
+        return {}
+    if isinstance(controls, list):
+        types = {c["type"] for c in controls if isinstance(c, dict) and isinstance(c.get("type"), str)}
+    elif isinstance(controls, dict):
+        types = {key for key, value in controls.items() if isinstance(value, dict)}
+    else:
+        return {}
+    result = {}
+    for action, toggle, directional, field, on in (
+        ("GuardOn", "arm", "arm_start", "arm", True),
+        ("GuardOff", "arm", "arm_stop", "arm", False),
+        ("AutolaunchOn", "ign", "ign_start", "r_start", True),
+        ("AutolaunchOff", "ign", "ign_stop", "r_start", False),
+    ):
+        # r_start is the remote-start flag, not proof of actual RPM.
+        # Older devices expose the remote control switch as ign only.
+        observed = car.get(field, car.get("ign") if field == "r_start" else None)
+        if type(observed) is not bool:
+            continue
+        if toggle in types:
+            result[action] = {"type": toggle, toggle: int(on)}
+        elif directional in types:
+            result[action] = {"type": directional, directional: 1}
+    return result
+
+
+def starline_activity_fresh(raw, now, max_age=660):
+    """Provider activity time is not a per-sensor measurement timestamp."""
+    value = raw.get("ts_activity")
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 16:
+        value = int(value)
+    value = num(value)
+    return value is not None and 0 < value and -30 <= now - value <= max_age
+
+
 def starline_state(device):
     out = {}
     car = device.car_state or {}
@@ -56,7 +97,9 @@ def starline_state(device):
     put(out, "connection_state", boolean(device.online, "Connected", "Disconnected"))
     put(out, "guard", boolean(car.get("arm"), "SafeGuardOn", "SafeGuardOff"))
     put(out, "ignition_switch", boolean(car.get("run"), "EngineOn", "EngineOff"))
-    # StarLine ign is the remote engine command state, not independent engine-running evidence.
+    # Remote-start status is separate from ignition and from physical engine-running evidence.
+    remote = car.get("r_start", car.get("ign"))
+    put(out, "remote_start", remote if type(remote) is bool else None)
     for key in ("hood", "trunk"):
         put(out, key, boolean(car.get(key), "Open", "Close"))
     put(out, "doors", car.get("door") if type(car.get("door")) is bool else None)

@@ -7,7 +7,7 @@ import types
 import unittest
 from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
-from time import monotonic
+from time import monotonic, time
 
 ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "rak_car"
 pkg = types.ModuleType("test_rak_providers")
@@ -70,6 +70,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(state["fuel_percent"], 50)
         self.assertNotIn("fuel_level", state)
         self.assertNotIn("engine_running", state)
+        self.assertIs(state["remote_start"], True)
         self.assertEqual(state["inside_temp"], 0)
         self.assertEqual(state["geo"], {"lat": 51.0, "lon": 4.0})
         device.fuel = {"val": 45, "type": "litres"}
@@ -78,6 +79,22 @@ class ModelTests(unittest.TestCase):
         self.assertNotIn("fuel_percent", state)
         device.online = False
         self.assertNotIn("gsm_level", model.starline_state(device))
+
+    def test_starline_controls_are_device_specific_and_directional(self):
+        raw = {"functions": ["state"], "car_state": {"arm": False, "r_start": False},
+               "controls": [{"type": "arm"}, {"type": "ign_start"}, {"type": "ign_stop"}]}
+        commands = model.starline_command_payloads(raw, True)
+        self.assertEqual(commands["GuardOff"], {"type": "arm", "arm": 0})
+        self.assertEqual(commands["AutolaunchOn"], {"type": "ign_start", "ign_start": 1})
+        self.assertEqual(commands["AutolaunchOff"], {"type": "ign_stop", "ign_stop": 1})
+        self.assertEqual(model.starline_command_payloads(raw, False), {})
+        raw["controls"] = {"arm_stop": {"title": "Synthetic"}}
+        self.assertEqual(model.starline_command_payloads(raw, True), {"GuardOff": {"type": "arm_stop", "arm_stop": 1}})
+        raw["controls"] = []
+        self.assertEqual(model.starline_command_payloads(raw, True), {})
+        self.assertTrue(model.starline_activity_fresh({"ts_activity": 1000}, 1100))
+        self.assertFalse(model.starline_activity_fresh({"ts_activity": 1000}, 1800))
+        self.assertFalse(model.starline_activity_fresh({}, 1100))
 
     def test_pandora_bitfield_unknown_not_off(self):
         flags = SimpleNamespace(LOCKED=1, ALARM=2, ENGINE_RUNNING=4, IGNITION=8,
@@ -229,6 +246,11 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             client = cls(None, {"provider": provider, "_account": "42"}, lambda *_: None)
             client._renew = AsyncMock()
             client._request = AsyncMock(return_value={"ok": True})
+            if provider == "starline":
+                raw = {"functions": ["state"], "car_state": {"arm": False, "ign": False},
+                       "controls": [{"type": "arm"}, {"type": "ign"}]}
+                client._star_controls["12"] = model.starline_command_payloads(raw, True)
+                client._star_activity["12"] = {"ts_activity": time()}
             for command in ("GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"):
                 client._request.reset_mock()
                 accepted = await client._send("12", command)
@@ -262,7 +284,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_polling_providers_guard_read_uses_cloud_only(self):
         cases = [
-            (clients.StarlineClient, {"devices": [{"device_id": 12, "car_state": {"arm": True}}]},
+            (clients.StarlineClient, {"devices": [{"device_id": 12, "ts_activity": time(), "car_state": {"arm": True}}]},
              "GET", "v2/user/42/user_info"),
             (clients.ZontClient, {"devices": [{"id": 12, "io": {"guard-state": "enabled"}}]},
              "POST", "devices"),
