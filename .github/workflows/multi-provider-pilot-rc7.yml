@@ -1,11 +1,11 @@
-name: Publish experimental multi-provider pilot 2.0.0-rc.6
+name: Publish experimental multi-provider pilot 2.0.0-rc.7
 on:
   push:
-    branches: ['release/2.0.0-rc.6']
+    branches: ['release/2.0.0-rc.7']
   workflow_dispatch:
 permissions: {}
 concurrency:
-  group: rak-car-multi-provider-pilot-2.0.0-rc.6
+  group: rak-car-multi-provider-pilot-2.0.0-rc.7
   cancel-in-progress: false
 jobs:
   core:
@@ -19,8 +19,6 @@ jobs:
     with:
       configured_release: true
     secrets:
-      STARLINE_APP_ID: ${{ secrets.STARLINE_APP_ID }}
-      STARLINE_APP_SECRET: ${{ secrets.STARLINE_APP_SECRET }}
       ZONT_CLIENT_EMAIL: ${{ secrets.ZONT_CLIENT_EMAIL }}
   validation:
     permissions:
@@ -50,7 +48,7 @@ jobs:
           category: integration
           comment: 'false'
   publish:
-    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/2.0.0-rc.6'
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/2.0.0-rc.7'
     needs: [core, package, validation, dependencies, marketplace]
     runs-on: ubuntu-24.04
     permissions:
@@ -70,18 +68,18 @@ jobs:
         run: |
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
-          test "$(gh api "repos/$REPO/branches/release%2F2.0.0-rc.6" --jq .commit.sha)" = "$sha"
-          python -c 'import json; assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.0-rc.6"'
+          test "$(gh api "repos/$REPO/branches/release%2F2.0.0-rc.7" --jq .commit.sha)" = "$sha"
+          python -c 'import json; assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.0-rc.7"'
           (cd pilot-assets && sha256sum -c rak_car.zip.sha256)
-          python -c 'import json,zipfile; z=zipfile.ZipFile("pilot-assets/rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "2.0.0-rc.6"; assert z.testzip() is None; assert set(json.loads(z.read("rak_provider_config.json"))) == {"STARLINE_APP_ID", "STARLINE_APP_SECRET", "ZONT_CLIENT_EMAIL"}'
-          if gh release view v2.0.0-rc.6 --repo "$REPO" >/dev/null 2>&1; then
+          python -c 'import json,zipfile; z=zipfile.ZipFile("pilot-assets/rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "2.0.0-rc.7"; assert z.testzip() is None; assert set(json.loads(z.read("rak_provider_config.json"))) == {"ZONT_CLIENT_EMAIL"}'
+          if gh release view v2.0.0-rc.7 --repo "$REPO" >/dev/null 2>&1; then
             echo "Pilot already published; refusing overwrite"
             exit 1
           fi
-          if git ls-remote --exit-code --tags origin refs/tags/v2.0.0-rc.6 >/dev/null; then
+          if git ls-remote --exit-code --tags origin refs/tags/v2.0.0-rc.7 >/dev/null; then
             echo "Tag already exists; refusing reuse"
             exit 1
           else
             test "$?" -eq 2
           fi
-          gh release create v2.0.0-rc.6 --repo "$REPO" --target "$sha" --prerelease --latest=false --title "RAK Car Integration 2.0.0-rc.6 — owner pilot" --notes-file docs/RELEASE_2.0.0-rc.6.md pilot-assets/rak_car.zip pilot-assets/rak_car.zip.sha256
+          gh release create v2.0.0-rc.7 --repo "$REPO" --target "$sha" --prerelease --latest=false --title "RAK Car Integration 2.0.0-rc.7 — owner pilot" --notes-file docs/RELEASE_2.0.0-rc.7.md pilot-assets/rak_car.zip pilot-assets/rak_car.zip.sha256

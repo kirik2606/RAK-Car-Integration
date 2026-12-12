@@ -15,7 +15,7 @@ def load_provider_config():
         if not isinstance(value, dict):
             return {}
         result = {}
-        for name in ("STARLINE_APP_ID", "STARLINE_APP_SECRET", "ZONT_CLIENT_EMAIL"):
+        for name in ("ZONT_CLIENT_EMAIL",):
             item = value.get(name)
             if isinstance(item, str) and 0 < len(item) <= 1024 and all(33 <= ord(c) <= 126 for c in item):
                 result[name] = item

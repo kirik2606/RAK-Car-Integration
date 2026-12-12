@@ -10,10 +10,6 @@ on:
         type: boolean
         default: false
     secrets:
-      STARLINE_APP_ID:
-        required: false
-      STARLINE_APP_SECRET:
-        required: false
       ZONT_CLIENT_EMAIL:
         required: false
 permissions:
@@ -30,10 +26,8 @@ jobs:
         with:
           python-version: '3.13'
       - name: Generate distribution configuration (trusted release only)
-        if: inputs.configured_release == true && github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/2.0.0-rc.6' && github.event_name != 'pull_request'
+        if: inputs.configured_release == true && github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/2.0.0-rc.7' && github.event_name != 'pull_request'
         env:
-          STARLINE_APP_ID: ${{ secrets.STARLINE_APP_ID }}
-          STARLINE_APP_SECRET: ${{ secrets.STARLINE_APP_SECRET }}
           ZONT_CLIENT_EMAIL: ${{ secrets.ZONT_CLIENT_EMAIL }}
         run: python scripts/generate_provider_config.py custom_components/rak_car/rak_provider_config.json
       - name: Build candidate archive

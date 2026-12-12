@@ -85,7 +85,6 @@ async def run():
             patch.object(config_flow, "make_external_client", side_effect=FakeExternal),
             patch.object(config_flow, "StarlineAuth", FakeStarAuth),
             patch.object(config_flow, "load_provider_config", return_value={
-                "STARLINE_APP_ID": "fake-app", "STARLINE_APP_SECRET": "fake-secret",
                 "ZONT_CLIENT_EMAIL": "dev@example.invalid"}),
             patch.object(config_flow, "async_get_clientsession", return_value=None),
             patch.object(provider_clients, "async_get_clientsession", return_value=None),
@@ -102,7 +101,9 @@ async def run():
             assert result["type"] == "create_entry", result
 
             flow = await start("starline")
-            assert flow["step_id"] == "starline_login", flow
+            assert flow["step_id"] == "starline", flow
+            assert {key.schema for key in flow["data_schema"].schema} == {"app_id", "app_secret"}
+            flow = await advance(flow, {"app_id": "fake-app", "app_secret": "fake-secret"}, "starline_login")
             assert {key.schema for key in flow["data_schema"].schema} == {"email", "password"}
             flow = await advance(flow, {"email": "synthetic", "password": "fake-password"}, "starline_captcha")
             assert flow["description_placeholders"]["captcha_url"].startswith("https://id.starline.ru/")
@@ -117,9 +118,11 @@ async def run():
             assert result["type"] == "create_entry", result
             config_flow.zont_token.assert_awaited_once_with(None, "synthetic", "fake-password", "dev@example.invalid")
             with patch.object(config_flow, "load_provider_config", return_value={}):
-                for provider in ("starline", "zont"):
-                    missing = await start(provider)
-                    assert missing["type"] == "abort" and missing["reason"] == "provider_config_missing"
+                personal = await start("starline")
+                assert personal["step_id"] == "starline", personal
+                manager.async_abort(personal["flow_id"])
+                missing = await start("zont")
+                assert missing["type"] == "abort" and missing["reason"] == "provider_config_missing"
 
             await hass.async_block_till_done()
             entries = hass.config_entries.async_entries("rak_car")

@@ -199,10 +199,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(step_id="zont", data_schema=schema, errors=errors)
 
     async def async_step_starline(self, user_input=None):
-        config = await self.hass.async_add_executor_job(load_provider_config)
-        if not config.get("STARLINE_APP_ID") or not config.get("STARLINE_APP_SECRET"):
-            return self.async_abort(reason="provider_config_missing")
-        return await self.async_step_starline_login(user_input)
+        errors = {}
+        if user_input is not None:
+            self._star_auth = StarlineAuth(async_get_clientsession(self.hass))
+            self._star_app_token = self._star_password = None
+            try:
+                app_id, app_secret = user_input["app_id"].strip(), user_input["app_secret"]
+                if not all(0 < len(value) <= 1024 and all(33 <= ord(c) <= 126 for c in value)
+                           for value in (app_id, app_secret)):
+                    raise InvalidAuth
+                self._star_app_token = await self._star_auth.application(app_id, app_secret)
+            except Exception as exc:
+                errors["base"] = self._error(exc)
+            else:
+                return await self.async_step_starline_login()
+        return self.async_show_form(
+            step_id="starline",
+            description_placeholders={"developer_url": "https://my.starline.ru/developer"},
+            data_schema=vol.Schema({vol.Required("app_id"): str,
+                                    vol.Required("app_secret"): self._secret()}),
+            errors=errors,
+        )
 
     def _star_form(self, step, error=None):
         if step == "starline_login":
@@ -222,18 +239,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_starline_login(self, user_input=None):
         if user_input is None:
             return self._star_form("starline_login")
-        config = await self.hass.async_add_executor_job(load_provider_config)
-        if not config.get("STARLINE_APP_ID") or not config.get("STARLINE_APP_SECRET"):
-            return self.async_abort(reason="provider_config_missing")
-        self._star_auth = StarlineAuth(async_get_clientsession(self.hass))
-        self._star_app_token = None
-        self._star_password = None
-        try:
-            self._star_app_token = await self._star_auth.application(
-                config["STARLINE_APP_ID"], config["STARLINE_APP_SECRET"]
-            )
-        except Exception as exc:
-            return self._star_form("starline_login", self._error(exc))
+        if self._star_auth is None or not self._star_app_token:
+            return await self.async_step_starline()
         self._star_username = user_input[CONF_EMAIL]
         self._star_password = user_input[CONF_PASSWORD]
         self._star_sms = self._star_captcha_sid = self._star_captcha_code = None

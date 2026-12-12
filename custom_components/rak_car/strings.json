@@ -31,6 +31,14 @@
           "password": "Password"
         }
       },
+      "starline": {
+        "title": "StarLine · personal application keys",
+        "description": "Enter the App ID and App Secret of your own application from the [StarLine developer portal]({developer_url}). Then sign in to the same StarLine account.",
+        "data": {
+          "app_id": "App ID",
+          "app_secret": "App Secret"
+        }
+      },
       "starline_login": {
         "title": "StarLine · Experimental",
         "description": "Sign in with your StarLine ID. The server may request CAPTCHA or an SMS code.",

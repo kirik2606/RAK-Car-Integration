@@ -31,6 +31,14 @@
           "password": "Пароль"
         }
       },
+      "starline": {
+        "title": "StarLine · личные ключи",
+        "description": "Введите App ID и App Secret собственного приложения из [кабинета разработчика StarLine]({developer_url}). Затем войдите в ту же учётную запись StarLine.",
+        "data": {
+          "app_id": "App ID",
+          "app_secret": "App Secret"
+        }
+      },
       "starline_login": {
         "title": "StarLine · Экспериментально",
         "description": "Войдите в StarLine ID. Сервер может запросить CAPTCHA или SMS-код.",
