@@ -84,6 +84,9 @@ async def run():
             patch.object(rak_car, "make_external_client", side_effect=FakeExternal),
             patch.object(config_flow, "make_external_client", side_effect=FakeExternal),
             patch.object(config_flow, "StarlineAuth", FakeStarAuth),
+            patch.object(config_flow, "load_provider_config", return_value={
+                "STARLINE_APP_ID": "fake-app", "STARLINE_APP_SECRET": "fake-secret",
+                "ZONT_CLIENT_EMAIL": "dev@example.invalid"}),
             patch.object(config_flow, "async_get_clientsession", return_value=None),
             patch.object(provider_clients, "async_get_clientsession", return_value=None),
             patch.object(config_flow, "zont_token", new=AsyncMock(return_value="fake-zont-token")),
@@ -99,9 +102,8 @@ async def run():
             assert result["type"] == "create_entry", result
 
             flow = await start("starline")
-            assert flow["step_id"] == "starline", flow
-            assert flow["description_placeholders"]["developer_url"].startswith("https://")
-            flow = await advance(flow, {"app_id": "fake-app", "app_secret": "fake-secret"}, "starline_login")
+            assert flow["step_id"] == "starline_login", flow
+            assert {key.schema for key in flow["data_schema"].schema} == {"email", "password"}
             flow = await advance(flow, {"email": "synthetic", "password": "fake-password"}, "starline_captcha")
             assert flow["description_placeholders"]["captcha_url"].startswith("https://id.starline.ru/")
             flow = await advance(flow, {"captcha_code": "test-code"}, "starline_mfa")
@@ -109,15 +111,15 @@ async def run():
             assert result["type"] == "create_entry", result
 
             flow = await start("zont")
-            assert flow["type"] == "menu", flow
-            flow = await advance(flow, {"next_step_id": "zont_password"}, "zont_password")
-            result = await advance(flow, {"email": "synthetic", "client_email": "dev@example.invalid",
-                                          "password": "fake-password"})
+            assert flow["step_id"] == "zont", flow
+            assert {key.schema for key in flow["data_schema"].schema} == {"email", "password"}
+            result = await advance(flow, {"email": "synthetic", "password": "fake-password"})
             assert result["type"] == "create_entry", result
-            flow = await start("zont")
-            flow = await advance(flow, {"next_step_id": "zont_token"}, "zont_token")
-            assert flow["description_placeholders"]["zont_url"].startswith("https://")
-            manager.async_abort(flow["flow_id"])
+            config_flow.zont_token.assert_awaited_once_with(None, "synthetic", "fake-password", "dev@example.invalid")
+            with patch.object(config_flow, "load_provider_config", return_value={}):
+                for provider in ("starline", "zont"):
+                    missing = await start(provider)
+                    assert missing["type"] == "abort" and missing["reason"] == "provider_config_missing"
 
             await hass.async_block_till_done()
             entries = hass.config_entries.async_entries("rak_car")

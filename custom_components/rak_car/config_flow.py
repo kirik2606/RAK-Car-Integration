@@ -19,6 +19,7 @@ from .client import RakCarClient
 from .custom_sensor import CONF_CUSTOM_SENSORS
 from .http_transport import AccessDenied, CloudError, InvalidCredentials, TokenRejected
 from .provider_auth import StarlineAuth, zont_token
+from .provider_config import load_provider_config
 from .provider_clients import make_external_client
 from .provider_model import PROVIDERS
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -171,18 +172,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self._password_provider("pandora", user_input)
 
     async def async_step_zont(self, user_input=None):
-        return self.async_show_menu(step_id="zont", menu_options=["zont_token", "zont_password"])
-
-    async def _zont_credentials(self, step, user_input):
+        config = await self.hass.async_add_executor_job(load_provider_config)
+        contact = config.get("ZONT_CLIENT_EMAIL")
+        if not contact:
+            return self.async_abort(reason="provider_config_missing")
         errors = {}
         if user_input is not None:
-            data = {**user_input, "provider": "zont"}
+            data = {CONF_EMAIL: user_input[CONF_EMAIL], "provider": "zont", "client_email": contact}
             try:
-                if step == "zont_password":
-                    data["token"] = await zont_token(
-                        async_get_clientsession(self.hass), data[CONF_EMAIL],
-                        data.pop(CONF_PASSWORD), data["client_email"]
-                    )
+                data["token"] = await zont_token(
+                    async_get_clientsession(self.hass), data[CONF_EMAIL],
+                    user_input[CONF_PASSWORD], contact,
+                )
                 data, account_id = await self._validate_external(data)
             except NoVehicles:
                 errors["base"] = "no_vehicles"
@@ -190,42 +191,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = self._error(exc)
             else:
                 return await self._finish(data, account_id, PROVIDERS["zont"])
-        fields = {vol.Required(CONF_EMAIL): str, vol.Required("client_email"): str}
-        fields[vol.Required("token" if step == "zont_token" else CONF_PASSWORD)] = self._secret()
-        schema = vol.Schema(fields)
-        if self._reauth_entry is not None:
-            schema = self.add_suggested_values_to_schema(schema, {
-                key: self._reauth_entry.data[key] for key in (CONF_EMAIL, "client_email")
-                if key in self._reauth_entry.data
-            })
-        return self.async_show_form(step_id=step, data_schema=schema, errors=errors,
-                                    description_placeholders={"zont_url": "https://my.zont.online/"} if step == "zont_token" else {})
-
-    async def async_step_zont_token(self, user_input=None):
-        return await self._zont_credentials("zont_token", user_input)
-
-    async def async_step_zont_password(self, user_input=None):
-        return await self._zont_credentials("zont_password", user_input)
+        schema = self._credentials()
+        if self._reauth_entry is not None and self._reauth_entry.data.get(CONF_EMAIL):
+            schema = self.add_suggested_values_to_schema(
+                schema, {CONF_EMAIL: self._reauth_entry.data[CONF_EMAIL]}
+            )
+        return self.async_show_form(step_id="zont", data_schema=schema, errors=errors)
 
     async def async_step_starline(self, user_input=None):
-        errors = {}
-        if user_input is not None:
-            self._star_auth = StarlineAuth(async_get_clientsession(self.hass))
-            try:
-                self._star_app_token = await self._star_auth.application(
-                    user_input["app_id"], user_input["app_secret"]
-                )
-            except Exception as exc:
-                errors["base"] = self._error(exc)
-            else:
-                return await self.async_step_starline_login()
-        return self.async_show_form(
-            step_id="starline",
-            description_placeholders={"developer_url": "https://my.starline.ru/developer"},
-            data_schema=vol.Schema({vol.Required("app_id"): str,
-                                    vol.Required("app_secret"): self._secret()}),
-            errors=errors,
-        )
+        config = await self.hass.async_add_executor_job(load_provider_config)
+        if not config.get("STARLINE_APP_ID") or not config.get("STARLINE_APP_SECRET"):
+            return self.async_abort(reason="provider_config_missing")
+        return await self.async_step_starline_login(user_input)
 
     def _star_form(self, step, error=None):
         if step == "starline_login":
@@ -245,6 +222,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_starline_login(self, user_input=None):
         if user_input is None:
             return self._star_form("starline_login")
+        config = await self.hass.async_add_executor_job(load_provider_config)
+        if not config.get("STARLINE_APP_ID") or not config.get("STARLINE_APP_SECRET"):
+            return self.async_abort(reason="provider_config_missing")
+        self._star_auth = StarlineAuth(async_get_clientsession(self.hass))
+        self._star_app_token = None
+        self._star_password = None
+        try:
+            self._star_app_token = await self._star_auth.application(
+                config["STARLINE_APP_ID"], config["STARLINE_APP_SECRET"]
+            )
+        except Exception as exc:
+            return self._star_form("starline_login", self._error(exc))
         self._star_username = user_input[CONF_EMAIL]
         self._star_password = user_input[CONF_PASSWORD]
         self._star_sms = self._star_captcha_sid = self._star_captcha_code = None
