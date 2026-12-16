@@ -15,6 +15,44 @@ on:
 permissions:
   contents: read
 jobs:
+  publish-candidate:
+    name: Publish immutable Tecel prerelease
+    needs: [package]
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/tecel-contract-2026-12-16' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rak-car-lab-package
+          path: ${{ runner.temp }}/rak-candidate
+      - name: Verify the tested package and immutable version
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.1-rc.1"
+          PY
+          cd "$RUNNER_TEMP/rak-candidate"
+          sha256sum --check rak_car.zip.sha256
+          python -m zipfile -t rak_car.zip
+      - name: Publish immutable GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev/tecel-contract-2026-12-16" --jq .object.sha)" = "$GITHUB_SHA"
+          if gh release view v2.0.1-rc.1 >/dev/null 2>&1; then
+            echo '::error::v2.0.1-rc.1 already exists. Publish corrections as a new RC version; do not overwrite assets.'
+            exit 1
+          fi
+          gh release create v2.0.1-rc.1 "$RUNNER_TEMP/rak-candidate/rak_car.zip" "$RUNNER_TEMP/rak-candidate/rak_car.zip.sha256" --title 'RAK Car Integration v2.0.1-rc.1' --notes-file docs/RELEASE_2.0.1-rc.1.md --target "$GITHUB_SHA" --prerelease
+
   package:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
