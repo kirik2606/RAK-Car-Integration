@@ -124,7 +124,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             module.check_status(403, {})
         self.assertEqual(denied.exception.status, 403)
 
-    async def test_manual_attempt_after_session_close_is_not_automation(self):
+    async def test_manual_attempt_after_session_close_is_single_attempt(self):
         self.c.device_states = {1: {"connection_state": "Disconnected"}}
         self.assertTrue(self.c.command_available(1, "GuardOn"))
         self.assertTrue(self.c.manual_command_available(1, "GuardOn"))
@@ -352,7 +352,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await attempt)
         self.assertEqual(len(self.ws.sent), 1)
         self.c.devices = [{"device_id": 1, "possible_commands": {"GuardOn": False}}]
-        self.assertTrue(self.c.command_available(1, "GuardOn"))
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
         self.assertFalse(await self.c.send_command(1, "GuardOn"))
         self.assertEqual(len(self.ws.sent), 1)
 
