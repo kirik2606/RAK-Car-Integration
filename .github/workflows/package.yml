@@ -16,19 +16,19 @@ permissions:
   contents: read
 jobs:
   candidate-core:
-    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.4-transport' && github.event_name == 'push'
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.5-direct-websocket' && github.event_name == 'push'
     permissions:
       contents: read
     uses: ./.github/workflows/core.yml
   candidate-validation:
-    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.4-transport' && github.event_name == 'push'
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.5-direct-websocket' && github.event_name == 'push'
     permissions:
       contents: read
     uses: ./.github/workflows/validate.yml
   publish-candidate:
     name: Publish immutable Tecel prerelease
     needs: [package, candidate-core, candidate-validation]
-    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.4-transport' && github.event_name == 'push'
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.5-direct-websocket' && github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -46,7 +46,7 @@ jobs:
           set -euo pipefail
           python - <<'PY'
           import json
-          assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.1-rc.4"
+          assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.1-rc.5"
           PY
           cd "$RUNNER_TEMP/rak-candidate"
           sha256sum --check rak_car.zip.sha256
@@ -56,12 +56,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev/2.0.1-rc.4-transport" --jq .object.sha)" = "$GITHUB_SHA"
-          if gh release view v2.0.1-rc.4 >/dev/null 2>&1; then
-            echo '::error::v2.0.1-rc.4 already exists. Publish corrections as a new RC version; do not overwrite assets.'
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev/2.0.1-rc.5-direct-websocket" --jq .object.sha)" = "$GITHUB_SHA"
+          if gh release view v2.0.1-rc.5 >/dev/null 2>&1; then
+            echo '::error::v2.0.1-rc.5 already exists. Publish corrections as a new RC version; do not overwrite assets.'
             exit 1
           fi
-          gh release create v2.0.1-rc.4 "$RUNNER_TEMP/rak-candidate/rak_car.zip" "$RUNNER_TEMP/rak-candidate/rak_car.zip.sha256" --title 'RAK Car Integration v2.0.1-rc.4' --notes-file docs/RELEASE_2.0.1-rc.4.md --target "$GITHUB_SHA" --prerelease
+          gh release create v2.0.1-rc.5 "$RUNNER_TEMP/rak-candidate/rak_car.zip" "$RUNNER_TEMP/rak-candidate/rak_car.zip.sha256" --title 'RAK Car Integration v2.0.1-rc.5' --notes-file docs/RELEASE_2.0.1-rc.5.md --target "$GITHUB_SHA" --prerelease
 
   package:
     runs-on: ubuntu-24.04

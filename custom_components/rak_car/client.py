@@ -248,16 +248,16 @@ class RakCarClient:
 
     async def connect_websocket(self):
         self._cleanup_pending_invocations()
-        self.connection_id = await self.negotiate_connection()
-        # Native SignalR clients use the same Authorization header for negotiate
-        # and WebSocket upgrade. Do not copy the browser query-token convention
-        # to the new resource server or place credentials in the WebSocket URL.
-        params = urllib.parse.urlencode({"id": self.connection_id})
+        # SignalR WebSockets-only mode permits direct connection without
+        # negotiation. RC4 owner logs show /negotiate returns HTTP 404.
+        # This is a fixed candidate transport, not a fallback on refusal.
+        # Keep server authentication and policy checks unchanged.
+        self.connection_id = None
         self.stage = "websocket"
-        _LOGGER.info("Tecel: WebSocket upgrade started (header authorization)")
+        _LOGGER.info("Tecel: direct WebSocket upgrade started (header authorization, no negotiation)")
         try:
             self.websocket = await self.http.connect(
-                self.ws_url + "?" + params, self.base_url, headers=self._get_headers()
+                self.ws_url, self.base_url, headers=self._get_headers()
             )
         except TokenRejected:
             self.auth_token = None
