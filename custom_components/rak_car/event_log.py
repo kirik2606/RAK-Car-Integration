@@ -27,6 +27,7 @@ STATE_VALUES = {
     "ignition_switch": {"EngineOffKeyOnAcc", "EngineOffKeyOnIgnition",
                         "EngineOffNoKey", "EngineOff", "EngineStarted", "EngineStarting"},
     "connection_state": {"ConnectFailed", "Connected", "Disconnected", "WaitingForConnect"},
+    "connected": {"true", "false"},
 }
 
 class EventLog:

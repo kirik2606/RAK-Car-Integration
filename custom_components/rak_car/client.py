@@ -315,16 +315,20 @@ class RakCarClient:
         await asyncio.wait_for(self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'), 5)
         _LOGGER.debug("Cloud operation detail omitted")
 
-    def command_availability_reason(self, device_id, command):
+    def command_availability_reason(self, device_id, command, *, manual=False):
         if not self.allow_commands:
             return "disabled"
         if command not in COMMANDS:
             return "unsupported_command"
-        if not self.watch_confirmed or not self._session_discovered or self.websocket is None:
+        if self.access_denied or not self.watch_confirmed or not self._session_discovered or self.websocket is None:
             return "subscription_unavailable"
         if device_id in self._busy_devices:
             return "busy"
-        if self.device_states.get(device_id, {}).get("connection_state") != "Connected":
+        state = self.device_states.get(device_id, {}).get("connection_state")
+        # Only an explicitly authorized manual request may try the normal RPC
+        # after a reported session close. Never reinterpret it as Connected.
+        # WaitingForConnect, ConnectFailed and missing states remain blocked.
+        if state != "Connected" and not (manual and state == "Disconnected"):
             return "vehicle_not_connected"
         capabilities = next((d.get("possible_commands") for d in self.devices
                              if d["device_id"] == device_id), None)
@@ -337,9 +341,19 @@ class RakCarClient:
             "allowed", "server_authorization_required"
         }
 
-    async def send_command(self, device_id, command, timeout=9.0):
+    def manual_command_available(self, device_id, command):
+        """Opt-in foreground adapter; does not change HA button/automation policy."""
+        return self.command_availability_reason(device_id, command, manual=True) in {
+            "allowed", "server_authorization_required"
+        }
+
+    async def send_manual_command(self, device_id, command):
+        return await self.send_command(device_id, command, manual=True)
+
+    async def send_command(self, device_id, command, timeout=9.0, *, manual=False):
         """One bounded attempt; completion is not physical confirmation."""
-        if not self.command_available(device_id, command):
+        if not (self.manual_command_available(device_id, command) if manual
+                else self.command_available(device_id, command)):
             self.event_log.add("command_not_sent", command=command)
             return False
         self._busy_devices.add(device_id)
@@ -405,9 +419,12 @@ class RakCarClient:
         monotonic = self.field_observed_monotonic.setdefault(device_id, {})
         self.schema_evidence.observe_patch(patch)
         self.schema_evidence.inventory.observe("event", event)
-        for key in ("guard", "central_lock", "ignition_switch", "connection_state"):
-            if key in patch and previous.get(key) != patch[key]:
-                self.event_log.add("state_transition", field=key, state=patch[key])
+        for key in ("guard", "central_lock", "ignition_switch", "connection_state", "connected"):
+            if key in patch and (key not in previous or previous.get(key) != patch[key]):
+                value = patch[key]
+                if key == "connected":
+                    value = str(value).lower() if type(value) is bool else None
+                self.event_log.add("state_transition", field=key, state=value)
         # Vehicle sleep/offline is not loss of the cloud session. Retain
         # last-known fields and their original receipt times. Explicit null
         # replaces the value; transport loss still clears snapshots.

@@ -47,7 +47,18 @@ async def async_get_config_entry_diagnostics(hass, entry):
         optional = {name: {"path": path, "usable": optional_value(nested_value(current, path), kind) is not None,
                            "enabled_default": enabled, "quality": coordinator.field_attributes(device_id, path)["quality"]}
                     for name, (_, path, kind, _, enabled) in OPTIONAL_TELEMETRY.items()}
-        readings.append({"current_readings": values, "sim": sim, "optional_telemetry": optional,
+        # Raw connection observations only; connected is not yet a confirmed
+        # vehicle reachability contract. No identifiers or payload are exported.
+        status = current.get("connection_state")
+        connection = {"connection_state": status if isinstance(status, str) and status in
+                      {"Connected", "Disconnected", "WaitingForConnect", "ConnectFailed"} else None,
+                      "connected": current.get("connected") if type(current.get("connected")) is bool else None}
+        for key in ("connection_state", "connected", "last_device_exchange_time"):
+            observed = client.field_observed_at.get(device_id, {}).get(key)
+            connection[key + "_received_at"] = observed.isoformat() if observed else None
+        readings.append({"current_readings": values, "connection_observation": connection, "sim": sim, "optional_telemetry": optional,
+                         "manual_commands": {cmd: client.command_availability_reason(device_id, cmd, manual=True)
+                                             for cmd in sorted(COMMANDS)},
                          "commands": {cmd: client.command_availability_reason(device_id, cmd)
                                       for cmd in sorted(COMMANDS)}})
     return {

@@ -74,6 +74,34 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Monitoring Web", json.dumps(payload))
         self.assertNotIn("AppHost", payload["ClientData"])
 
+    async def test_manual_attempt_after_session_close_is_not_automation(self):
+        self.c.device_states = {1: {"connection_state": "Disconnected"}}
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
+        self.assertTrue(self.c.manual_command_available(1, "GuardOn"))
+        attempt = asyncio.create_task(self.c.send_manual_command(1, "GuardOn"))
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.assertFalse(await self.c.send_manual_command(1, "GuardOff"))
+        invocation = self.ws.sent[-1]["invocationId"]
+        self.c.pending_invocations[invocation].set_result({"acknowledged": True})
+        self.assertTrue(await attempt)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.c.device_states[1]["connection_state"] = "ConnectFailed"
+        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+        self.c.device_states[1]["connection_state"] = "Disconnected"
+        self.c.devices[0]["possible_commands"] = {"GuardOn": False}
+        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+        self.c.devices[0]["possible_commands"] = ["GuardOn"]
+        self.c.access_denied = True
+        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+
+    async def test_connection_diagnostics_only_log_changes(self):
+        for value in (True, True, False, "private-value"):
+            self.c.handle_event_object([{"device_id": 1, "device_state": {"connected": value}}])
+        states = [item["state"] for item in self.c.event_log.report()
+                  if item.get("field") == "connected"]
+        self.assertEqual(states, ["true", "false", "<unknown>"])
+
     async def test_old_session_and_unknown_device_are_ignored(self):
         self.c._session_discovered = False
         self.c.handle_event_object([{"device_id": 1, "device_state": {"speed": 0}}])
