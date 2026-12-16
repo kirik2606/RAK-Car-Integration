@@ -33,6 +33,7 @@ class RakCarClient:
         state_callback: Callable[[int, Dict[str, Any]], None],
         disconnect_callback: Callable[[], None] | None = None,
         *, session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False,
+        client_data=None,
     ):
         """Initialize the client.
 
@@ -72,9 +73,16 @@ class RakCarClient:
         self.last_ack_seconds = None
         self.reconnect_count = 0
 
-        self.base_url = "https://monitoring.tecel.ru"
-        self.passport_url = f"{self.base_url}/passport/api"
-        self.ws_url = "wss://monitoring.tecel.ru"
+        self.base_url = "https://services.tecel.ru"
+        self.passport_base = f"{self.base_url}/prod/passport"
+        self.passport_url = f"{self.passport_base}/api"
+        self.hub_url = f"{self.base_url}/prod/das"
+        self.ws_url = "wss://services.tecel.ru/prod/das"
+        self.client_data = {"AppName": "RAK Car Integration"}
+        if client_data is not None:
+            self.client_data.update(client_data)
+        version = self.client_data.get("AppVersion")
+        self.user_agent = "RAK-Car-Integration" + (f"/{version}" if version else "")
 
         self.auth_token: Optional[str] = None
         self.connection_id: Optional[str] = None
@@ -125,7 +133,7 @@ class RakCarClient:
             self.event_log.add("auth_started")
             if not self.app_version:
                 self.stage = "version"
-                data, _ = await self.http.request("GET", self.base_url + "/passport/version_data")
+                data, _ = await self.http.request("GET", self.passport_base + "/version_data")
                 version = data.get("app_version")
                 if not isinstance(version, str) or not version or len(version) > 64:
                     raise CloudError("Unknown application version")
@@ -133,7 +141,7 @@ class RakCarClient:
                 self.event_log.add("version_ok", stage=self.stage)
             headers = {
                 "content-type": "application/json",
-                "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "user-agent": self.user_agent,
                 "x-vtoken": self._get_fingerprint_token(),
             }
             def payload(method, params):
@@ -188,17 +196,10 @@ class RakCarClient:
         return True
 
     def _create_auth_payload(self) -> Dict[str, Any]:
-        frontend_ver = self.frontend_version or "1.0.174"
         return {
-            "Type": 2154785295,
+            "Type": 23752416,
             "Atoken": self.auth_token,
-            "ClientData": {
-                "AppName": "Monitoring Web",
-                "AppVersion": frontend_ver,
-                "AppHost": "monitoring.tecel.ru",
-                "UniqueId": hashlib.md5("browser_fingerprint".encode()).hexdigest(),
-                "OsVersion": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-            },
+            "ClientData": dict(self.client_data),
             "Lang": "ru"
         }
 
@@ -207,15 +208,15 @@ class RakCarClient:
         return {
             'accept': '*/*',
             'authorization': f'Bearer {auth_payload}',
-            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'x-signalr-user-agent': 'Microsoft SignalR/7.0'
+            'user-agent': self.user_agent,
+            'x-signalr-user-agent': self.user_agent + ' (SignalR JSON protocol/1)'
         }
 
     async def negotiate_connection(self):
         self.stage = "negotiate"
         try:
             data, _ = await self.http.request(
-                "POST", self.base_url + "/api/Control/negotiate?negotiateVersion=1",
+                "POST", self.hub_url + "/negotiate?negotiateVersion=1",
                 headers=self._get_headers(),
             )
         except TokenRejected:
@@ -249,7 +250,7 @@ class RakCarClient:
         self.stage = "websocket"
         try:
             self.websocket = await self.http.connect(
-                self.ws_url + "/api/Control?" + params, self.base_url
+                self.ws_url + "?" + params, self.base_url
             )
         except TokenRejected:
             self.auth_token = None
