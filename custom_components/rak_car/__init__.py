@@ -14,6 +14,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .http_transport import CloudError, InvalidCredentials, AccessDenied
 
 from .client import RakCarClient
+from .tecel_identity import async_tecel_client_data
 from .provider_clients import make_external_client
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
 from .coordinator import RakCarDataUpdateCoordinator
@@ -69,6 +70,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             auth_failed_callback=lambda: entry.async_start_reauth(hass),
             catalog_callback=coordinator.handle_catalog,
             allow_commands=True,
+            client_data=await async_tecel_client_data(hass),
         )
     else:
         def save_provider_data(data):
