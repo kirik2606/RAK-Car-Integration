@@ -3,10 +3,12 @@ import asyncio
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+import logging
 import time
 
 import aiohttp
 
+_LOGGER = logging.getLogger(__name__)
 MAX_BODY = 1024 * 1024
 # Process-local provider cooldown shared by config flow and all entries.
 _retry_not_before = 0.0
@@ -86,6 +88,7 @@ class CloudHTTP:
         self.event_log = event_log
 
     def _record_status(self, status):
+        _LOGGER.debug("Tecel: HTTP response status %d", status)
         if self.event_log is not None:
             self.event_log.add("http_status", status=status)
 

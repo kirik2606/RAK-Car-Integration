@@ -21,6 +21,7 @@ wse.ConnectionClosed = type("ConnectionClosed", (Exception,), {})
 aio = types.ModuleType("aiohttp")
 with patch.dict(sys.modules, {"test_rak_car": pkg, "websockets": ws, "websockets.exceptions": wse, "aiohttp": aio}):
     client_module = importlib.import_module("test_rak_car.client")
+    transport_module = importlib.import_module("test_rak_car.http_transport")
 
 Client = client_module.RakCarClient
 
@@ -94,7 +95,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("synthetic-token", calls[1][1])
 
     async def test_safe_cloud_error_detail(self):
-        module = importlib.import_module("test_rak_car.http_transport")
+        module = transport_module
         with self.assertRaises(module.CloudError) as error:
             module.check_status(404, {})
         self.assertEqual(error.exception.safe_detail(), "Unexpected cloud HTTP status; HTTP 404")

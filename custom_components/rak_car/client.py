@@ -131,6 +131,7 @@ class RakCarClient:
             if self.check_auth_validity():
                 return True
             self.event_log.add("auth_started")
+            _LOGGER.info("Tecel: Passport authentication started")
             if not self.app_version:
                 self.stage = "version"
                 data, _ = await self.http.request("GET", self.passport_base + "/version_data")
@@ -139,6 +140,7 @@ class RakCarClient:
                     raise CloudError("Unknown application version")
                 self.app_version = version
                 self.event_log.add("version_ok", stage=self.stage)
+                _LOGGER.info("Tecel: Passport version discovery succeeded")
             headers = {
                 "content-type": "application/json",
                 "user-agent": self.user_agent,
@@ -156,6 +158,7 @@ class RakCarClient:
                 if checked.get("error"):
                     self._auth_error(checked)
                 self.event_log.add("check_login_ok", stage=self.stage)
+                _LOGGER.info("Tecel: CheckLogin succeeded")
                 self.stage = "authorization"
                 result, response_headers = await self.http.request(
                     "POST", self.passport_url, headers=headers, json=auth
@@ -174,6 +177,7 @@ class RakCarClient:
             self.auth_token = token
             self.last_auth_time = time.monotonic()
             self.event_log.add("auth_ok", stage=self.stage)
+            _LOGGER.info("Tecel: authorization succeeded")
             return True
 
     def _auth_error(self, result):
@@ -214,6 +218,7 @@ class RakCarClient:
 
     async def negotiate_connection(self):
         self.stage = "negotiate"
+        _LOGGER.info("Tecel: SignalR negotiation started")
         try:
             data, _ = await self.http.request(
                 "POST", self.hub_url + "/negotiate?negotiateVersion=1",
@@ -226,6 +231,7 @@ class RakCarClient:
         if not isinstance(token, str) or not token or len(token) > 16384:
             raise CloudError("Invalid connection negotiation")
         self.event_log.add("negotiate_ok", stage=self.stage)
+        _LOGGER.info("Tecel: SignalR negotiation succeeded")
         return token
 
     def _cleanup_pending_invocations(self):
@@ -248,6 +254,7 @@ class RakCarClient:
         # to the new resource server or place credentials in the WebSocket URL.
         params = urllib.parse.urlencode({"id": self.connection_id})
         self.stage = "websocket"
+        _LOGGER.info("Tecel: WebSocket upgrade started (header authorization)")
         try:
             self.websocket = await self.http.connect(
                 self.ws_url + "?" + params, self.base_url, headers=self._get_headers()
@@ -256,6 +263,7 @@ class RakCarClient:
             self.auth_token = None
             raise
         self.event_log.add("socket_connected", stage=self.stage)
+        _LOGGER.info("Tecel: WebSocket connected")
         # Do not delete a server-side connection on conflict without proving ownership.
         return True
 
@@ -278,6 +286,7 @@ class RakCarClient:
                             return False
                         self._early_records = records[1:]
                         self.event_log.add("handshake_ok", stage=self.stage)
+                        _LOGGER.info("Tecel: SignalR handshake succeeded")
                         return True
         except (TimeoutError, ProtocolError, CloudError, ConnectionClosed):
             return False
@@ -503,6 +512,7 @@ class RakCarClient:
             self.watch_confirmed = True
             self.stage = "receive"
             self.event_log.add("watch_ok", stage="watch", result_type=self.schema_evidence.shape(result))
+            _LOGGER.info("Tecel: WatchDevice subscription confirmed")
             self._catalog_callback(self.devices)
             self.devices_ready.set()
             # Republish existing observations so availability reflects subscription ACK.
@@ -521,6 +531,7 @@ class RakCarClient:
         # A successful empty list is distinct from a malformed response.
         self.devices = devices
         self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
+        _LOGGER.info("Tecel: device discovery succeeded (%d devices)", len(devices))
         self.schema_evidence.observe_devices(devices)
         self.schema_evidence.inventory.observe("discovery_result", result)
         if devices:
@@ -639,6 +650,7 @@ class RakCarClient:
                 self.reconnect_count += 1
                 delay = max(retry_after, random.uniform(delay * 0.8, delay))
                 self.event_log.add("reconnect_scheduled", delay_seconds=delay)
+                _LOGGER.info("Tecel: reconnect scheduled in %.1f seconds", delay)
                 await asyncio.sleep(delay)
         finally:
             self.running = False

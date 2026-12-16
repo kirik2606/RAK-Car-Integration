@@ -1,3 +1,5 @@
 # RAK Car Integration 2.0.1-rc.4
 
 Owner log from RC3 shows repeated generic CloudError after initial setup authentication and incomplete device setup; exact failing stage and HTTP status were missing. This candidate aligns native WebSocket upgrade authentication with the project's official SignalR Android client, using the same assigned HA Authorization header as negotiate rather than the legacy browser access_token query parameter. This is a plausible transport correction, not a confirmed root cause or proof of the new service contract. Added safe stage and HTTP-status logging, without payload, credential, URL or arbitrary server error text. Preserves endpoints, identity, low-energy WatchDevice, commands, retry and refusal policy. Synthetic tests only; owner live validation required.
+
+Connection milestones are logged at INFO and HTTP status at DEBUG. Failures include the fixed safe reason and phase at WARNING. No raw URLs, headers, payloads, login or tokens. Enable the integration logger alone; do not enable wire-level websockets/aiohttp logging.
