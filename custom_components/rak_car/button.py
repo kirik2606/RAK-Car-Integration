@@ -48,6 +48,10 @@ async def async_setup_entry(
                 )
             )
 
+            if callable(getattr(coordinator.client, "manual_command_available", None)):
+                entities.append(RakCarManualButton(
+                    coordinator, device_id, device_name, device_model,
+                    "manual_" + button_key, name + " (Manual)", command, icon))
         return entities
 
     register_device_entities(entry, coordinator, async_add_entities, factory)
@@ -99,3 +103,25 @@ class RakCarButton(CoordinatorEntity, ButtonEntity):
     @property
     def available(self) -> bool:
         return self.coordinator.client.command_available(self._device_id, self._command)
+
+
+class RakCarManualButton(RakCarButton):
+    """Explicit local user action, not the ordinary automation button.
+
+    Require direct HA user context, reject background/child contexts and
+    recheck provider policy. Manually started scripts can inherit user context;
+    these separate buttons are not intended for scripts or automations.
+    """
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.client.manual_command_available(self._device_id, self._command)
+
+    async def async_press(self) -> None:
+        context = getattr(self, "_context", None)
+        if context is None or not context.user_id or context.parent_id is not None:
+            raise HomeAssistantError("Manual command requires a direct authenticated user")
+        if not self.available:
+            raise HomeAssistantError("Manual command unavailable")
+        if not await self.coordinator.client.send_manual_command(self._device_id, self._command):
+            raise HomeAssistantError("Cloud command outcome unavailable; do not retry automatically")

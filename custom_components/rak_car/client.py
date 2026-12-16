@@ -338,9 +338,13 @@ class RakCarClient:
         # WaitingForConnect, ConnectFailed and missing states remain blocked.
         if state != "Connected" and not (manual and state == "Disconnected"):
             return "vehicle_not_connected"
-        capabilities = next((d.get("possible_commands") for d in self.devices
-                             if d["device_id"] == device_id), None)
-        return capability_status(capabilities, command)
+        device = next((d for d in self.devices if d["device_id"] == device_id), None)
+        if device is None:
+            return "device_not_discovered"
+        permissions = device.get("permissions")
+        if isinstance(permissions, dict) and permissions.get("Control") is False:
+            return "control_denied"
+        return capability_status(device.get("possible_commands"), command)
 
     def command_available(self, device_id, command):
         # The original fixed command path delegates authorization to the cloud.
@@ -360,9 +364,10 @@ class RakCarClient:
 
     async def send_command(self, device_id, command, timeout=9.0, *, manual=False):
         """One bounded attempt; completion is not physical confirmation."""
-        if not (self.manual_command_available(device_id, command) if manual
-                else self.command_available(device_id, command)):
-            self.event_log.add("command_not_sent", command=command)
+        reason = self.command_availability_reason(device_id, command, manual=manual)
+        if reason not in {"allowed", "server_authorization_required"}:
+            self.event_log.add("command_not_sent", command=command, reason=reason)
+            _LOGGER.info("Vehicle command not sent: %s (%s)", command if command in COMMANDS else "unsupported", reason)
             return False
         self._busy_devices.add(device_id)
         self.command_attempts += 1

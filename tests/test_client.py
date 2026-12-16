@@ -145,6 +145,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.c.access_denied = True
         self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
 
+    async def test_explicit_control_permission_denial_and_reason(self):
+        self.c.device_states = {1: {"connection_state": "Disconnected", "connected": True}}
+        self.c.devices[0]["permissions"] = {"Control": False}
+        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+        self.assertFalse(await self.c.send_manual_command(1, "GuardOn"))
+        self.assertEqual(self.ws.sent, [])
+        self.assertEqual(self.c.event_log.report()[-1]["reason"], "control_denied")
+        self.c.devices[0]["permissions"]["Control"] = True
+        self.assertTrue(self.c.manual_command_available(1, "GuardOn"))
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
+        self.c.device_states[1]["connection_state"] = "ConnectFailed"
+        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+        self.assertFalse(self.c.manual_command_available(2, "GuardOn"))
+
     async def test_connection_diagnostics_only_log_changes(self):
         for value in (True, True, False, "private-value"):
             self.c.handle_event_object([{"device_id": 1, "device_state": {"connected": value}}])
