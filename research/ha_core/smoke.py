@@ -14,7 +14,7 @@ from custom_components.rak_car.coordinator import RakCarDataUpdateCoordinator
 from custom_components.rak_car.sensor import RakCarSensor
 from custom_components.rak_car.binary_sensor import RakCarBinarySensor
 from custom_components.rak_car.device_tracker import RakCarDeviceTracker
-from custom_components.rak_car.button import RakCarButton, RakCarManualButton
+from custom_components.rak_car.button import RakCarButton
 from homeassistant.exceptions import HomeAssistantError
 from unittest.mock import AsyncMock
 from custom_components.rak_car.config_flow import ConfigFlow
@@ -53,23 +53,14 @@ async def run():
         assert binary.is_on is None
         assert tracker.available and tracker.latitude == 51.0
         assert not button.available
-        manual = RakCarManualButton(coordinator, 1, "Synthetic", "Test", "manual_guard_on",
-                                    "Guard On (Manual)", "GuardOn", "mdi:shield")
-        with patch.object(client, "manual_command_available", return_value=True), patch.object(
-                client, "send_manual_command", new_callable=AsyncMock, return_value=True) as send:
-            assert manual.available and not button.available
-            for context in (Context(), Context(user_id="synthetic", parent_id="parent")):
-                manual.async_set_context(context)
-                try:
-                    await manual.async_press()
-                except HomeAssistantError:
-                    pass
-                else:
-                    raise AssertionError("background or child context accepted")
-            send.assert_not_awaited()
-            manual.async_set_context(Context(user_id="synthetic"))
-            await manual.async_press()
-            send.assert_awaited_once_with(1, "GuardOn")
+        with patch.object(client, "command_available", return_value=True), patch.object(
+                client, "send_command", new_callable=AsyncMock, return_value=True) as send:
+            assert button.available
+            for context in (Context(), Context(user_id="synthetic", parent_id="parent"), Context(user_id="synthetic")):
+                button.async_set_context(context)
+                await button.async_press()
+            assert send.await_count == 3
+            send.assert_awaited_with(1, "GuardOn")
         # Low-priority updates coalesce without resetting the trailing deadline.
         client.field_observed_at[1]["accum_voltage"] = now
         client.field_observed_monotonic[1]["accum_voltage"] = monotonic()

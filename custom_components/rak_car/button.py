@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from homeassistant.helpers import entity_registry as er
 
 from homeassistant.components.button import ButtonEntity
 from homeassistant.config_entries import ConfigEntry
@@ -24,6 +26,14 @@ async def async_setup_entry(
 ) -> None:
     """Set up RakCar button based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+
+    # Remove only the duplicate identities introduced in RC7/RC8.
+    registry = er.async_get(hass)
+    suffixes = "|".join(re.escape(key) for key in BUTTON_TYPES)
+    for item in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if (item.platform == DOMAIN and item.domain == "button"
+                and re.fullmatch(r"rak_car_[0-9]+_manual_(?:" + suffixes + r")", item.unique_id)):
+            registry.async_remove(item.entity_id)
 
     def factory(device_info):
         entities = []
@@ -48,10 +58,6 @@ async def async_setup_entry(
                 )
             )
 
-            if callable(getattr(coordinator.client, "manual_command_available", None)):
-                entities.append(RakCarManualButton(
-                    coordinator, device_id, device_name, device_model,
-                    "manual_" + button_key, name + " (Manual)", command, icon))
         return entities
 
     register_device_entities(entry, coordinator, async_add_entities, factory)
@@ -104,24 +110,3 @@ class RakCarButton(CoordinatorEntity, ButtonEntity):
     def available(self) -> bool:
         return self.coordinator.client.command_available(self._device_id, self._command)
 
-
-class RakCarManualButton(RakCarButton):
-    """Explicit local user action, not the ordinary automation button.
-
-    Require direct HA user context, reject background/child contexts and
-    recheck provider policy. Manually started scripts can inherit user context;
-    these separate buttons are not intended for scripts or automations.
-    """
-
-    @property
-    def available(self) -> bool:
-        return self.coordinator.client.manual_command_available(self._device_id, self._command)
-
-    async def async_press(self) -> None:
-        context = getattr(self, "_context", None)
-        if context is None or not context.user_id or context.parent_id is not None:
-            raise HomeAssistantError("Manual command requires a direct authenticated user")
-        if not self.available:
-            raise HomeAssistantError("Manual command unavailable")
-        if not await self.coordinator.client.send_manual_command(self._device_id, self._command):
-            raise HomeAssistantError("Cloud command outcome unavailable; do not retry automatically")

@@ -323,6 +323,8 @@ class RakCarClient:
         await asyncio.wait_for(self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'), 5)
         _LOGGER.debug("Cloud operation detail omitted")
 
+    command_session_independent = True
+
     def command_availability_reason(self, device_id, command, *, manual=False):
         if not self.allow_commands:
             return "disabled"
@@ -332,13 +334,8 @@ class RakCarClient:
             return "subscription_unavailable"
         if device_id in self._busy_devices:
             return "busy"
-        state = self.device_states.get(device_id, {}).get("connection_state")
-        # A vehicle session enum is not an account permission or a command
-        # authorization. Explicit manual actions use the normal server RPC,
-        # without requiring a vehicle session state. Autonomous callers retain
-        # the conservative Connected gate. Never rewrite telemetry to Connected.
-        if not manual and state != "Connected":
-            return "vehicle_not_connected"
+        # Vehicle session state is telemetry, not a command permission.
+        # Both ordinary and manual calls retain all cloud and provider checks.
         device = next((d for d in self.devices if d["device_id"] == device_id), None)
         if device is None:
             return "device_not_discovered"
