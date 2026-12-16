@@ -310,7 +310,7 @@ class RakCarClient:
             "type": 1,
             "invocationId": self.watch_invocation_id,
             "target": "WatchDevice",
-            "arguments": [{"device_ids": device_ids}]
+            "arguments": [{"device_ids": device_ids, "keep_offline": True}]
         }
         await asyncio.wait_for(self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'), 5)
         _LOGGER.debug("Cloud operation detail omitted")
