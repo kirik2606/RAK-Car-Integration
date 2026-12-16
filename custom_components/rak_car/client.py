@@ -333,10 +333,11 @@ class RakCarClient:
         if device_id in self._busy_devices:
             return "busy"
         state = self.device_states.get(device_id, {}).get("connection_state")
-        # Only an explicitly authorized manual request may try the normal RPC
-        # after a reported session close. Never reinterpret it as Connected.
-        # WaitingForConnect, ConnectFailed and missing states remain blocked.
-        if state != "Connected" and not (manual and state == "Disconnected"):
+        # A vehicle session enum is not an account permission or a command
+        # authorization. Explicit manual actions use the normal server RPC,
+        # without requiring a vehicle session state. Autonomous callers retain
+        # the conservative Connected gate. Never rewrite telemetry to Connected.
+        if not manual and state != "Connected":
             return "vehicle_not_connected"
         device = next((d for d in self.devices if d["device_id"] == device_id), None)
         if device is None:

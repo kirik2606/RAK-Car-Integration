@@ -137,7 +137,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await attempt)
         self.assertEqual(len(self.ws.sent), 1)
         self.c.device_states[1]["connection_state"] = "ConnectFailed"
-        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+        self.assertTrue(self.c.manual_command_available(1, "GuardOn"))
         self.c.device_states[1]["connection_state"] = "Disconnected"
         self.c.devices[0]["possible_commands"] = {"GuardOn": False}
         self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
@@ -155,9 +155,24 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.c.devices[0]["permissions"]["Control"] = True
         self.assertTrue(self.c.manual_command_available(1, "GuardOn"))
         self.assertFalse(self.c.command_available(1, "GuardOn"))
-        self.c.device_states[1]["connection_state"] = "ConnectFailed"
-        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+        for state in ("ConnectFailed", "WaitingForConnect", "Disconnected", None, "unknown"):
+            self.c.device_states[1]["connection_state"] = state
+            self.assertTrue(self.c.manual_command_available(1, "GuardOn"))
+            self.assertFalse(self.c.command_available(1, "GuardOn"))
         self.assertFalse(self.c.manual_command_available(2, "GuardOn"))
+        self.c.watch_confirmed = False
+        self.assertFalse(self.c.manual_command_available(1, "GuardOn"))
+
+    async def test_explicit_command_without_vehicle_session_state(self):
+        for state in ("ConnectFailed", "WaitingForConnect", "Disconnected", None):
+            self.c.device_states = {1: {"connection_state": state}}
+            attempt = asyncio.create_task(self.c.send_manual_command(1, "GuardOn"))
+            await asyncio.sleep(0)
+            invocation = self.ws.sent[-1]["invocationId"]
+            self.c.pending_invocations[invocation].set_result({"acknowledged": True})
+            self.assertTrue(await attempt)
+        self.assertEqual(len(self.ws.sent), 4)
+        self.assertFalse(self.c.command_available(1, "GuardOn"))
 
     async def test_connection_diagnostics_only_log_changes(self):
         for value in (True, True, False, "private-value"):
