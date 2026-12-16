@@ -32,3 +32,7 @@
 ## Совместимость с проверенным исходным поведением
 
 До изменения схемы сверять исходный код и контракт всех существующих сущностей. Не придумывать новые обязательные поля, enum и разрешения. Поддерживать обычный фиксированный командный API с серверной авторизацией; явные запреты не обходить, неопределённый результат не повторять. Не использовать непроверенные display-состояния как доказательство безопасности автоматизации.
+
+## Tecel: guidance for the next candidate (2026-12-16)
+
+Owner-approved migration: see [docs/TECEL_API_CONTRACT.md](docs/TECEL_API_CONTRACT.md). Confirmed provider endpoints, distinct Type and optional ClientData take priority over historical protocol observations; unknowns remain provisional. Follow transport security, load limits, release gates and scope in that document. No stable release or main merge without separate owner approval after candidate testing and clarification. Do not broaden compatibility claims.
