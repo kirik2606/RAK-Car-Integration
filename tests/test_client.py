@@ -74,6 +74,36 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Monitoring Web", json.dumps(payload))
         self.assertNotIn("AppHost", payload["ClientData"])
 
+    async def test_native_websocket_upgrade_uses_same_authorization_header(self):
+        client = self.c
+        client.auth_token = "synthetic-token"
+        calls = []
+        async def negotiate(method, url, **kwargs):
+            calls.append((method, url, kwargs["headers"]))
+            return {"connectionToken": "synthetic-connection"}, {}
+        async def connect(url, origin, *, headers):
+            calls.append(("websocket", url, headers))
+            self.assertEqual(origin, "https://services.tecel.ru")
+            return self.ws
+        client.http.request = negotiate
+        client.http.connect = connect
+        self.assertTrue(await client.connect_websocket())
+        self.assertEqual(calls[0][1], client.hub_url + "/negotiate?negotiateVersion=1")
+        self.assertEqual(calls[1][1], client.ws_url + "?id=synthetic-connection")
+        self.assertEqual(calls[0][2], calls[1][2])
+        self.assertNotIn("synthetic-token", calls[1][1])
+
+    async def test_safe_cloud_error_detail(self):
+        module = importlib.import_module("test_rak_car.http_transport")
+        with self.assertRaises(module.CloudError) as error:
+            module.check_status(404, {})
+        self.assertEqual(error.exception.safe_detail(), "Unexpected cloud HTTP status; HTTP 404")
+        self.assertEqual(module.CloudError("secret-token private response").safe_detail(),
+                         "Cloud error detail omitted")
+        with self.assertRaises(module.AccessDenied) as denied:
+            module.check_status(403, {})
+        self.assertEqual(denied.exception.status, 403)
+
     async def test_manual_attempt_after_session_close_is_not_automation(self):
         self.c.device_states = {1: {"connection_state": "Disconnected"}}
         self.assertFalse(self.c.command_available(1, "GuardOn"))

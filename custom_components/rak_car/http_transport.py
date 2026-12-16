@@ -13,9 +13,25 @@ _retry_not_before = 0.0
 
 
 class CloudError(Exception):
-    def __init__(self, message, retry_after=0):
+    def __init__(self, message, retry_after=0, *, status=None):
         super().__init__(message)
         self.retry_after = retry_after
+        self.status = status
+
+    def safe_detail(self):
+        # Never pass a response, URL, server error text or exception repr to logs.
+        known = {
+            "Unknown application version", "Cloud authentication RPC failed",
+            "Authentication response has no usable token", "Invalid connection negotiation",
+            "Cloud rejected authentication", "Cloud refused access", "Cloud temporarily unavailable",
+            "Unexpected cloud HTTP status", "Cloud cooldown active", "Cloud response too large",
+            "Malformed cloud JSON", "Unexpected cloud JSON shape", "Cloud HTTP transport failed",
+            "WebSocket handshake failed", "Cloud WebSocket transport failed",
+            "Cloud authentication rejected",
+        }
+        message = self.args[0] if self.args and isinstance(self.args[0], str) else None
+        detail = message if message in known else "Cloud error detail omitted"
+        return f"{detail}; HTTP {self.status}" if type(self.status) is int and 100 <= self.status <= 599 else detail
 
 
 class TokenRejected(CloudError):
@@ -45,17 +61,17 @@ def retry_delay(value):
 
 def check_status(status, headers):
     if status == 401:
-        raise TokenRejected("Cloud rejected authentication")
+        raise TokenRejected("Cloud rejected authentication", status=status)
     if status == 403:
-        raise AccessDenied("Cloud refused access")
+        raise AccessDenied("Cloud refused access", status=status)
     if status == 429 or status == 503:
         global _retry_not_before
         delay = retry_delay(headers.get("Retry-After"))
         delay = max(60, delay) if status == 429 else delay
         _retry_not_before = max(_retry_not_before, time.monotonic() + delay)
-        raise CloudError("Cloud temporarily unavailable", delay)
+        raise CloudError("Cloud temporarily unavailable", delay, status=status)
     if status != 200:
-        raise CloudError("Unexpected cloud HTTP status")
+        raise CloudError("Unexpected cloud HTTP status", status=status)
 
 
 def require_cooldown_complete():
@@ -95,7 +111,7 @@ class CloudHTTP:
         except (aiohttp.ClientError, TimeoutError, OSError):
             raise CloudError("Cloud HTTP transport failed") from None
 
-    async def connect(self, url, origin):
+    async def connect(self, url, origin, *, headers=None):
         require_cooldown_complete()
         # websockets handles the WSS protocol; disable redirects by rejecting
         # handshake redirect processing. A redirect is a protocol change, not a retry.
@@ -107,7 +123,13 @@ class CloudHTTP:
                 return exc
 
         try:
+            options = {}
+            if headers is not None:
+                options["additional_headers"] = {key: value for key, value in headers.items()
+                                                 if key.lower() != "user-agent"}
+                options["user_agent_header"] = headers.get("user-agent")
             return await DirectConnect(url, origin=origin, compression=None,
+                                       **options,
                                        open_timeout=15, close_timeout=5,
                                        max_size=MAX_BODY, ping_interval=20)
         except InvalidStatus as exc:

@@ -91,7 +91,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.warning("Cloud access denied at stage %s", client.stage)
         raise ConfigEntryError("Cloud access denied; review account permissions") from None
     except CloudError as exc:
-        _LOGGER.warning("Cloud setup unavailable at stage %s (%s)", client.stage, type(exc).__name__)
+        _LOGGER.warning("Cloud setup unavailable at stage %s (%s): %s",
+                        client.stage, type(exc).__name__, exc.safe_detail())
         raise ConfigEntryNotReady(
             "Cloud authentication unavailable", retry_after=exc.retry_after or None
         ) from None

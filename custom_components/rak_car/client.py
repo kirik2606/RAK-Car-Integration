@@ -243,14 +243,14 @@ class RakCarClient:
     async def connect_websocket(self):
         self._cleanup_pending_invocations()
         self.connection_id = await self.negotiate_connection()
-        params = urllib.parse.urlencode({
-            "id": self.connection_id,
-            "access_token": json.dumps(self._create_auth_payload()),
-        })
+        # Native SignalR clients use the same Authorization header for negotiate
+        # and WebSocket upgrade. Do not copy the browser query-token convention
+        # to the new resource server or place credentials in the WebSocket URL.
+        params = urllib.parse.urlencode({"id": self.connection_id})
         self.stage = "websocket"
         try:
             self.websocket = await self.http.connect(
-                self.ws_url + "?" + params, self.base_url
+                self.ws_url + "?" + params, self.base_url, headers=self._get_headers()
             )
         except TokenRejected:
             self.auth_token = None
@@ -618,15 +618,16 @@ class RakCarClient:
                     # a provider policy refusal. Operator action is required.
                     self.access_denied = True
                     self.event_log.add("access_denied", stage=self.stage)
-                    _LOGGER.warning("Cloud access refused; automatic reconnect stopped")
+                    _LOGGER.warning("Cloud access refused at stage %s; automatic reconnect stopped", self.stage)
                     break
                 except CloudError as exc:
                     retry_after = exc.retry_after
                     self.event_log.add("session_error", stage=self.stage, error_kind=type(exc).__name__)
-                    _LOGGER.warning("Cloud session ended (%s)", type(exc).__name__)
+                    _LOGGER.warning("Cloud session ended at stage %s (%s): %s",
+                                    self.stage, type(exc).__name__, exc.safe_detail())
                 except Exception as exc:
                     self.event_log.add("session_error", stage=self.stage, error_kind=type(exc).__name__)
-                    _LOGGER.warning("Cloud session ended (%s)", type(exc).__name__)
+                    _LOGGER.warning("Cloud session ended at stage %s (%s)", self.stage, type(exc).__name__)
                 finally:
                     stable = self._session_discovered and time.monotonic() - started >= 60
                     await self._disconnect()
