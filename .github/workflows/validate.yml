@@ -17,7 +17,7 @@ jobs:
           persist-credentials: false
       - uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
   hacs:
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/2.0.1-rc.9-command-policy')
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev/2.0.1-rc.10-observation-age')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

@@ -128,12 +128,16 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
 
     def _recompute_stale(self):
         threshold = monotonic() - getattr(self.client, "max_observation_age", MAX_OBSERVATION_AGE)
+        # Tecel connection_state describes an active vehicle session, not
+        # the age of individual observations. Keep the original receipt time
+        # and the age expiry; never upgrade it to verified physical data.
+        independent = getattr(self.client, "command_session_independent", False) is True
         self._stale = {
             (device, key)
             for device, fields in self.observed_monotonic.items()
             for key, received in fields.items()
             if received <= threshold or (
-                key != "connection_state" and (
+                not independent and key != "connection_state" and (
                     self.devices.get(device, {}).get("connection_state") != "Connected"
                     or received < self._connection_epoch.get(device, float("-inf"))
                 )

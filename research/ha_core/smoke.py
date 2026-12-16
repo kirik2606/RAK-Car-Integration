@@ -90,12 +90,18 @@ async def run():
         coordinator.handle_device_update(1, parked)
         assert sensor.available and tracker.available and voltage.available
         assert voltage.native_value == 12.2
-        assert voltage.extra_state_attributes["quality"] == "stale"
+        assert voltage.extra_state_attributes["quality"] == "unverified"
+        assert sensor.extra_state_attributes["quality"] == "stale"
         gsm = RakCarSensor(coordinator, 1, "Synthetic", "Test", "gsm_level", "GSM", "%", None, None, "gsm_level", SensorStateClass.MEASUREMENT)
         assert gsm.native_value == 40
         client.field_observed_monotonic[1]["connection_state"] = monotonic()
         coordinator.handle_device_update(1, {**parked, "connection_state": "Connected"})
-        assert voltage.available and voltage.extra_state_attributes["quality"] == "stale"
+        assert voltage.available and voltage.extra_state_attributes["quality"] == "unverified"
+        # Other providers retain the conservative connection/epoch policy.
+        with patch.object(client, "command_session_independent", False):
+            coordinator._recompute_stale()
+            assert voltage.extra_state_attributes["quality"] == "stale"
+        coordinator._recompute_stale()
         print("PASS: parked/offline last-known values, observation age and GSM scaling")
         # Pending snapshots must never reappear after disconnect.
         coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
