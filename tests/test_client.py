@@ -65,8 +65,8 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         client.auth_token = "synthetic"
         self.assertEqual(client.passport_base, "https://services.tecel.ru/prod/passport")
         self.assertEqual(client.passport_url, client.passport_base + "/api")
-        self.assertEqual(client.hub_url, "https://services.tecel.ru/prod/das")
-        self.assertEqual(client.ws_url, "wss://services.tecel.ru/prod/das")
+        self.assertEqual(client.hub_url, "https://services.tecel.ru/prod/das/Control")
+        self.assertEqual(client.ws_url, "wss://services.tecel.ru/prod/das/Control")
         payload = client._create_auth_payload()
         self.assertEqual(payload["Type"], 23752416)
         self.assertEqual(payload["ClientData"], metadata)
@@ -75,37 +75,42 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Monitoring Web", json.dumps(payload))
         self.assertNotIn("AppHost", payload["ClientData"])
 
-    async def test_native_websocket_upgrade_uses_direct_assigned_endpoint(self):
+    async def test_native_websocket_upgrade_uses_control_hub(self):
         client = self.c
         client.auth_token = "synthetic-token"
         calls = []
-        async def negotiate(*args, **kwargs):
-            self.fail("Direct WebSocket mode must not negotiate")
+        async def negotiate(method, url, **kwargs):
+            calls.append((method, url, kwargs["headers"]))
+            return {"connectionToken": "synthetic-connection"}, {}
         async def connect(url, origin, *, headers):
-            calls.append((url, origin, headers))
+            calls.append(("websocket", url, headers))
+            self.assertEqual(origin, "https://services.tecel.ru")
             return self.ws
         client.http.request = negotiate
         client.http.connect = connect
         self.assertTrue(await client.connect_websocket())
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0], "wss://services.tecel.ru/prod/das")
-        self.assertEqual(calls[0][1], "https://services.tecel.ru")
-        self.assertEqual(calls[0][2], client._get_headers())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], "https://services.tecel.ru/prod/das/Control/negotiate?negotiateVersion=1")
+        self.assertEqual(calls[1][1], "wss://services.tecel.ru/prod/das/Control?id=synthetic-connection")
+        self.assertEqual(calls[0][2], calls[1][2])
         self.assertEqual(json.loads(calls[0][2]["authorization"][7:])["Type"], 23752416)
-        self.assertIsNone(client.connection_id)
+        self.assertNotIn("synthetic-token", calls[1][1])
 
-    async def test_direct_upgrade_refusal_does_not_change_transport_or_identity(self):
+    async def test_upgrade_refusal_does_not_change_transport_or_identity(self):
         client = self.c
         client.auth_token = "synthetic-token"
         calls = []
         async def denied(url, origin, *, headers):
             calls.append((url, headers))
             raise transport_module.AccessDenied("Cloud refused access", status=403)
+        async def negotiate(*args, **kwargs):
+            return {"connectionToken": "synthetic-connection"}, {}
+        client.http.request = negotiate
         client.http.connect = denied
         with self.assertRaises(transport_module.AccessDenied):
             await client.connect_websocket()
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][0], client.ws_url)
+        self.assertEqual(calls[0][0], client.ws_url + "?id=synthetic-connection")
         self.assertEqual(client.auth_token, "synthetic-token")
 
     async def test_safe_cloud_error_detail(self):

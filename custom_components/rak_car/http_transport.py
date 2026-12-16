@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
 import logging
+import ssl
 import time
 
 import aiohttp
@@ -86,6 +87,7 @@ class CloudHTTP:
     def __init__(self, session, event_log=None):
         self.session = session
         self.event_log = event_log
+        self._ssl_context = None
 
     def _record_status(self, status):
         _LOGGER.debug("Tecel: HTTP response status %d", status)
@@ -126,7 +128,10 @@ class CloudHTTP:
                 return exc
 
         try:
-            options = {}
+            # Loading default trust roots performs blocking filesystem IO.
+            if self._ssl_context is None:
+                self._ssl_context = await asyncio.to_thread(ssl.create_default_context)
+            options = {"ssl": self._ssl_context}
             if headers is not None:
                 options["additional_headers"] = {key: value for key, value in headers.items()
                                                  if key.lower() != "user-agent"}

@@ -76,8 +76,8 @@ class RakCarClient:
         self.base_url = "https://services.tecel.ru"
         self.passport_base = f"{self.base_url}/prod/passport"
         self.passport_url = f"{self.passport_base}/api"
-        self.hub_url = f"{self.base_url}/prod/das"
-        self.ws_url = "wss://services.tecel.ru/prod/das"
+        self.hub_url = f"{self.base_url}/prod/das/Control"
+        self.ws_url = "wss://services.tecel.ru/prod/das/Control"
         self.client_data = {"AppName": "RAK Car Integration"}
         if client_data is not None:
             self.client_data.update(client_data)
@@ -248,16 +248,15 @@ class RakCarClient:
 
     async def connect_websocket(self):
         self._cleanup_pending_invocations()
-        # SignalR WebSockets-only mode permits direct connection without
-        # negotiation. RC4 owner logs show /negotiate returns HTTP 404.
-        # This is a fixed candidate transport, not a fallback on refusal.
-        # Keep server authentication and policy checks unchanged.
-        self.connection_id = None
+        # The provider supplied the DAS base; Control is the actual hub.
+        # Restore normal SignalR negotiation now that the route is confirmed.
+        self.connection_id = await self.negotiate_connection()
+        params = urllib.parse.urlencode({"id": self.connection_id})
         self.stage = "websocket"
-        _LOGGER.info("Tecel: direct WebSocket upgrade started (header authorization, no negotiation)")
+        _LOGGER.info("Tecel: WebSocket upgrade started (header authorization)")
         try:
             self.websocket = await self.http.connect(
-                self.ws_url, self.base_url, headers=self._get_headers()
+                self.ws_url + "?" + params, self.base_url, headers=self._get_headers()
             )
         except TokenRejected:
             self.auth_token = None
