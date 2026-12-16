@@ -56,6 +56,24 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.c._disconnect()
 
+    async def test_assigned_tecel_hub_and_client_metadata(self):
+        metadata = {"AppName": "RAK Car Integration", "AppVersion": "2.0.1-rc.1",
+                    "UniqueId": "0123456789abcdef0123456789abcdef", "OsVersion": "Linux synthetic"}
+        client = Client("test@example.invalid", "synthetic", lambda *_: None,
+                        client_data=metadata)
+        client.auth_token = "synthetic"
+        self.assertEqual(client.passport_base, "https://services.tecel.ru/prod/passport")
+        self.assertEqual(client.passport_url, client.passport_base + "/api")
+        self.assertEqual(client.hub_url, "https://services.tecel.ru/prod/das")
+        self.assertEqual(client.ws_url, "wss://services.tecel.ru/prod/das")
+        payload = client._create_auth_payload()
+        self.assertEqual(payload["Type"], 23752416)
+        self.assertEqual(payload["ClientData"], metadata)
+        self.assertEqual(json.loads(client._get_headers()["authorization"][7:]), payload)
+        self.assertEqual(client._get_headers()["user-agent"], "RAK-Car-Integration/2.0.1-rc.1")
+        self.assertNotIn("Monitoring Web", json.dumps(payload))
+        self.assertNotIn("AppHost", payload["ClientData"])
+
     async def test_old_session_and_unknown_device_are_ignored(self):
         self.c._session_discovered = False
         self.c.handle_event_object([{"device_id": 1, "device_state": {"speed": 0}}])
