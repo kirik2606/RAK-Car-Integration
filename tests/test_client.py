@@ -121,14 +121,22 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await attempt)
         self.assertEqual(len(self.ws.sent), 1)
 
-    async def test_discovery_validates_before_watch(self):
+    async def test_discovery_uses_stable_ids_and_low_energy_watch_mode(self):
         self.c._session_discovered = False
         self.c.watch_confirmed = False
         self.c.get_devices_invocation_id = "1"
+        # Duplicate display names must remain distinct; device_id is the identity.
+        devices = [{"device_id": 101, "name": "Same name"},
+                   {"device_id": 202, "name": "Same name"}]
         await self.c._handle_record({"type": 3, "invocationId": "1",
-                                     "result": {"data": {"devices": [{"device_id": 1}]}}})
+                                     "result": {"data": {"devices": devices}}})
         self.assertFalse(self.c.devices_ready.is_set())
-        self.assertEqual(self.ws.sent[-1]["target"], "WatchDevice")
+        request = self.ws.sent[-1]
+        self.assertEqual(request["target"], "WatchDevice")
+        self.assertEqual(request["arguments"], [{
+            "device_ids": [101, 202],
+            "keep_offline": True,
+        }])
         await self.c._handle_record({"type": 3, "invocationId": self.c.watch_invocation_id})
         self.assertTrue(self.c.devices_ready.is_set())
         self.assertTrue(self.c.watch_confirmed)
