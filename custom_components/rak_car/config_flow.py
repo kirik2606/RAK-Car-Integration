@@ -16,6 +16,7 @@ from homeassistant.helpers.template import Template
 
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
 from .client import RakCarClient
+from .tecel_identity import async_tecel_client_data
 from .custom_sensor import CONF_CUSTOM_SENSORS
 from .http_transport import AccessDenied, CloudError, InvalidCredentials, TokenRejected
 from .provider_auth import StarlineAuth, zont_token
@@ -45,6 +46,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
         data[CONF_PASSWORD],
         lambda device_id, state: None,
         session=async_get_clientsession(hass),
+        client_data=await async_tecel_client_data(hass),
     )
     try:
         await client.authenticate()
