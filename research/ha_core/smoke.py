@@ -75,6 +75,7 @@ async def run():
         print("PASS: trailing flush, elapsed ms:", round((perf_counter() - start) * 1000, 1))
         # An expiry is a local policy, not a cloud disconnection or source timestamp.
         coordinator.observed_monotonic[1]["speed"] = monotonic() - 121
+        client.field_observed_monotonic[1]["speed"] = coordinator.observed_monotonic[1]["speed"]
         coordinator._age_timer.cancel()
         coordinator._check_age()
         assert sensor.available and sensor.native_value == 0
