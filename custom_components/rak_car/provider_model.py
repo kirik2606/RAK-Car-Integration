@@ -9,7 +9,7 @@ PROVIDERS = {"prizrak": "Призрак (TEC)", "pandora": "Pandora / PanDECT",
              "starline": "StarLine", "zont": "ZONT"}
 COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff",
                       "AutolaunchExtend", "TrunkOpen", "SearchOn", "SearchOff",
-                      "HeaterOn", "HeaterOff", "SirenOn", "SirenOff", "AutolaunchCombined"})
+                      "HeaterOn", "HeaterOff", "SirenOn", "SirenOff", "AutolaunchCombined", "VideoRecorderOn", "VideoRecorderOff"})
 
 
 def num(value):
@@ -88,7 +88,31 @@ def starline_command_payloads(raw, owned):
             result[action] = {"type": "webasto", "webasto": int(on)}
         elif field in types:
             result[action] = {"type": field, field: 1}
+    if "dvr" in types:
+        result["VideoRecorderOn"] = {"type": "dvr", "dvr": 1}
+        result["VideoRecorderOff"] = {"type": "dvr", "dvr": 0}
     return result
+
+
+def starline_obd_v3(response, device_id, now):
+    """Project only documented CAN fields with a real source timestamp."""
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, dict) or str(data.get("device_id")) != str(device_id):
+        return None
+    obd = data.get("obd")
+    if not isinstance(obd, dict):
+        return None
+    stamp = num(obd.get("ts"))
+    if stamp is None or not 0 < stamp < 4102444800 or stamp > now + 30:
+        return None
+    result = {}
+    for raw, field, maximum in (("fuel_litres", "fuel_level", None),
+                                 ("fuel_percent", "fuel_percent", 100),
+                                 ("mileage", "route", None)):
+        value = num(obd.get(raw))
+        if value is not None and value >= 0 and (maximum is None or value <= maximum):
+            result[field] = value
+    return result, stamp
 
 
 def starline_activity_fresh(raw, now, max_age=660):
@@ -133,7 +157,7 @@ def starline_state(device):
         fuel = num(device.fuel.get("val"))
         if device.fuel.get("type") == "percents" and fuel is not None and 0 <= fuel <= 100:
             out["fuel_percent"] = fuel
-        elif device.fuel.get("type") == "litres" and fuel is not None and fuel >= 0:
+        elif device.fuel.get("type") in ("litres", "liters") and fuel is not None and fuel >= 0:
             out["fuel_level"] = fuel
     return out
 

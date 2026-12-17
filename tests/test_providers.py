@@ -80,6 +80,19 @@ class ModelTests(unittest.TestCase):
         device.online = False
         self.assertNotIn("gsm_level", model.starline_state(device))
 
+    def test_starline_v3_can_projection_and_dvr(self):
+        raw = {"data": {"device_id": 12, "obd": {"fuel_litres": 23, "fuel_percent": 45, "mileage": 12345, "ts": 1000}}}
+        self.assertEqual(model.starline_obd_v3(raw, 12, 1100), ({"fuel_level": 23, "fuel_percent": 45, "route": 12345}, 1000))
+        self.assertIsNone(model.starline_obd_v3(raw, 13, 1100))
+        self.assertIsNone(model.starline_obd_v3(raw, 12, 900))
+        raw["data"]["obd"]["fuel_percent"] = 120
+        self.assertNotIn("fuel_percent", model.starline_obd_v3(raw, 12, 1100)[0])
+        controls = {"functions": ["state"], "car_state": {}, "controls": ["dvr"]}
+        self.assertEqual(model.starline_command_payloads(controls, True), {
+            "VideoRecorderOn": {"type": "dvr", "dvr": 1},
+            "VideoRecorderOff": {"type": "dvr", "dvr": 0}})
+        self.assertEqual(model.starline_command_payloads(controls, False), {})
+
     def test_starline_controls_are_device_specific_and_directional(self):
         raw = {"functions": ["state"], "car_state": {"arm": False, "r_start": False},
                "controls": [{"type": "arm"}, {"type": "ign_start"}, {"type": "ign_stop"}]}

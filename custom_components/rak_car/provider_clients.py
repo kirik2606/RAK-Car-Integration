@@ -19,7 +19,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
-from .provider_model import COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_state, with_lock_fallback, zont_command, zont_heater_allowed, zont_state
+from .provider_model import COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_obd_v3, starline_state, with_lock_fallback, zont_command, zont_heater_allowed, zont_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -191,7 +191,8 @@ class ExternalClient:
 
     def additional_command_ready(self, device_id, command):
         """Read-only readiness for a bound gateway's explicit action catalog."""
-        if command not in {"AutolaunchExtend", "TrunkOpen", "SearchOn", "SearchOff", "HeaterOn", "HeaterOff"}:
+        if command not in {"AutolaunchExtend", "TrunkOpen", "SearchOn", "SearchOff", "HeaterOn", "HeaterOff",
+                            "VideoRecorderOn", "VideoRecorderOff", "SirenOn", "SirenOff", "AutolaunchCombined"}:
             return False
         if not self.command_available(device_id, command):
             return False
@@ -477,6 +478,7 @@ class StarlineClient(ExternalClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._obd = {}
+        self._obd_v3 = {}
         self._obd_index = 0
         self._next_obd = 0.0
         self._star_controls = {}
@@ -566,10 +568,20 @@ class StarlineClient(ExternalClient):
             self._next_obd = monotonic() + 600
             raw_id = str(raw["device_id"])
             try:
-                obd = await self._request("GET", "v1/device/" + raw_id + "/obd_params")
-                if isinstance(obd.get("obd_params"), dict):
-                    self._obd[raw_id] = obd["obd_params"]
+                detail = await self._request("GET", "v3/device/" + raw_id + "/data")
+                projected = starline_obd_v3(detail, raw_id, time())
+                if projected is not None:
+                    self._obd_v3[raw_id] = projected
+                    self._obd.pop(raw_id, None)
                     fresh_obd = raw_id
+                else:
+                    self._obd_v3.pop(raw_id, None)
+                    obd = await self._request("GET", "v1/device/" + raw_id + "/obd_params")
+                    if isinstance(obd.get("obd_params"), dict):
+                        self._obd[raw_id] = obd["obd_params"]
+                        fresh_obd = raw_id
+                    else:
+                        self._obd.pop(raw_id, None)
             except (InvalidCredentials, TokenRejected, AccessDenied):
                 raise
             except CloudError as exc:
@@ -577,7 +589,9 @@ class StarlineClient(ExternalClient):
                     raise
                 # Unsupported OBD on a model does not hide core telemetry.
                 self._obd.pop(raw_id, None)
+                self._obd_v3.pop(raw_id, None)
         records, fresh_paths, payloads, activity = {}, {}, {}, {}
+        measured = {}
         seen = set()
         for raw, is_owned in all_devices:
             if not isinstance(raw, dict) or not str(raw.get("device_id", "")).isdigit():
@@ -595,6 +609,10 @@ class StarlineClient(ExternalClient):
             if raw_id in self._obd:
                 device.update_obd(self._obd[raw_id])
             state = starline_state(device)
+            projection = self._obd_v3.get(raw_id)
+            if projection is not None:
+                values, stamp = projection
+                state.update(values)
             command_source = raw
             functions = raw.get("functions")
             if is_owned and isinstance(functions, list) and "state" in functions:
@@ -605,9 +623,21 @@ class StarlineClient(ExternalClient):
             activity[raw_id] = {"ts_activity": raw.get("ts_activity")}
             key, record = self.record(raw_id, device.name, device.typename, state, commands, raw_id)
             records[key] = record
+            if projection is not None:
+                measured[key] = {field: datetime.fromtimestamp(stamp, timezone.utc) for field in values}
+            elif raw_id in self._obd:
+                cached = self._obd[raw_id]
+                samples = {}
+                for field, raw_field in (("fuel_level", "fuel"), ("fuel_percent", "fuel"), ("route", "mileage")):
+                    sample = cached.get(raw_field)
+                    ts = sample.get("ts") if isinstance(sample, dict) else None
+                    if field in state and type(ts) in (float, int) and 0 < ts < 4102444800 and ts <= time() + 30:
+                        samples[field] = datetime.fromtimestamp(ts, timezone.utc)
+                measured[key] = samples
             fresh_paths[key] = set(leaves(state))
             if fresh_obd != raw_id:
                 fresh_paths[key] -= {"route", "fuel_level", "fuel_percent"}
+        self.field_measured_at = measured
         self._star_controls = payloads
         self._star_activity = activity
         self.fresh_paths = fresh_paths
@@ -649,6 +679,7 @@ class StarlineClient(ExternalClient):
 
     def _lost(self):
         self._obd.clear()
+        self._obd_v3.clear()
         self._star_controls.clear()
         self._star_activity.clear()
         super()._lost()
