@@ -510,7 +510,7 @@ class StarlineClient(ExternalClient):
             # remote-button list and may omit otherwise supported actions.
             response = await self._request("GET", "device/" + device_id + "/ctrls_library")
             controls = response.get("controls")
-            if isinstance(controls, dict):
+            if isinstance(controls, (dict, list)):
                 self._star_control_catalog[device_id] = controls
                 self._star_control_catalog_until[device_id] = now + 21600
                 return controls
@@ -582,7 +582,7 @@ class StarlineClient(ExternalClient):
             state = starline_state(device)
             command_source = raw
             functions = raw.get("functions")
-            if is_owned and isinstance(functions, list) and "controls" in functions:
+            if is_owned and isinstance(functions, list) and "state" in functions:
                 controls = await self._controls_for(raw_id, raw.get("controls"))
                 command_source = {**raw, "controls": controls}
             commands = starline_command_payloads(command_source, is_owned)
@@ -752,6 +752,45 @@ class PandoraClient(ExternalClient):
     """Existing Pandora Connect community API library, cloud WebSocket updates."""
 
     max_observation_age = 180
+
+    @staticmethod
+    def _state_sample_time(device):
+        state = getattr(device, "state", None)
+        value = getattr(state, "state_timestamp_utc", None)
+        if type(value) not in (int, float) or not 0 < value < 4102444800:
+            return None
+        return float(value)
+
+    def _publish_one(self, key, record, *, fresh=None):
+        state = getattr(record[3], "state", None)
+        # Upstream CurrentState.last_updated tracks each property independently.
+        mapping = {"guard": "bit_state", "central_lock": "bit_state",
+                   "remote_start": "bit_state", "engine_running": "bit_state",
+                   "rpm": "engine_rpm", "speed": "speed", "accum_voltage": "voltage",
+                   "inside_temp": "interior_temperature", "outside_temp": "exterior_temperature",
+                   "engine_temp": "engine_temperature", "route": "mileage", "fuel_percent": "fuel",
+                   "geo.lat": "latitude", "geo.lon": "longitude",
+                   "driver_door": "bit_state", "front_pass_door": "bit_state",
+                   "rear_left_door": "bit_state", "rear_right_door": "bit_state",
+                   "hood": "bit_state", "trunk": "bit_state", "alarm": "bit_state",
+                   "ignition_switch": "bit_state"}
+        measured = {}
+        last = getattr(state, "last_updated", {}) or {}
+        for path, attr in mapping.items():
+            value = last.get(attr)
+            if path in leaves(record[1]) and type(value) in (int, float) and 0 < value < 4102444800:
+                measured[path] = datetime.fromtimestamp(value, timezone.utc)
+        self.field_measured_at[key] = measured
+        super()._publish_one(key, record, fresh=fresh)
+
+    def command_availability_reason(self, device_id, command):
+        reason = super().command_availability_reason(device_id, command)
+        if reason == "available":
+            record = self.records.get(device_id)
+            stamp = self._state_sample_time(record[3]) if record is not None else None
+            if stamp is None or not -30 <= time() - stamp <= self.max_observation_age:
+                return "stale"
+        return reason
 
     async def _wake_offline(self):
         # Only known alarm devices with an explicit offline state. Never wake on

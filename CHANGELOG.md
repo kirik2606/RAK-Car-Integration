@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1-rc.13
+
+- StarLine: catalog availability follows owned device state capability, not configured controls flag; parse object and list formats. Pandora: preserve upstream per-field sample timestamps and reject stale/unknown state for commands. Existing RC12 wakeup preserved.
+
 ## 2.0.1-rc.12
 
 - Pandora wakeup on connection/recovery with per-device cooldown; preserve observed online state.

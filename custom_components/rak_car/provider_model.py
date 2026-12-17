@@ -57,7 +57,7 @@ def starline_command_payloads(raw, owned):
     if not isinstance(functions, list) or "state" not in functions or not isinstance(car, dict):
         return {}
     if isinstance(controls, list):
-        types = {c["type"] for c in controls if isinstance(c, dict) and isinstance(c.get("type"), str)}
+        types = {c if isinstance(c, str) else c["type"] for c in controls if isinstance(c, str) or isinstance(c, dict) and isinstance(c.get("type"), str)}
     elif isinstance(controls, dict):
         types = {key for key, value in controls.items() if isinstance(value, dict)}
     else:

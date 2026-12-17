@@ -90,6 +90,9 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(model.starline_command_payloads(raw, False), {})
         raw["controls"] = {"arm_stop": {"title": "Synthetic"}}
         self.assertEqual(model.starline_command_payloads(raw, True), {"GuardOff": {"type": "arm_stop", "arm_stop": 1}})
+        raw["controls"] = ["disarm_trunk", "poke"]
+        self.assertEqual(set(model.starline_command_payloads(raw, True)), {"TrunkOpen", "SearchOn"})
+        self.assertEqual(model.starline_command_payloads(raw, False), {})
         raw["controls"] = []
         self.assertEqual(model.starline_command_payloads(raw, True), {})
         self.assertTrue(model.starline_activity_fresh({"ts_activity": 1000}, 1100))
@@ -118,7 +121,7 @@ class ModelTests(unittest.TestCase):
                                         lambda *_: None)
         client._renew = AsyncMock()
         raw = {"device_id": 12, "alias": "Synthetic", "typename": "Test",
-               "status": 1, "ts_activity": time(), "functions": ["state", "controls"],
+               "status": 1, "ts_activity": time(), "functions": ["state"],
                "car_state": {"arm": False, "r_start": False}}
         user_info = {"devices": [raw], "shared_devices": []}
         library = {"code": 200, "controls": {
@@ -427,6 +430,20 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.field_observed_at[key]["inside_temp"], temp)
             self.assertEqual(client._request.await_count, 1)
             self.assertEqual(client._request.call_args.args, (method, path))
+
+    def test_pandora_cloud_receipt_does_not_make_old_state_current(self):
+        client = clients.PandoraClient(None, {"provider": "pandora", "_account": "owner"}, lambda *_: None)
+        device = SimpleNamespace(device_id=12, state=SimpleNamespace(state_timestamp_utc=time()-600,
+            last_updated={"bit_state": int(time()-600)}))
+        key, record = client.record(12, "Synthetic", "Test",
+            {"guard": "SafeGuardOff", "connection_state": "Connected"}, {"GuardOn"}, device)
+        client.publish({key: record})
+        self.assertEqual(client.command_availability_reason(key, "GuardOn"), "stale")
+        self.assertLess(client.field_measured_at[key]["guard"].timestamp(), time()-590)
+        device.state.state_timestamp_utc = time()
+        self.assertEqual(client.command_availability_reason(key, "GuardOn"), "available")
+        device.state.state_timestamp_utc = None
+        self.assertEqual(client.command_availability_reason(key, "GuardOn"), "stale")
 
     async def test_pandora_wakeup_only_explicit_offline_and_rate_limited(self):
         errors = types.ModuleType("pandora_cas.errors")
