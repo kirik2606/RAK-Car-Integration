@@ -7,6 +7,19 @@ from .optional_telemetry import OPTIONAL_TELEMETRY
 async def async_get_config_entry_diagnostics(hass, entry):
     coordinator = hass.data[DOMAIN][entry.entry_id]
     client = coordinator.client
+    if getattr(client, "provider", "prizrak") != "prizrak":
+        return {
+            "provider": client.provider,
+            "discovered_device_count": len(client.devices),
+            "cloud_ready": client._ready,
+            "reconnects": client.reconnect_count,
+            "command_attempts": client.command_attempts,
+            "command_acknowledged_unverified": client.command_acknowledged,
+            "command_unknown": client.command_unknown,
+            "physical_confirmation_available": False,
+            "published_events": coordinator.published_events,
+            "stale_field_count": len(coordinator._stale),
+        }
     # Limited owner-requested readings for troubleshooting, no coordinates or IDs.
     readings = []
     for device in client.devices:

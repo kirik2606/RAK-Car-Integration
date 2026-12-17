@@ -12,7 +12,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN, BUTTON_TYPES
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import register_device_entities
+from .entity_discovery import provider_supports_command, register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,6 +33,8 @@ async def async_setup_entry(
         device_model = device_info.get('model', 'Unknown') if device_info else 'Unknown'
 
         for button_key, (name, command, icon) in BUTTON_TYPES.items():
+            if not provider_supports_command(coordinator, device_id, command):
+                continue
             entities.append(
                 RakCarButton(
                     coordinator,
@@ -82,7 +84,7 @@ class RakCarButton(CoordinatorEntity, ButtonEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Vehicle telematics",
+            "manufacturer": getattr(coordinator.client, "manufacturer", "Vehicle telematics"),
             "model": device_model,
             "suggested_area": "Garage",
         }

@@ -25,6 +25,7 @@ SENSOR_TYPES = {
     # Telemetry
     "battery_voltage": ("Battery Voltage", "V", SensorDeviceClass.VOLTAGE, "mdi:car-battery", "accum_voltage", SensorStateClass.MEASUREMENT),
     "fuel_level": ("Fuel Level", "L", None, "mdi:gas-station", "fuel_level", SensorStateClass.MEASUREMENT),
+    "fuel_percent": ("Fuel Level Percent", "%", None, "mdi:gas-station", "fuel_percent", SensorStateClass.MEASUREMENT),
     "temperature": ("Inside Temperature", "°C", SensorDeviceClass.TEMPERATURE, "mdi:thermometer", "inside_temp", SensorStateClass.MEASUREMENT),
     "outside_temperature": ("Outside Temperature", "°C", SensorDeviceClass.TEMPERATURE, "mdi:thermometer", "outside_temp", SensorStateClass.MEASUREMENT),
     "engine_temperature": ("Engine Temperature", "°C", SensorDeviceClass.TEMPERATURE, "mdi:engine", "engine_temp", SensorStateClass.MEASUREMENT),
@@ -53,6 +54,7 @@ SENSOR_TYPES = {
 # Binary sensor definitions: (name, device_class, state_key)
 BINARY_SENSOR_TYPES = {
     # Doors & Locks
+    "doors": ("Doors", BinarySensorDeviceClass.DOOR, "doors"),
     "driver_door": ("Driver Door", BinarySensorDeviceClass.DOOR, "driver_door"),
     "front_pass_door": ("Passenger Door", BinarySensorDeviceClass.DOOR, "front_pass_door"),
     "rear_left_door": ("Rear Left Door", BinarySensorDeviceClass.DOOR, "rear_left_door"),
@@ -67,6 +69,8 @@ BINARY_SENSOR_TYPES = {
     "alarm": ("Alarm", BinarySensorDeviceClass.SAFETY, "alarm"),
 
     # Engine & Systems
+    "engine_running": ("Engine Running", BinarySensorDeviceClass.RUNNING, "engine_running"),
+    "siren": ("Siren", None, "siren"),
     "ignition": ("Ignition", BinarySensorDeviceClass.RUNNING, "ignition_switch"),
     "parking_brake": ("Parking Brake", BinarySensorDeviceClass.PROBLEM, "parking_brake"),
 

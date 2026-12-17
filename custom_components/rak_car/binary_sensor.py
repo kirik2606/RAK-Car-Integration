@@ -13,7 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN, BINARY_SENSOR_TYPES
 from .state_model import binary_value, nested_value
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import register_device_entities
+from .entity_discovery import provider_supports_field, register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +34,8 @@ async def async_setup_entry(
         device_model = device_info.get('model', 'Unknown') if device_info else 'Unknown'
 
         for sensor_key, (name, device_class, state_key) in BINARY_SENSOR_TYPES.items():
+            if not provider_supports_field(coordinator, device_id, state_key):
+                continue
             entities.append(
                 RakCarBinarySensor(
                     coordinator,
@@ -83,7 +85,7 @@ class RakCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Vehicle telematics",
+            "manufacturer": getattr(coordinator.client, "manufacturer", "Vehicle telematics"),
             "model": device_model,
             "suggested_area": "Garage",
         }

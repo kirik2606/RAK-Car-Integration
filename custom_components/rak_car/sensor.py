@@ -14,7 +14,7 @@ from .const import DOMAIN, SENSOR_TYPES, SIM2_SENSOR_TYPES
 from .state_model import number_value, gsm_percent, second_sim_present, optional_value
 from .optional_telemetry import OPTIONAL_TELEMETRY
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import register_device_entities
+from .entity_discovery import provider_supports_field, register_device_entities
 from .custom_sensor import async_setup_custom_sensors
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +36,8 @@ async def async_setup_entry(
         device_model = device_info.get('model', 'Unknown') if device_info else 'Unknown'
 
         for sensor_key, (name, unit, device_class, icon, state_key, state_class) in SENSOR_TYPES.items():
+            if not provider_supports_field(coordinator, device_id, state_key):
+                continue
             entities.append(
                 RakCarSensor(
                     coordinator,
@@ -175,7 +177,7 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Vehicle telematics",
+            "manufacturer": getattr(coordinator.client, "manufacturer", "Vehicle telematics"),
             "model": device_model,
             "suggested_area": "Garage",
         }
@@ -197,7 +199,7 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
             bounds = {
                 "geo.lat": (-90, 90), "geo.lon": (-180, 180),
                 "speed": (0, None), "geo_ext.gnss_speed": (0, None), "rpm": (0, None),
-                "fuel_level": (0, None), "accum_voltage": (0, None),
+                "fuel_level": (0, None), "fuel_percent": (0, 100), "accum_voltage": (0, None),
                 "gsm_level": (0, 100),
             }
             return number_value(value, *bounds.get(self._state_key, (None, None)))

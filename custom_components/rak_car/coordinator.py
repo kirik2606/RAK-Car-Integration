@@ -106,7 +106,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
 
     def _recompute_stale(self):
-        threshold = monotonic() - MAX_OBSERVATION_AGE
+        threshold = monotonic() - getattr(self.client, "max_observation_age", MAX_OBSERVATION_AGE)
         self._stale = {
             (device, key)
             for device, fields in self.observed_monotonic.items()
@@ -133,8 +133,13 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         observed = self.observed.get(device_id, {}).get(key)
         quality = ("stale" if (device_id, key) in self._stale else
                    "unverified" if observed is not None else "unknown")
+        measured = getattr(self.client, "field_measured_at", {}).get(device_id, {}).get(key)
+        if measured is not None and (dt_util.utcnow() - measured).total_seconds() > getattr(
+            self.client, "max_observation_age", MAX_OBSERVATION_AGE
+        ):
+            quality = "stale"
         return {"field_observed_at": observed.isoformat() if observed else None,
-                "vehicle_measured_at": None, "quality": quality,
+                "vehicle_measured_at": measured.isoformat() if measured else None, "quality": quality,
                 "last_known": quality == "stale"}
 
     def field_available(self, device_id, key):
