@@ -291,7 +291,9 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         package = types.ModuleType("pandora_cas")
         package.__path__ = []
         enums = types.ModuleType("pandora_cas.enums")
-        enums.CommandID = SimpleNamespace(LOCK=1, UNLOCK=2, START_ENGINE=3, STOP_ENGINE=4)
+        enums.CommandID = SimpleNamespace(LOCK=1, UNLOCK=2, START_ENGINE=4, STOP_ENGINE=8,
+                                          TRIGGER_TRUNK=35, TRIGGER_HORN=23,
+                                          TURN_ON_BLOCK_HEATER=21, TURN_OFF_BLOCK_HEATER=22)
         client = clients.PandoraClient(None, {"provider": "pandora", "_account": "42"}, lambda *_: None)
         client.account = SimpleNamespace(BASE_URL="https://example.invalid", access_token="synthetic")
         device = SimpleNamespace(device_id=12, is_online=True)
@@ -302,6 +304,13 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(client.http.calls), 2)
         self.assertEqual(client.http.calls[0][2]["data"], {"id": 12, "command": 1})
         self.assertEqual(client.http.calls[1][2]["data"], {"id": 12, "command": 2})
+        for action, code in (("AutolaunchExtend", 4), ("TrunkOpen", 35),
+                             ("SearchOn", 23), ("HeaterOn", 21), ("HeaterOff", 22)):
+            client.http = FakeHTTP([{"action_result": {"12": "sent"}}])
+            with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.enums": enums}):
+                self.assertTrue(await client._send(device, action))
+            self.assertEqual(len(client.http.calls), 1)
+            self.assertEqual(client.http.calls[0][2]["data"], {"id": 12, "command": code})
 
     async def test_polling_providers_guard_read_uses_cloud_only(self):
         cases = [
