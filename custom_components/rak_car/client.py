@@ -409,7 +409,7 @@ class RakCarClient:
                                       "keep_offline": True}]}
             self.event_log.add("command_refresh_sent")
             try:
-                await asyncio.wait_for(socket.send(json.dumps(request) + "\\x1e"), 5)
+                await asyncio.wait_for(socket.send(json.dumps(request) + "\x1e"), 5)
             except (TimeoutError, OSError, CloudError, ConnectionClosed):
                 self._command_refresh_invocation = None
         finally:
