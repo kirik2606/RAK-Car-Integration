@@ -106,6 +106,10 @@ class RakCarClient:
 
         # Track pending command invocations
         self.pending_invocations: Dict[str, asyncio.Future] = {}
+        self._command_refresh_task = None
+        self._command_refresh_targets = {}
+        self._command_refresh_invocation = None
+        self._command_refresh_not_before = 0.0
 
         # Track GetDevices invocation id to detect its response
         self.get_devices_invocation_id: Optional[str] = None
@@ -360,6 +364,58 @@ class RakCarClient:
     async def send_manual_command(self, device_id, command):
         return await self.send_command(device_id, command, manual=True)
 
+    def _command_observed(self, device_id, command, started):
+        field = "guard" if command in ("GuardOn", "GuardOff") else "rpm"
+        received = self.field_observed_monotonic.get(device_id, {}).get(field, 0)
+        if received <= started:
+            return False
+        state = self.device_states.get(device_id, {})
+        value = state.get(field)
+        if command in ("GuardOn", "GuardOff"):
+            return value == ("SafeGuardOn" if command == "GuardOn" else "SafeGuardOff")
+        return (type(value) in (int, float) and value >= 0
+                and (value > 0 if command == "AutolaunchOn" else value == 0))
+
+    def _schedule_command_refresh(self, device_id, command, started):
+        if command not in ("GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"):
+            return
+        if not self.watch_confirmed or self.websocket is None or self.access_denied:
+            return
+        if self._command_observed(device_id, command, started):
+            return
+        self._command_refresh_targets[device_id] = (command, started)
+        if self._command_refresh_task is None or self._command_refresh_task.done():
+            self._command_refresh_task = asyncio.create_task(self._refresh_after_command(self.websocket))
+
+    async def _refresh_after_command(self, socket):
+        # At most one optional subscription renewal per 10s; no reconnect and no command replay.
+        try:
+            await asyncio.sleep(max(5, self._command_refresh_not_before - time.monotonic()))
+            targets, self._command_refresh_targets = self._command_refresh_targets, {}
+            if (self.websocket is not socket or not self.watch_confirmed or self.access_denied
+                    or self.watch_invocation_id is not None or self._busy_devices):
+                return
+            if not any(not self._command_observed(device, command, started)
+                       for device, (command, started) in targets.items()
+                       if time.monotonic() - started < 20):
+                return
+            self.invocation_counter += 1
+            invocation = str(self.invocation_counter)
+            self._command_refresh_invocation = invocation
+            self._command_refresh_not_before = time.monotonic() + 10
+            # Renew the entire existing watch set; never unsubscribe other vehicles.
+            request = {"type": 1, "invocationId": invocation, "target": "WatchDevice",
+                       "arguments": [{"device_ids": [d["device_id"] for d in self.devices],
+                                      "keep_offline": True}]}
+            self.event_log.add("command_refresh_sent")
+            try:
+                await asyncio.wait_for(socket.send(json.dumps(request) + "\\x1e"), 5)
+            except (TimeoutError, OSError, CloudError, ConnectionClosed):
+                self._command_refresh_invocation = None
+        finally:
+            self._command_refresh_task = None
+            self._command_refresh_targets.clear()
+
     async def send_command(self, device_id, command, timeout=9.0, *, manual=False):
         """One bounded attempt; completion is not physical confirmation."""
         reason = self.command_availability_reason(device_id, command, manual=manual)
@@ -373,6 +429,7 @@ class RakCarClient:
         completed = False
         acknowledged = False
         rejected = False
+        dispatched = False
         result = {}
         self.invocation_counter += 1
         invocation_id = str(self.invocation_counter)
@@ -382,6 +439,7 @@ class RakCarClient:
         self.pending_invocations[invocation_id] = future
         try:
             async with asyncio.timeout(timeout):
+                dispatched = True
                 await self.websocket.send(json.dumps(request) + "\x1e")
                 self.event_log.add("command_sent", command=command)
                 result = await future
@@ -400,6 +458,8 @@ class RakCarClient:
             if not future.done():
                 future.cancel()
             self._busy_devices.discard(device_id)
+            if dispatched and not rejected:
+                self._schedule_command_refresh(device_id, command, started)
             if completed:
                 self.command_completed += 1
             elif acknowledged:
@@ -505,6 +565,10 @@ class RakCarClient:
         if future is not None and not future.done():
             self.schema_evidence.inventory.observe("command_result", result)
             future.set_result(completion_outcome(result, error))
+        if invocation_id == self._command_refresh_invocation:
+            self._command_refresh_invocation = None
+            self.event_log.add("command_refresh_rejected" if failed else "command_refresh_ack")
+            return  # ACK is not a new vehicle observation.
         if invocation_id == self.watch_invocation_id:
             self.schema_evidence.watch_result = self.schema_evidence.shape(result)
             self.schema_evidence.inventory.observe("watch_result", result)
@@ -593,6 +657,12 @@ class RakCarClient:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _disconnect(self):
+        task, self._command_refresh_task = self._command_refresh_task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._command_refresh_targets.clear()
+        self._command_refresh_invocation = None
         self._session_discovered = False
         self.watch_confirmed = False
         self.watch_invocation_id = None

@@ -216,6 +216,31 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.pending_invocations, {})
         self.assertFalse(self.c.command_available(1, "GuardOn"))
 
+    async def test_post_command_watch_preserves_other_devices_and_never_replays(self):
+        self.c.devices.append({"device_id": 2})
+        self.c._command_refresh_targets[1] = ("GuardOn", monotonic())
+        async def no_wait(_):
+            return
+        with patch.object(client_module.asyncio, "sleep", no_wait):
+            await self.c._refresh_after_command(self.ws)
+        self.assertEqual(len(self.ws.sent), 1)
+        self.assertEqual(self.ws.sent[0]["target"], "WatchDevice")
+        self.assertEqual(self.ws.sent[0]["arguments"], [{"device_ids": [1, 2], "keep_offline": True}])
+        await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[0]["invocationId"],
+                                     "result": {"success": False}})
+        self.assertTrue(self.c.watch_confirmed)
+        self.assertEqual(self.events, [])
+
+    async def test_post_command_watch_skipped_after_real_observation(self):
+        started = monotonic()
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"guard": "SafeGuardOn"}}])
+        self.c._command_refresh_targets[1] = ("GuardOn", started)
+        async def no_wait(_):
+            return
+        with patch.object(client_module.asyncio, "sleep", no_wait):
+            await self.c._refresh_after_command(self.ws)
+        self.assertEqual(self.ws.sent, [])
+
     async def test_completion_with_explicit_error_not_success(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}
