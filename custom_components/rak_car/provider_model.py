@@ -7,7 +7,9 @@ from math import isfinite
 
 PROVIDERS = {"prizrak": "Призрак (TEC)", "pandora": "Pandora / PanDECT",
              "starline": "StarLine", "zont": "ZONT"}
-COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"})
+COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff",
+                      "AutolaunchExtend", "TrunkOpen", "SearchOn", "SearchOff",
+                      "HeaterOn", "HeaterOff"})
 
 
 def num(value):
@@ -76,6 +78,16 @@ def starline_command_payloads(raw, owned):
             result[action] = {"type": toggle, toggle: int(on)}
         elif directional in types:
             result[action] = {"type": directional, directional: 1}
+    if "ign_start" in types and type(car.get("r_start")) is bool:
+        result["AutolaunchExtend"] = {"type": "ign_start", "ign_start": 1}
+    for action, field in (("TrunkOpen", "disarm_trunk"), ("SearchOn", "poke")):
+        if field in types:
+            result[action] = {"type": field, field: 1}
+    for action, field, on in (("HeaterOn", "webasto_on", True), ("HeaterOff", "webasto_off", False)):
+        if "webasto" in types:
+            result[action] = {"type": "webasto", "webasto": int(on)}
+        elif field in types:
+            result[action] = {"type": field, field: 1}
     return result
 
 
@@ -150,6 +162,9 @@ def pandora_state(device, flags):
         out["alarm"] = boolean(bool(bits & flags.ALARM), "On", "Off")
         out["ignition_switch"] = boolean(bool(bits & flags.IGNITION), "EngineOn", "EngineOff")
         out["engine_running"] = bool(bits & flags.ENGINE_RUNNING)
+        remote_flag = getattr(flags, "AUTOSTART_ACTIVE", None)
+        if remote_flag is not None:
+            out["remote_start"] = bool(bits & remote_flag)
     return out
 
 
@@ -166,6 +181,14 @@ def zont_state(device, online):
         if type(io.get(source)) is bool:
             out[key] = io[source]
     put(out, "ignition_switch", boolean(io.get("ignition-state"), "EngineOn", "EngineOff"))
+    auto = io.get("auto-ignition")
+    if isinstance(auto, dict) and auto.get("available") is True:
+        mode = auto.get("current_mode")
+        if isinstance(mode, dict) and type(mode.get("engine")) is bool and isinstance(auto.get("state"), str):
+            out["remote_start"] = auto["state"] == "enabled" and mode["engine"]
+        until = num(auto.get("until"))
+        if until is not None and 0 < until < 4102444800:
+            out["remote_until"] = int(until)
     # Siren is not necessarily a vehicle alarm; retain a distinct state.
     if type(io.get("siren")) is bool:
         out["siren"] = io["siren"]
@@ -221,11 +244,33 @@ def latest_zont_voltage(response, now, max_age=660):
     return latest
 
 
-def zont_command(device_id, command):
+def extension_allowed(state, provider, now):
+    """For reused START and ZONT delay, refuse an inactive or unknown run."""
+    if state.get("remote_start") is not True:
+        return False
+    if provider in ("pandora", "zont") and state.get("engine_running") is not True:
+        return False
+    if provider == "zont":
+        until = num(state.get("remote_until"))
+        return until is not None and 0 < until - int(now) <= 3000
+    return True
+
+
+def zont_command(device_id, command, *, state=None, now=None):
     if command not in COMMANDS:
         raise ValueError("Unsupported command")
     if command in ("GuardOn", "GuardOff"):
         return {"device_id": int(device_id), "portname": "guard-state",
                 "type": "string", "value": "enabled" if command == "GuardOn" else "disabled"}
+    if command in ("HeaterOn", "HeaterOff"):
+        return {"device_id": int(device_id), "portname": "webasto", "type": "bool",
+                "value": command == "HeaterOn"}
+    if command == "AutolaunchExtend":
+        if state is None or now is None or not extension_allowed(state, "zont", now):
+            raise ValueError("No active remote start timer")
+        return {"device_id": int(device_id), "portname": "auto-ignition", "type": "auto-ignition",
+                "value": {"state": "delay", "time": int(state["remote_until"]) - int(now) + 600}}
+    if command not in ("AutolaunchOn", "AutolaunchOff"):
+        raise ValueError("Unsupported ZONT command")
     return {"device_id": int(device_id), "portname": "auto-ignition",
             "type": "auto-ignition", "value": {"state": "engine" if command == "AutolaunchOn" else "disabled"}}

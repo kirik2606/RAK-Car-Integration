@@ -13,7 +13,8 @@ def provider_supports_field(coordinator, device_id, path):
 
 def provider_supports_command(coordinator, device_id, command):
     check = getattr(coordinator.client, "supports_command", None)
-    return True if check is None else check(device_id, command)
+    # Legacy Tecel client has no capability-discovery adapter for new commands.
+    return command in {"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"} if check is None else check(device_id, command)
 
 
 @callback

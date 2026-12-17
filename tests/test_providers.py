@@ -96,6 +96,27 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(model.starline_activity_fresh({"ts_activity": 1000}, 1800))
         self.assertFalse(model.starline_activity_fresh({}, 1100))
 
+    def test_additional_controls_are_explicit_and_no_stop_is_guessed(self):
+        raw = {"functions": ["state"], "car_state": {"r_start": False},
+               "controls": [{"type": k} for k in ("ign_start", "disarm_trunk", "poke", "webasto")]}
+        commands = model.starline_command_payloads(raw, True)
+        self.assertEqual(commands["AutolaunchExtend"], {"type": "ign_start", "ign_start": 1})
+        self.assertEqual(commands["TrunkOpen"], {"type": "disarm_trunk", "disarm_trunk": 1})
+        self.assertEqual(commands["SearchOn"], {"type": "poke", "poke": 1})
+        self.assertEqual(commands["HeaterOff"], {"type": "webasto", "webasto": 0})
+        self.assertNotIn("SearchOff", commands)
+        self.assertFalse(model.extension_allowed({"remote_start": False}, "starline", 1000))
+        self.assertTrue(model.extension_allowed({"remote_start": True}, "starline", 1000))
+        self.assertFalse(model.extension_allowed({"remote_start": True, "engine_running": False}, "pandora", 1000))
+        self.assertEqual(model.zont_command("42", "HeaterOff")["value"], False)
+        state = {"remote_start": True, "engine_running": True, "remote_until": 1250}
+        self.assertEqual(model.zont_command("42", "AutolaunchExtend", state=state, now=1000)["value"],
+                         {"state": "delay", "time": 850})
+        with self.assertRaises(ValueError):
+            model.zont_command("42", "AutolaunchExtend", state=state, now=1300)
+        with self.assertRaises(ValueError):
+            model.zont_command("42", "SearchOff")
+
     def test_pandora_bitfield_unknown_not_off(self):
         flags = SimpleNamespace(LOCKED=1, ALARM=2, ENGINE_RUNNING=4, IGNITION=8,
                                 DOOR_DRIVER_OPEN=16, DOOR_PASSENGER_OPEN=32,
