@@ -815,6 +815,21 @@ class ZontClient(ExternalClient):
         return False
 
 
+def pandora_v5_frame(frame):
+    """Adapt observed v5 wire fields to the community library state model."""
+    if not isinstance(frame, dict):
+        return None
+    data = frame.get("data")
+    if frame.get("type") not in ("state", "initial-state") or not isinstance(data, dict):
+        return frame
+    data = dict(data)
+    if "state_utc" not in data and type(data.get("state")) is int and 0 < data["state"] < 4102444800:
+        data["state_utc"] = data["state"]
+    if type(data.get("online_mode")) is int:
+        data["online_mode"] = int(data["online_mode"] > 0)
+    return {**frame, "data": data}
+
+
 class PandoraClient(ExternalClient):
     """Existing Pandora Connect community API library, cloud WebSocket updates."""
 
@@ -859,6 +874,30 @@ class PandoraClient(ExternalClient):
                 return "stale"
         return reason
 
+    async def _alive(self):
+        # Account-level session activation, not proof of vehicle wake.
+        now = monotonic()
+        if now < getattr(self, "_alive_next", 0):
+            return
+        self._alive_next = now + 60
+        await self.account.async_check_access_token()
+
+    async def _alive_loop(self):
+        while self._running:
+            await self._alive_event.wait()
+            self._alive_event.clear()
+            if monotonic() < getattr(self, "_alive_next", 0):
+                continue
+            try:
+                async with self._io_lock:
+                    await self._alive()
+            except (InvalidCredentials, TokenRejected, AccessDenied):
+                self._running = False
+                return
+            except Exception:
+                # The socket owns reconnection. Do not retry Alive in a tight loop.
+                _LOGGER.debug("Pandora Alive unavailable")
+
     async def _wake_offline(self):
         # Only known alarm devices with an explicit offline state. Never wake on
         # periodic polling, setup validation or an unknown telemetry value.
@@ -892,12 +931,39 @@ class PandoraClient(ExternalClient):
         from pandora_cas.account import PandoraOnlineAccount
         from pandora_cas.errors import AuthenticationError
 
+        owner = self
+        class PandoraV5Account(PandoraOnlineAccount):
+            async def _iterate_websockets(self, effective_read_timeout=None):
+                # Reuse the library's message dispatch and device state merge, not its v4 URL.
+                from urllib.parse import urlencode
+                from .http_transport import require_cooldown_complete
+                require_cooldown_complete()
+                url = self.BASE_URL + "/api/v5/updates/ws?" + urlencode({"access_token": self.access_token})
+                socket = await owner.http.connect(url.replace("https://", "wss://", 1), self.BASE_URL)
+                try:
+                    while owner._running:
+                        async with asyncio.timeout(effective_read_timeout or 180):
+                            text = await socket.recv()
+                        if not isinstance(text, str):
+                            continue
+                        try:
+                            import json
+                            frame = pandora_v5_frame(json.loads(text))
+                        except (ValueError, RecursionError):
+                            continue
+                        if frame is not None:
+                            if frame.get("type") in ("state", "initial-state"):
+                                owner._alive_event.set()
+                            yield frame
+                finally:
+                    await socket.close()
+
         # The upstream library logs raw requests, tokens and positions. Pass
         # a private disabled logger rather than modifying global log levels.
         logger = logging.Logger("rak_car.private_pandora")
         logger.disabled = True
         logger.propagate = False
-        self.account = PandoraOnlineAccount(
+        self.account = PandoraV5Account(
             session=self.session, username=self.data["email"],
             password=self.data["password"], access_token=self.data.get("access_token"),
             logger=logger,
@@ -998,6 +1064,8 @@ class PandoraClient(ExternalClient):
         from pandora_cas.errors import AuthenticationError
 
         self._running = True
+        self._alive_event = asyncio.Event()
+        alive_task = asyncio.create_task(self._alive_loop())
         refresh_task = asyncio.create_task(self._guard_refresh_loop())
         try:
             self.publish(self.initial_records)
@@ -1007,7 +1075,7 @@ class PandoraClient(ExternalClient):
             while self._running:
                 try:
                     async with self._io_lock:
-                        await self._wake_offline()
+                        await self._alive()
                     await self.account.async_listen_for_updates(
                         state_callback=self._state_changed, point_callback=self._point_changed,
                         reconnect_on_device_online=True, auto_reauth=False, auto_restart=False,
@@ -1047,7 +1115,8 @@ class PandoraClient(ExternalClient):
         finally:
             self._running = False
             refresh_task.cancel()
-            await asyncio.gather(refresh_task, return_exceptions=True)
+            alive_task.cancel()
+            await asyncio.gather(refresh_task, alive_task, return_exceptions=True)
             self._guard_refresh_pending.clear()
             self._lost()
 
@@ -1065,11 +1134,14 @@ class PandoraClient(ExternalClient):
         # transport because upstream conflates HTTP 400..403 and can obscure 429.
         result, _ = await self.http.request(
             "POST", self.account.BASE_URL + "/api/devices/command",
-            params={"access_token": self.account.access_token},
-            data={"id": source.device_id, "command": int(mapping[command])},
+            data={"access_token": self.account.access_token, "id": source.device_id, "command": int(mapping[command])},
         )
         actions = result.get("action_result")
-        return isinstance(actions, dict) and actions.get(str(source.device_id)) == "sent"
+        if result.get("error_text"):
+            return False
+        if isinstance(actions, dict):
+            return actions.get(str(source.device_id)) == "sent"
+        return result.get("status") == "success"
 
 
 def make_external_client(hass, data, *args, **kwargs):

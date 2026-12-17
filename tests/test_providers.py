@@ -422,15 +422,15 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await client._send(device, "GuardOn"))
             self.assertFalse(await client._send(device, "GuardOff"))
         self.assertEqual(len(client.http.calls), 2)
-        self.assertEqual(client.http.calls[0][2]["data"], {"id": 12, "command": 1})
-        self.assertEqual(client.http.calls[1][2]["data"], {"id": 12, "command": 2})
+        self.assertEqual(client.http.calls[0][2]["data"], {"access_token": "synthetic", "id": 12, "command": 1})
+        self.assertEqual(client.http.calls[1][2]["data"], {"access_token": "synthetic", "id": 12, "command": 2})
         for action, code in (("AutolaunchExtend", 4), ("TrunkOpen", 35),
                              ("SearchOn", 23), ("HeaterOn", 21), ("HeaterOff", 22)):
             client.http = FakeHTTP([{"action_result": {"12": "sent"}}])
             with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.enums": enums}):
                 self.assertTrue(await client._send(device, action))
             self.assertEqual(len(client.http.calls), 1)
-            self.assertEqual(client.http.calls[0][2]["data"], {"id": 12, "command": code})
+            self.assertEqual(client.http.calls[0][2]["data"], {"access_token": "synthetic", "id": 12, "command": code})
 
     async def test_polling_providers_guard_read_uses_cloud_only(self):
         cases = [
@@ -490,6 +490,14 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         wake.assert_awaited_once_with(12)
         self.assertEqual(client.records["offline"][1]["connection_state"], "Disconnected")
 
+    def test_pandora_v5_state_wire_format(self):
+        frame = {"type": "state", "data": {"dev_id": 12, "state": 1700000000, "online_mode": 2}}
+        adapted = clients.pandora_v5_frame(frame)
+        self.assertEqual(adapted["data"]["state_utc"], 1700000000)
+        self.assertEqual(adapted["data"]["online_mode"], 1)
+        self.assertNotIn("state_utc", frame["data"])
+        self.assertEqual(clients.pandora_v5_frame({"type": "command", "data": {"result": 0}})["type"], "command")
+
     async def test_pandora_stream_reconnects_when_vehicle_returns_online(self):
         errors = types.ModuleType("pandora_cas.errors")
         errors.AuthenticationError = type("AuthenticationError", (Exception,), {})
@@ -503,7 +511,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             captured.update(kwargs)
             raise asyncio.CancelledError
 
-        client.account = SimpleNamespace(async_listen_for_updates=listen)
+        client.account = SimpleNamespace(async_listen_for_updates=listen, async_check_access_token=AsyncMock())
         with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}):
             with self.assertRaises(asyncio.CancelledError):
                 await client.run()
