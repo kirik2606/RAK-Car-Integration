@@ -703,6 +703,14 @@ class StarlineClient(ExternalClient):
 class ZontClient(ExternalClient):
     """Documented ZONT v1 vehicle states with v3 catalog and online status."""
 
+    def command_availability_reason(self, device_id, command):
+        reason = super().command_availability_reason(device_id, command)
+        if reason == "available" and command == "AutolaunchCombined":
+            state = self.device_states.get(device_id, {})
+            if state.get("zont_autostart_idle") is not True or state.get("zont_combined_supported") is not True:
+                return "combined_unavailable"
+        return reason
+
     async def _authenticate(self):
         self.data["_account"] = self.data["email"].strip().casefold()
 
@@ -751,7 +759,13 @@ class ZontClient(ExternalClient):
                 commands.update(("GuardOn", "GuardOff"))
             autostart = io.get("auto-ignition")
             if isinstance(autostart, dict) and autostart.get("available") is True:
-                commands.update(("AutolaunchOn", "AutolaunchOff", "AutolaunchExtend"))
+                commands.update(("AutolaunchOn", "AutolaunchOff"))
+                if state.get("zont_firmware_build", -1) >= 236:
+                    commands.add("AutolaunchExtend")
+                if state.get("zont_combined_supported") is True:
+                    commands.add("AutolaunchCombined")
+            if type(io.get("siren")) is bool:
+                commands.update(("SirenOn", "SirenOff"))
             if state.get("zont_heater_port") in ("webasto", "auto-ignition"):
                 commands.update(("HeaterOn", "HeaterOff"))
             key, record = self.record(raw_id, raw.get("name") or current.get("name"), model,
@@ -801,10 +815,10 @@ class ZontClient(ExternalClient):
             else:
                 values = zont_state(raw, None)
                 self._apply_command_read(key, values, {"engine_running", "remote_start", "ignition_switch",
-                    "trunk", "hood", "zont_heater_session"}, before, targets[key])
+                    "trunk", "hood", "zont_heater_session", "siren", "zont_autostart_idle"}, before, targets[key])
 
     async def _send(self, source, command):
-        if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff"):
+        if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff", "AutolaunchCombined", "SirenOn", "SirenOff"):
             state = self.device_states.get(self.device_key(source), {})
             payload = zont_command(source, command, state=state, now=time())
         else:

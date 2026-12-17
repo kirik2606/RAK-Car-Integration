@@ -9,7 +9,7 @@ PROVIDERS = {"prizrak": "Призрак (TEC)", "pandora": "Pandora / PanDECT",
              "starline": "StarLine", "zont": "ZONT"}
 COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff",
                       "AutolaunchExtend", "TrunkOpen", "SearchOn", "SearchOff",
-                      "HeaterOn", "HeaterOff"})
+                      "HeaterOn", "HeaterOff", "SirenOn", "SirenOff", "AutolaunchCombined"})
 
 
 def num(value):
@@ -168,6 +168,11 @@ def pandora_state(device, flags):
     return out
 
 
+def zont_firmware(device):
+    version = device.get("firmware_version")
+    return version[1] if isinstance(version, list) and len(version) >= 2 and type(version[1]) is int and version[1] >= 0 else None
+
+
 def zont_state(device, online):
     out = {}
     io = device.get("io") or {}
@@ -182,7 +187,15 @@ def zont_state(device, online):
             out[key] = io[source]
     put(out, "ignition_switch", boolean(io.get("ignition-state"), "EngineOn", "EngineOff"))
     auto = io.get("auto-ignition")
+    firmware = zont_firmware(device)
+    if firmware is not None:
+        out["zont_firmware_build"] = firmware
     if isinstance(auto, dict) and auto.get("available") is True:
+        config = auto.get("configuration")
+        if isinstance(config, dict) and config.get("engine") is True and config.get("webasto") is True and firmware is not None and firmware >= 241:
+            out["zont_combined_supported"] = True
+        if isinstance(auto.get("state"), str) and type(out.get("engine_running")) is bool:
+            out["zont_autostart_idle"] = auto["state"] == "disabled" and out["engine_running"] is False
         mode = auto.get("current_mode")
         if isinstance(mode, dict) and type(mode.get("engine")) is bool and isinstance(auto.get("state"), str):
             out["remote_start"] = auto["state"] == "enabled" and mode["engine"]
@@ -266,7 +279,7 @@ def extension_allowed(state, provider, now):
         return False
     if provider == "zont":
         until = num(state.get("remote_until"))
-        return until is not None and 0 < until - int(now) <= 3000
+        return state.get("zont_firmware_build", -1) >= 236 and until is not None and 0 < until - int(now) < 300
     return True
 
 
@@ -285,6 +298,14 @@ def zont_command(device_id, command, *, state=None, now=None):
     if command in ("GuardOn", "GuardOff"):
         return {"device_id": int(device_id), "portname": "guard-state",
                 "type": "string", "value": "enabled" if command == "GuardOn" else "disabled"}
+    if command in ("SirenOn", "SirenOff"):
+        if state is None or type(state.get("siren")) is not bool:
+            raise ValueError("Siren capability unavailable")
+        return {"device_id": int(device_id), "portname": "siren", "type": "bool", "value": command == "SirenOn"}
+    if command == "AutolaunchCombined":
+        if state is None or state.get("zont_combined_supported") is not True or state.get("zont_autostart_idle") is not True:
+            raise ValueError("Combined start unavailable")
+        return {"device_id": int(device_id), "portname": "auto-ignition", "type": "auto-ignition", "value": {"state": "enabled"}}
     if command in ("HeaterOn", "HeaterOff"):
         if state is None or not zont_heater_allowed(state, command):
             raise ValueError("Heater-only action unavailable")
@@ -297,7 +318,7 @@ def zont_command(device_id, command, *, state=None, now=None):
         if state is None or now is None or not extension_allowed(state, "zont", now):
             raise ValueError("No active remote start timer")
         return {"device_id": int(device_id), "portname": "auto-ignition", "type": "auto-ignition",
-                "value": {"state": "delay", "time": int(state["remote_until"]) - int(now) + 600}}
+                "value": {"state": "delay", "time": 300}}
     if command not in ("AutolaunchOn", "AutolaunchOff"):
         raise ValueError("Unsupported ZONT command")
     return {"device_id": int(device_id), "portname": "auto-ignition",

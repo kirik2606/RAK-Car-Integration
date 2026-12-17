@@ -179,13 +179,30 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(model.extension_allowed({"remote_start": True, "engine_running": False}, "pandora", 1000))
         legacy = model.zont_state({"io": {"webasto": True}}, True)
         self.assertEqual(model.zont_command("42", "HeaterOff", state=legacy)["value"], False)
-        state = {"remote_start": True, "engine_running": True, "remote_until": 1250}
+        state = {"remote_start": True, "engine_running": True, "remote_until": 1250, "zont_firmware_build": 236}
         self.assertEqual(model.zont_command("42", "AutolaunchExtend", state=state, now=1000)["value"],
-                         {"state": "delay", "time": 850})
+                         {"state": "delay", "time": 300})
         with self.assertRaises(ValueError):
             model.zont_command("42", "AutolaunchExtend", state=state, now=1300)
         with self.assertRaises(ValueError):
             model.zont_command("42", "SearchOff")
+
+    def test_zont_original_firmware_and_extra_controls(self):
+        raw = {"firmware_version": [1, 241], "io": {"siren": False, "engine-state": False,
+               "auto-ignition": {"available": True, "state": "disabled",
+               "configuration": {"engine": True, "webasto": True}}}}
+        state = model.zont_state(raw, True)
+        self.assertTrue(state["zont_combined_supported"])
+        self.assertEqual(model.zont_command("42", "AutolaunchCombined", state=state)["value"], {"state": "enabled"})
+        self.assertEqual(model.zont_command("42", "SirenOn", state=state)["value"], True)
+        self.assertEqual(model.zont_command("42", "SirenOff", state=state)["value"], False)
+        with self.assertRaises(ValueError):
+            model.zont_command("42", "SirenOn", state={})
+        for firmware in (235, None):
+            self.assertFalse(model.extension_allowed({"remote_start": True, "engine_running": True,
+                             "remote_until": 1250, **({"zont_firmware_build": firmware} if firmware is not None else {})}, "zont", 1000))
+        self.assertFalse(model.extension_allowed({"remote_start": True, "engine_running": True,
+                         "remote_until": 1400, "zont_firmware_build": 236}, "zont", 1000))
 
     def test_pandora_bitfield_unknown_not_off(self):
         flags = SimpleNamespace(LOCKED=1, ALARM=2, ENGINE_RUNNING=4, IGNITION=8,
