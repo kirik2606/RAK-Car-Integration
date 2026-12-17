@@ -195,8 +195,23 @@ class ExternalClient:
         if not self.command_available(device_id, command):
             return False
         if command == "AutolaunchExtend":
-            return extension_allowed(self.device_states.get(device_id, {}), self.provider, time())
+            return self._extension_ready(device_id, self.device_states.get(device_id, {}))
         return True
+
+    def _extension_ready(self, device_id, state):
+        if not extension_allowed(state, self.provider, time()):
+            return False
+        # A recent unrelated telemetry update must not refresh old engine evidence.
+        fields = ["remote_start"]
+        if self.provider in ("pandora", "zont"):
+            fields.append("engine_running")
+        if self.provider == "zont":
+            fields.append("remote_until")
+        observations = self.field_observed_monotonic.get(device_id, {})
+        now = monotonic()
+        return all(field in observations and
+                   0 <= now - observations[field] <= self.max_observation_age
+                   for field in fields)
 
     async def send_command(self, device_id, command, timeout=9.0):
         if command not in COMMANDS or not self.command_available(device_id, command):
@@ -216,7 +231,7 @@ class ExternalClient:
                     return False
                 # Entity stays available independent of engine state; prevent a reused START
                 # command from knowingly starting a stopped engine under the extension label.
-                if command == "AutolaunchExtend" and not extension_allowed(record[1], self.provider, time()):
+                if command == "AutolaunchExtend" and not self._extension_ready(device_id, record[1]):
                     return False
                 self.command_attempts += 1
                 dispatched = True
@@ -763,7 +778,7 @@ class PandoraClient(ExternalClient):
         # normalized values are observed here, never refresh all cached fields.
         self._ready = True
         # A bit-state observation also observes the derived central lock.
-        fresh = {"guard", "central_lock"} if changes and "bit_state" in changes else set()
+        fresh = {"guard", "central_lock", "remote_start", "engine_running"} if changes and "bit_state" in changes else set()
         self._publish_one(key, record, fresh=fresh)
         if "guard" in fresh:
             self._guard_refresh_event.set()
