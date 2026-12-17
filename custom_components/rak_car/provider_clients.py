@@ -188,6 +188,16 @@ class ExternalClient:
     def command_available(self, device_id, command):
         return self.command_availability_reason(device_id, command) == "available"
 
+    def additional_command_ready(self, device_id, command):
+        """Read-only readiness for a bound gateway's explicit action catalog."""
+        if command not in {"AutolaunchExtend", "TrunkOpen", "SearchOn", "SearchOff", "HeaterOn", "HeaterOff"}:
+            return False
+        if not self.command_available(device_id, command):
+            return False
+        if command == "AutolaunchExtend":
+            return extension_allowed(self.device_states.get(device_id, {}), self.provider, time())
+        return True
+
     async def send_command(self, device_id, command, timeout=9.0):
         if command not in COMMANDS or not self.command_available(device_id, command):
             return False
