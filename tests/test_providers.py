@@ -512,6 +512,23 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(captured["auto_restart"], False)
         self.assertEqual(captured["effective_read_timeout"], 180.0)
 
+    async def test_engine_and_additional_refresh_targets(self):
+        for provider, cls in (("starline", clients.StarlineClient), ("zont", clients.ZontClient), ("pandora", clients.PandoraClient)):
+            client = cls(None, {"provider": provider, "_account": "owner"}, lambda *_: None)
+            client._schedule_guard_refresh(12, "AutolaunchOn")
+            key = client.device_key(12)
+            pending = client._guard_refresh_pending[key]
+            field = "remote_start" if provider == "starline" else "engine_running"
+            self.assertEqual(pending["field"], field)
+            client.device_states[key] = {field: True}
+            client.field_observed_monotonic[key] = {field: pending["sent"] + 1}
+            self.assertTrue(client._guard_confirmed(key, pending))
+            client._schedule_guard_refresh(12, "HeaterOn")
+            pending = client._guard_refresh_pending[key]
+            self.assertFalse(client._guard_confirmed(key, pending))
+            pending["attempts"] = 1
+            self.assertTrue(client._guard_confirmed(key, pending))
+
     async def test_pandora_guard_read_window_and_early_confirmation(self):
         errors = types.ModuleType("pandora_cas.errors")
         errors.AuthenticationError = type("AuthenticationError", (Exception,), {})

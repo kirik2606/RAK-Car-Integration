@@ -244,7 +244,7 @@ class ExternalClient:
                 sent_at = monotonic()
                 async with asyncio.timeout(timeout):
                     accepted = await self._send(record[3], command)
-                if command in ("GuardOn", "GuardOff") and self._running:
+                if self._running:
                     self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
                 if accepted:
                     self.command_acknowledged += 1
@@ -268,11 +268,11 @@ class ExternalClient:
                 self._provider_not_before = max(self._provider_not_before, monotonic() + exc.retry_after)
                 self._guard_refresh_not_before = max(self._guard_refresh_not_before, self._provider_not_before)
                 self._guard_refresh_pending.clear()
-            elif dispatched and self._running and command in ("GuardOn", "GuardOff"):
+            elif dispatched and self._running:
                 self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
         except (TimeoutError, aiohttp.ClientError, OSError):
             self.command_unknown += 1
-            if dispatched and self._running and command in ("GuardOn", "GuardOff"):
+            if dispatched and self._running:
                 self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
         except Exception:
             self.command_unknown += 1
@@ -297,17 +297,21 @@ class ExternalClient:
 
     def _schedule_guard_refresh(self, source_id, command, *, sent_at=None):
         now = monotonic() if sent_at is None else sent_at
-        expected = "SafeGuardOn" if command == "GuardOn" else "SafeGuardOff"
+        field, expected = ("guard", "SafeGuardOn" if command == "GuardOn" else "SafeGuardOff") if command in ("GuardOn", "GuardOff") else (
+            ("remote_start" if self.provider == "starline" else "engine_running", command == "AutolaunchOn")
+            if command in ("AutolaunchOn", "AutolaunchOff") else (None, None))
         self._guard_refresh_pending[self.device_key(source_id)] = {
-            "expected": expected, "sent": now, "deadline": now + self.guard_refresh_window,
+            "field": field, "expected": expected, "sent": now, "deadline": max(now, monotonic()) + self.guard_refresh_window,
             "next": now + self.guard_refresh_delay, "attempts": 0,
         }
         self._guard_refresh_event.set()
 
     def _guard_confirmed(self, key, pending):
-        return (self.device_states.get(key, {}).get("guard") == pending["expected"]
-                and self.field_observed_monotonic.get(key, {}).get("guard", -1)
-                >= pending["sent"])
+        field = pending.get("field", "guard")
+        if field is None:
+            return pending["attempts"] > 0
+        return (self.device_states.get(key, {}).get(field) == pending["expected"]
+                and self.field_observed_monotonic.get(key, {}).get(field, -1) >= pending["sent"])
 
     async def _guard_refresh_loop(self):
         """Read cloud state within 20s; never replay a vehicle command.
@@ -353,8 +357,8 @@ class ExternalClient:
                                    and not (p["attempts"] and self._guard_confirmed(key, p))}
                         if not targets:
                             continue
-                        before = {key: self.field_observed_monotonic.get(key, {}).get("guard")
-                                  for key in targets}
+                        before = {key: self.field_observed_monotonic.get(key, {}).get(p.get("field", "guard"))
+                                  for key, p in targets.items()}
                         self._guard_refresh_not_before = now + self.guard_refresh_min_interval
                         for pending in targets.values():
                             pending["attempts"] += 1
@@ -411,6 +415,16 @@ class ExternalClient:
         if snapshot.get("central_lock_source") == "derived_from_guard":
             fresh.add("central_lock")
         self._publish_one(key, (info, snapshot, commands, source), fresh=fresh)
+
+    def _apply_command_read(self, key, values, fields, before, pending):
+        field = pending.get("field")
+        if key not in self.records or (field is not None and
+                self.field_observed_monotonic.get(key, {}).get(field) != before[key]):
+            return
+        info, old, commands, source = self.records[key]
+        fresh = {name for name in fields if name in values}
+        if fresh:
+            self._publish_one(key, (info, {**old, **{name: values[name] for name in fresh}}, commands, source), fresh=fresh)
 
     async def _read_guard_state(self, targets, before):
         """Provider-specific account-wide read; no physical update request."""
@@ -619,8 +633,19 @@ class StarlineClient(ExternalClient):
             if not starline_activity_fresh(raw, time()):
                 continue
             arm = (raw.get("car_state") or {}).get("arm")
-            if type(arm) is bool:
-                self._apply_guard_read(key, "SafeGuardOn" if arm else "SafeGuardOff", before)
+            if targets[key].get("field", "guard") == "guard":
+                if type(arm) is bool:
+                    self._apply_guard_read(key, "SafeGuardOn" if arm else "SafeGuardOff", before)
+            else:
+                car = raw.get("car_state") or {}
+                remote = car.get("r_start", car.get("ign"))
+                values = {}
+                if type(remote) is bool:
+                    values["remote_start"] = remote
+                for field in ("trunk", "hood"):
+                    if type(car.get(field)) is bool:
+                        values[field] = "Open" if car[field] else "Close"
+                self._apply_command_read(key, values, set(values), before, targets[key])
 
     def _lost(self):
         self._obd.clear()
@@ -770,8 +795,13 @@ class ZontClient(ExternalClient):
             if key not in targets or monotonic() >= targets[key]["deadline"]:
                 continue
             guard = (raw.get("io") or {}).get("guard-state")
-            if guard in ("enabled", "disabled"):
-                self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
+            if targets[key].get("field", "guard") == "guard":
+                if guard in ("enabled", "disabled"):
+                    self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
+            else:
+                values = zont_state(raw, None)
+                self._apply_command_read(key, values, {"engine_running", "remote_start", "ignition_switch",
+                    "trunk", "hood", "zont_heater_session"}, before, targets[key])
 
     async def _send(self, source, command):
         if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff"):
@@ -931,8 +961,10 @@ class PandoraClient(ExternalClient):
         self._ready = True
         # A bit-state observation also observes the derived central lock.
         fresh = {"guard", "central_lock", "remote_start", "engine_running"} if changes and "bit_state" in changes else set()
+        if changes and "engine_rpm" in changes:
+            fresh.add("rpm")
         self._publish_one(key, record, fresh=fresh)
-        if "guard" in fresh:
+        if "guard" in fresh or "rpm" in fresh:
             self._guard_refresh_event.set()
         catalog = [entry[0] for entry in self.records.values()]
         if catalog != self.devices:
@@ -954,9 +986,9 @@ class PandoraClient(ExternalClient):
             key = self.device_key(device_id)
             pending = targets.get(key)
             if (pending is None or self._guard_refresh_pending.get(key) is not pending
-                    or monotonic() >= pending["deadline"] or "bit_state" not in changes):
+                    or monotonic() >= pending["deadline"] or not ({"bit_state", "engine_rpm"} & set(changes))):
                 continue
-            if self.field_observed_monotonic.get(key, {}).get("guard") != before[key]:
+            if self.field_observed_monotonic.get(key, {}).get(pending.get("field", "guard")) != before[key]:
                 continue  # prefer a newer WS observation
             device = self.account.devices.get(device_id)
             if device is not None:
