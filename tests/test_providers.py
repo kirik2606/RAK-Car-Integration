@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch, AsyncMock
 from types import SimpleNamespace
 from time import monotonic, time
+from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parents[1] / "custom_components" / "rak_car"
 pkg = types.ModuleType("test_rak_providers")
@@ -112,7 +113,10 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(model.starline_activity_fresh({"ts_activity": 1000}, 1800))
         self.assertFalse(model.starline_activity_fresh({}, 1100))
 
-    async def test_starline_refresh_reads_and_caches_supported_controls_library(self):
+    def test_starline_refresh_reads_and_caches_supported_controls_library(self):
+        asyncio.run(self._starline_refresh_reads_and_caches_supported_controls_library())
+
+    async def _starline_refresh_reads_and_caches_supported_controls_library(self):
         class FakeStarlineDevice:
             def update(self, raw):
                 self.name = raw.get("alias", "Synthetic")

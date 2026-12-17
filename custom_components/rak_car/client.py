@@ -698,6 +698,7 @@ class RakCarClient:
 
     async def _disconnect(self):
         task, self._command_refresh_task = self._command_refresh_task, None
+        self._command_refresh_targets.clear()
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

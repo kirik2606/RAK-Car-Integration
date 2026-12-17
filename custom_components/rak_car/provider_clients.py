@@ -41,7 +41,7 @@ class ExternalClient:
 
     interval = 300
     max_observation_age = 660
-    guard_refresh_delay = 5
+    guard_refresh_delay = 1
     guard_refresh_min_interval = 5
     guard_refresh_window = 20
     guard_refresh_attempts = 3
@@ -317,7 +317,7 @@ class ExternalClient:
     async def _guard_refresh_loop(self):
         """Read cloud state within 20s; never replay a vehicle command.
 
-        One account-wide request at a time, nominally at +5/+10/+15s.
+        One account-wide request at a time, nominally at +1/+6/+11s.
         Always attempt the first read even if WS has already confirmed the
         transition. Stop after a fresh matching observation, 3 reads, the
         absolute deadline, disconnect or provider access/rate-limit refusal.
