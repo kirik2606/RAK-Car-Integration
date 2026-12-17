@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1-rc.14
+
+- StarLine: asynchronous command POST and bounded GET polling by validated device, type, value and command ID. Never resend on timeout or adopt another running command. Pandora push and wakeup retained.
+
 ## 2.0.1-rc.13
 
 - StarLine: catalog availability follows owned device state capability, not configured controls flag; parse object and list formats. Pandora: preserve upstream per-field sample timestamps and reject stale/unknown state for commands. Existing RC12 wakeup preserved.

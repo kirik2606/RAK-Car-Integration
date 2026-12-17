@@ -10,6 +10,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 import logging
+import re
 from random import uniform
 from time import monotonic, time
 
@@ -627,6 +628,22 @@ class StarlineClient(ExternalClient):
         self._star_activity.clear()
         super()._lost()
 
+    async def send_command(self, device_id, command, timeout=20.0):
+        return await super().send_command(device_id, command, timeout=timeout)
+
+    @staticmethod
+    def _async_command_id(response, source, payload, expected=None):
+        command_id = response.get("cmd_id")
+        if (str(response.get("device_id")) != str(source)
+                or response.get("type") != payload["type"]
+                or type(response.get("value")) not in (int, float)
+                or response.get("value") != payload["value"]
+                or not isinstance(command_id, str)
+                or re.fullmatch(r"[A-Za-z0-9]{32}", command_id) is None
+                or expected is not None and command_id != expected):
+            raise CloudError("StarLine command identity mismatch")
+        return command_id
+
     async def _send(self, source, command):
         payload = self._star_controls.get(source, {}).get(command)
         if payload is None or not starline_activity_fresh(self._star_activity.get(source, {}), time()):
@@ -634,8 +651,28 @@ class StarlineClient(ExternalClient):
         await self._renew()
         if not starline_activity_fresh(self._star_activity.get(source, {}), time()):
             return False
-        await self._request("POST", "v1/device/" + source + "/set_param", json=payload)
-        return True  # cloud acknowledgement only, not a physical state update
+        payload = {"type": payload["type"], "value": payload[payload["type"]]}
+        path = "v2/device/" + source + "/async"
+        deadline = monotonic() + 15
+        response = await self._request("POST", path, json=payload)
+        command_id = self._async_command_id(response, source, payload)
+        started, server_now = response.get("time_start"), response.get("now")
+        if (type(started) not in (int, float) or type(server_now) not in (int, float)
+                or started <= 0 or server_now <= 0 or abs(server_now - started) > 2):
+            return False  # never adopt a previously running command
+        for attempt in range(4):
+            status = response.get("status")
+            if status == 2:
+                return True  # device execution result, not a fabricated sensor value
+            if (status != 1 or attempt == 3 or monotonic() + 2.5 >= deadline
+                    or monotonic() < self._provider_not_before):
+                return False
+            await asyncio.sleep(2.5)
+            if monotonic() >= deadline:
+                return False
+            response = await self._request("GET", path + "/" + command_id)
+            self._async_command_id(response, source, payload, command_id)
+        return False
 
 
 class ZontClient(ExternalClient):

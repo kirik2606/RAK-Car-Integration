@@ -369,18 +369,43 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 client._star_activity["12"] = {"ts_activity": time()}
             for command in ("GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"):
                 client._request.reset_mock()
+                if provider == "starline":
+                    field = "arm" if command.startswith("Guard") else "ign"
+                    client._request.return_value = {"device_id": "12", "type": field, "value": int(command.endswith("On")), "cmd_id": "A"*32, "status": 2, "time_start": 1000, "now": 1000}
                 accepted = await client._send("12", command)
                 self.assertEqual(client._request.await_count, 1)
                 args, kwargs = client._request.call_args
                 if provider == "starline":
                     field = "arm" if command.startswith("Guard") else "ign"
-                    self.assertEqual(args, ("POST", "v1/device/12/set_param"))
-                    self.assertEqual(kwargs["json"], {"type": field, field: int(command.endswith("On"))})
+                    self.assertEqual(args, ("POST", "v2/device/12/async"))
+                    self.assertEqual(kwargs["json"], {"type": field, "value": int(command.endswith("On"))})
                     self.assertTrue(accepted)
                 else:
                     self.assertEqual(args, ("POST", "set_io_port"))
                     self.assertEqual(kwargs["json"], model.zont_command("12", command))
                     self.assertFalse(accepted)
+
+    async def test_starline_async_poll_identity_and_no_replay(self):
+        client = clients.StarlineClient(None, {"provider": "starline", "_account": "42"}, lambda *_: None)
+        client._renew = AsyncMock()
+        client._star_controls["12"] = {"GuardOn": {"type": "arm", "arm": 1}}
+        client._star_activity["12"] = {"ts_activity": time()}
+        first = {"device_id": "12", "type": "arm", "value": 1, "cmd_id": "A"*32, "status": 1, "time_start": 1000, "now": 1000}
+        client._request = AsyncMock(side_effect=[first, {**first, "status": 2}])
+        with patch.object(clients.asyncio, "sleep", new=AsyncMock()):
+            self.assertTrue(await client._send("12", "GuardOn"))
+        self.assertEqual([call.args for call in client._request.await_args_list],
+                         [("POST", "v2/device/12/async"), ("GET", "v2/device/12/async/" + "A"*32)])
+        client._request = AsyncMock(return_value={**first, "value": 0})
+        with self.assertRaises(clients.CloudError):
+            await client._send("12", "GuardOn")
+        self.assertEqual(client._request.await_count, 1)
+        client._request = AsyncMock(return_value={**first, "status": 4})
+        self.assertFalse(await client._send("12", "GuardOn"))
+        self.assertEqual(client._request.await_count, 1)
+        client._request = AsyncMock(return_value={**first, "time_start": 990})
+        self.assertFalse(await client._send("12", "GuardOn"))
+        self.assertEqual(client._request.await_count, 1)
 
     async def test_pandora_command_sent_is_only_cloud_ack(self):
         package = types.ModuleType("pandora_cas")
