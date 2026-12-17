@@ -244,6 +244,31 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.command_available(key, "GuardOn"))
         self.assertEqual(client.records, {})
 
+    async def test_extension_button_available_but_stale_or_stopped_never_dispatches(self):
+        client = StubClient(None, {"provider": "pandora", "_account": "a"},
+                            lambda *_: None)
+        client._send = AsyncMock(return_value=True)
+        state = {"connection_state": "Connected", "remote_start": True, "engine_running": True}
+        key, record = client.record("12", "Synthetic", "Test", state,
+                                    {"AutolaunchExtend"}, "12")
+        client.publish({key: record})
+        self.assertTrue(client.command_available(key, "AutolaunchExtend"))
+        self.assertTrue(client.additional_command_ready(key, "AutolaunchExtend"))
+        client.field_observed_monotonic[key]["remote_start"] = monotonic() - client.max_observation_age - 1
+        self.assertTrue(client.command_available(key, "AutolaunchExtend"))
+        self.assertFalse(client.additional_command_ready(key, "AutolaunchExtend"))
+        self.assertFalse(await client.send_command(key, "AutolaunchExtend"))
+        _, stopped = client.record("12", "Synthetic", "Test",
+                                   {**state, "remote_start": False, "engine_running": False},
+                                   {"AutolaunchExtend"}, "12")
+        client.publish({key: stopped})
+        self.assertTrue(client.command_available(key, "AutolaunchExtend"))
+        self.assertFalse(await client.send_command(key, "AutolaunchExtend"))
+        client._send.assert_not_awaited()
+        client.publish({key: record})
+        self.assertTrue(await client.send_command(key, "AutolaunchExtend"))
+        client._send.assert_awaited_once_with("12", "AutolaunchExtend")
+
     async def test_partial_observation_not_refreshed(self):
         client = StubClient(None, {"provider": "pandora", "_account": "a"},
                             lambda *_: None)
