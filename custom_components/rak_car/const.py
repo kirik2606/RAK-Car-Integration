@@ -91,6 +91,18 @@ BUTTON_TYPES = {
     "search_off": ("Stop Vehicle Search", "SearchOff", "mdi:car-off"),
     "heater_on": ("Preheater On", "HeaterOn", "mdi:radiator"),
     "heater_off": ("Preheater Off", "HeaterOff", "mdi:radiator-off"),
+    "trunk_close": ("Close Trunk", "TrunkClose", "mdi:car-back"),
+    "heater_extend": ("Extend Heater", "HeaterProlongate", "mdi:timer-plus-outline"),
+    "preheat_on": ("Preheat On", "PreHeatOn", "mdi:radiator"),
+    "preheat_off": ("Preheat Off", "PreHeatOff", "mdi:radiator-off"),
+    "fan_on": ("Fan On", "FanOn", "mdi:fan"),
+    "fan_off": ("Fan Off", "FanOff", "mdi:fan-off"),
+    "video_on": ("Video Recorder On", "VideoRecorderOn", "mdi:video"),
+    "video_off": ("Video Recorder Off", "VideoRecorderOff", "mdi:video-off"),
+    "comfort_on": ("Seasonal Comfort On", "SeasonalComfortOn", "mdi:thermometer"),
+    "comfort_off": ("Seasonal Comfort Off", "SeasonalComfortOff", "mdi:thermometer-off"),
+    "alarm_on": ("Alarm On", "AlarmOn", "mdi:alarm-light"),
+    "alarm_off": ("Alarm Off", "AlarmOff", "mdi:alarm-light-off"),
 }
 
 # Optional read-only SIM2 fields observed in owner diagnostics, not guessed.

@@ -241,6 +241,21 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await self.c._refresh_after_command(self.ws)
         self.assertEqual(self.ws.sent, [])
 
+    async def test_extra_actions_require_explicit_native_capability(self):
+        self.c.devices[0]["possible_commands"] = ["AutolaunchProlongate", "ParkingSearchOn"]
+        self.assertTrue(self.c.supports_command(1, "AutolaunchExtend"))
+        self.assertTrue(self.c.additional_command_ready(1, "SearchOn"))
+        self.assertFalse(self.c.command_available(1, "TrunkClose"))
+        attempt = asyncio.create_task(self.c.send_command(1, "SearchOn"))
+        await asyncio.sleep(0)
+        self.assertEqual(self.ws.sent[-1]["target"], "ParkingSearchOn")
+        self.assertEqual(self.ws.sent[-1]["arguments"], [{"device_id": 1}])
+        await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[-1]["invocationId"]})
+        self.assertTrue(await attempt)
+        self.c.devices[0]["possible_commands"] = {"opaque": {}}
+        self.assertFalse(self.c.command_available(1, "SearchOn"))
+        self.assertTrue(self.c.command_available(1, "GuardOn"))
+
     async def test_completion_with_explicit_error_not_success(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
         self.c.field_observed_at = {1: {"connection_state": datetime.now(timezone.utc)}}

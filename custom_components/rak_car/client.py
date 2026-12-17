@@ -16,7 +16,7 @@ from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenReje
 from .protocol import RecordParser, ProtocolError
 from .state_model import merge_state
 from .schema_evidence import SchemaEvidence
-from .capabilities import COMMANDS, capability_status
+from .capabilities import COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status
 from .command_result import completion_outcome
 from .event_log import EventLog
 
@@ -346,7 +346,22 @@ class RakCarClient:
         permissions = device.get("permissions")
         if isinstance(permissions, dict) and permissions.get("Control") is False:
             return "control_denied"
-        return capability_status(device.get("possible_commands"), command)
+        reason = capability_status(device.get("possible_commands"), command)
+        # New actions require affirmative model/account capability evidence.
+        if command in EXTRA_TARGETS and reason != "allowed":
+            return "extra_capability_unconfirmed"
+        return reason
+
+    def supports_command(self, device_id, command):
+        if command in PRIMARY_COMMANDS:
+            return True
+        device = next((d for d in self.devices if d["device_id"] == device_id), None)
+        return bool(device is not None and command in EXTRA_TARGETS
+                    and capability_status(device.get("possible_commands"), command) == "allowed")
+
+    def additional_command_ready(self, device_id, command):
+        return command in EXTRA_TARGETS and self.command_available(device_id, command)
+
 
     def command_available(self, device_id, command):
         # The original fixed command path delegates authorization to the cloud.
@@ -433,7 +448,7 @@ class RakCarClient:
         result = {}
         self.invocation_counter += 1
         invocation_id = str(self.invocation_counter)
-        request = {"type": 1, "invocationId": invocation_id, "target": command,
+        request = {"type": 1, "invocationId": invocation_id, "target": EXTRA_TARGETS.get(command, command),
                    "arguments": [{"device_id": device_id}]}
         future = asyncio.get_running_loop().create_future()
         self.pending_invocations[invocation_id] = future
