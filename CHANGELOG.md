@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.1 (stable candidate)
+
+- Восстановление потока Pandora при переходе автомобиля из offline в online.
+- Получение полного списка доступных кнопок StarLine через документированный `ctrls_library`; открытие багажника появляется только если команда `disarm_trunk` объявлена устройством.
+- Кэш каталога StarLine на 6 часов; соблюдение ограничений сервиса и fallback к `user_info.controls`.
+
 ## Unreleased · stable 2.0.1 candidate
 
 - Reconnect Pandora's cloud stream when the device transitions from offline to online, so the first fresh vehicle state is observed without requiring a second client restart.
