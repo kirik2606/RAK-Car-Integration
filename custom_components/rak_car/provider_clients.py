@@ -18,7 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
-from .provider_model import COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_state, with_lock_fallback, zont_command, zont_state
+from .provider_model import COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_state, with_lock_fallback, zont_command, zont_heater_allowed, zont_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -194,8 +194,11 @@ class ExternalClient:
             return False
         if not self.command_available(device_id, command):
             return False
+        state = self.device_states.get(device_id, {})
         if command == "AutolaunchExtend":
-            return self._extension_ready(device_id, self.device_states.get(device_id, {}))
+            return self._extension_ready(device_id, state)
+        if self.provider == "zont" and command in ("HeaterOn", "HeaterOff"):
+            return zont_heater_allowed(state, command)
         return True
 
     def _extension_ready(self, device_id, state):
@@ -232,6 +235,8 @@ class ExternalClient:
                 # Entity stays available independent of engine state; prevent a reused START
                 # command from knowingly starting a stopped engine under the extension label.
                 if command == "AutolaunchExtend" and not self._extension_ready(device_id, record[1]):
+                    return False
+                if self.provider == "zont" and command in ("HeaterOn", "HeaterOff") and not zont_heater_allowed(record[1], command):
                     return False
                 self.command_attempts += 1
                 dispatched = True
@@ -644,7 +649,7 @@ class ZontClient(ExternalClient):
             autostart = io.get("auto-ignition")
             if isinstance(autostart, dict) and autostart.get("available") is True:
                 commands.update(("AutolaunchOn", "AutolaunchOff", "AutolaunchExtend"))
-            if type(io.get("webasto")) is bool:
+            if state.get("zont_heater_port") in ("webasto", "auto-ignition"):
                 commands.update(("HeaterOn", "HeaterOff"))
             key, record = self.record(raw_id, raw.get("name") or current.get("name"), model,
                                       state, commands, raw_id)
@@ -691,7 +696,7 @@ class ZontClient(ExternalClient):
                 self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
 
     async def _send(self, source, command):
-        if command == "AutolaunchExtend":
+        if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff"):
             state = self.device_states.get(self.device_key(source), {})
             payload = zont_command(source, command, state=state, now=time())
         else:

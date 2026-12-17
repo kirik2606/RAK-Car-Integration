@@ -189,6 +189,20 @@ def zont_state(device, online):
         until = num(auto.get("until"))
         if until is not None and 0 < until < 4102444800:
             out["remote_until"] = int(until)
+    # ZTC-5xx/7xx use the auto-ignition session; never stop a mixed
+    # engine/heater session through the heater-only control.
+    if isinstance(auto, dict) and auto.get("available") is True:
+        config, mode = auto.get("configuration"), auto.get("current_mode")
+        if isinstance(config, dict) and config.get("webasto") is True:
+            out["zont_heater_port"] = "auto-ignition"
+            if auto.get("state") == "disabled" and out.get("engine_running") is False:
+                out["zont_heater_session"] = "idle"
+            elif (auto.get("state") in ("webasto", "webasto-confirmed")
+                  and isinstance(mode, dict) and mode.get("engine") is False
+                  and mode.get("webasto") is True and out.get("engine_running") is False):
+                out["zont_heater_session"] = "heater_only"
+    elif type(io.get("webasto")) is bool:
+        out["zont_heater_port"] = "webasto"
     # Siren is not necessarily a vehicle alarm; retain a distinct state.
     if type(io.get("siren")) is bool:
         out["siren"] = io["siren"]
@@ -256,6 +270,15 @@ def extension_allowed(state, provider, now):
     return True
 
 
+def zont_heater_allowed(state, command):
+    port = state.get("zont_heater_port")
+    if port == "webasto":
+        return True
+    if port != "auto-ignition" or state.get("engine_running") is not False:
+        return False
+    return state.get("zont_heater_session") == ("idle" if command == "HeaterOn" else "heater_only")
+
+
 def zont_command(device_id, command, *, state=None, now=None):
     if command not in COMMANDS:
         raise ValueError("Unsupported command")
@@ -263,6 +286,11 @@ def zont_command(device_id, command, *, state=None, now=None):
         return {"device_id": int(device_id), "portname": "guard-state",
                 "type": "string", "value": "enabled" if command == "GuardOn" else "disabled"}
     if command in ("HeaterOn", "HeaterOff"):
+        if state is None or not zont_heater_allowed(state, command):
+            raise ValueError("Heater-only action unavailable")
+        if state["zont_heater_port"] == "auto-ignition":
+            return {"device_id": int(device_id), "portname": "auto-ignition", "type": "auto-ignition",
+                    "value": {"state": "webasto" if command == "HeaterOn" else "disabled"}}
         return {"device_id": int(device_id), "portname": "webasto", "type": "bool",
                 "value": command == "HeaterOn"}
     if command == "AutolaunchExtend":

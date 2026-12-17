@@ -96,6 +96,29 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(model.starline_activity_fresh({"ts_activity": 1000}, 1800))
         self.assertFalse(model.starline_activity_fresh({}, 1100))
 
+    def test_zont_heater_only_session_never_stops_engine(self):
+        for state_name, engine, webasto, running, allowed in (
+                ("disabled", False, False, False, "HeaterOn"),
+                ("webasto", False, True, False, "HeaterOff"),
+                ("webasto-confirmed", False, True, False, "HeaterOff"),
+                ("enabled", True, True, True, None),
+                ("webasto", True, True, False, None),
+                ("webasto", False, True, True, None)):
+            state = model.zont_state({"io": {"engine-state": running, "webasto": False,
+                "auto-ignition": {"available": True, "state": state_name,
+                    "configuration": {"engine": True, "webasto": True},
+                    "current_mode": {"engine": engine, "webasto": webasto}}}}, True)
+            self.assertEqual(state["zont_heater_port"], "auto-ignition")
+            for action in ("HeaterOn", "HeaterOff"):
+                self.assertEqual(model.zont_heater_allowed(state, action), action == allowed)
+                if action == allowed:
+                    self.assertEqual(model.zont_command("42", action, state=state),
+                                     {"device_id": 42, "portname": "auto-ignition", "type": "auto-ignition",
+                                      "value": {"state": "webasto" if action == "HeaterOn" else "disabled"}})
+                else:
+                    with self.assertRaises(ValueError):
+                        model.zont_command("42", action, state=state)
+
     def test_additional_controls_are_explicit_and_no_stop_is_guessed(self):
         raw = {"functions": ["state"], "car_state": {"r_start": False},
                "controls": [{"type": k} for k in ("ign_start", "disarm_trunk", "poke", "webasto")]}
@@ -108,7 +131,8 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(model.extension_allowed({"remote_start": False}, "starline", 1000))
         self.assertTrue(model.extension_allowed({"remote_start": True}, "starline", 1000))
         self.assertFalse(model.extension_allowed({"remote_start": True, "engine_running": False}, "pandora", 1000))
-        self.assertEqual(model.zont_command("42", "HeaterOff")["value"], False)
+        legacy = model.zont_state({"io": {"webasto": True}}, True)
+        self.assertEqual(model.zont_command("42", "HeaterOff", state=legacy)["value"], False)
         state = {"remote_start": True, "engine_running": True, "remote_until": 1250}
         self.assertEqual(model.zont_command("42", "AutolaunchExtend", state=state, now=1000)["value"],
                          {"state": "delay", "time": 850})
