@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased · stable 2.0.1 candidate
+
+- Reconnect Pandora's cloud stream when the device transitions from offline to online, so the first fresh vehicle state is observed without requiring a second client restart.
+- Read StarLine's documented `ctrls_library` once per device per six hours; expose only model-supported commands, including trunk security release when advertised. Fall back to the existing `user_info.controls` list if the catalog is unavailable and respect 429/auth failures.
+
 ## 2.0.1-rc.11 — дополнительные действия
 
 - Дополнительные кнопки обнаруживаются по возможностям устройства: продление активного автозапуска, багажник, поиск и подогреватель. Неподтверждённые команды не добавляются; поиск может быть кратким звуковым сигналом. Продление в HA не зависит от состояния доступности кнопки, но отправка блокируется при неактивном или устаревшем автозапуске. ZONT: отдельный режим подогревателя без остановки двигателя. Реальные автомобили не испытывались.

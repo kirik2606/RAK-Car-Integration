@@ -96,6 +96,49 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(model.starline_activity_fresh({"ts_activity": 1000}, 1800))
         self.assertFalse(model.starline_activity_fresh({}, 1100))
 
+    async def test_starline_refresh_reads_and_caches_supported_controls_library(self):
+        class FakeStarlineDevice:
+            def update(self, raw):
+                self.name = raw.get("alias", "Synthetic")
+                self.typename = raw.get("typename", "Synthetic")
+                self.online = raw.get("status") == 1
+                self.car_state = raw.get("car_state") or {}
+                self.position = raw.get("position")
+                self.mileage = raw.get("mileage")
+                self.balance = raw.get("balance") or {}
+                self.gsm_level_percent = raw.get("gsm_lvl")
+                self.fuel = None
+
+            def update_obd(self, _):
+                return
+
+        package = types.ModuleType("starline")
+        package.StarlineDevice = FakeStarlineDevice
+        client = clients.StarlineClient(None, {"provider": "starline", "_account": "42"},
+                                        lambda *_: None)
+        client._renew = AsyncMock()
+        raw = {"device_id": 12, "alias": "Synthetic", "typename": "Test",
+               "status": 1, "ts_activity": time(), "functions": ["state", "controls"],
+               "car_state": {"arm": False, "r_start": False}}
+        user_info = {"devices": [raw], "shared_devices": []}
+        library = {"code": 200, "controls": {
+            "arm": {"title": "Guard"}, "ign_start": {"title": "Start"},
+            "ign_stop": {"title": "Stop"}, "disarm_trunk": {"title": "Trunk"},
+            "poke": {"title": "Search"}}}
+        client._request = AsyncMock(side_effect=[user_info, library, user_info])
+        with patch.dict(sys.modules, {"starline": package}):
+            await client.refresh()
+            self.assertIn("TrunkOpen", client._star_controls["12"])
+            self.assertIn("SearchOn", client._star_controls["12"])
+            self.assertEqual(client._request.await_args_list[1].args,
+                             ("GET", "device/12/ctrls_library"))
+            await client.refresh()
+
+        # The model catalog is cached for six hours, not re-requested on
+        # every five-minute telemetry poll.
+        self.assertEqual(client._request.await_count, 3)
+        self.assertIn("TrunkOpen", client._star_controls["12"])
+
     def test_zont_heater_only_session_never_stops_engine(self):
         for state_name, engine, webasto, running, allowed in (
                 ("disabled", False, False, False, "HeaterOn"),
@@ -384,6 +427,28 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.field_observed_at[key]["inside_temp"], temp)
             self.assertEqual(client._request.await_count, 1)
             self.assertEqual(client._request.call_args.args, (method, path))
+
+    async def test_pandora_stream_reconnects_when_vehicle_returns_online(self):
+        errors = types.ModuleType("pandora_cas.errors")
+        errors.AuthenticationError = type("AuthenticationError", (Exception,), {})
+        package = types.ModuleType("pandora_cas")
+        package.__path__ = []
+        client = clients.PandoraClient(None, {"provider": "pandora", "_account": "owner"},
+                                       lambda *_: None)
+        captured = {}
+
+        async def listen(**kwargs):
+            captured.update(kwargs)
+            raise asyncio.CancelledError
+
+        client.account = SimpleNamespace(async_listen_for_updates=listen)
+        with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}):
+            with self.assertRaises(asyncio.CancelledError):
+                await client.run()
+        self.assertIs(captured["reconnect_on_device_online"], True)
+        self.assertIs(captured["auto_reauth"], False)
+        self.assertIs(captured["auto_restart"], False)
+        self.assertEqual(captured["effective_read_timeout"], 180.0)
 
     async def test_pandora_guard_read_window_and_early_confirmation(self):
         errors = types.ModuleType("pandora_cas.errors")

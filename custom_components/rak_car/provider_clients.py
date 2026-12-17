@@ -465,6 +465,10 @@ class StarlineClient(ExternalClient):
         self._obd_index = 0
         self._next_obd = 0.0
         self._star_controls = {}
+        # The controls library is model/device-specific and stable for hours.
+        # Cache it instead of spending one API request on every telemetry poll.
+        self._star_control_catalog = {}
+        self._star_control_catalog_until = {}
         self._star_activity = {}
 
     async def _authenticate(self):
@@ -492,6 +496,38 @@ class StarlineClient(ExternalClient):
         )
         star_code(result)
         return result
+
+    async def _controls_for(self, device_id, fallback):
+        now = monotonic()
+        expires = self._star_control_catalog_until.get(device_id, 0.0)
+        if now < expires and device_id in self._star_control_catalog:
+            cached = self._star_control_catalog[device_id]
+            return fallback if cached is None else cached
+
+        try:
+            # Official Open API: this endpoint lists every control supported
+            # by this device model; user_info.controls is only the configured
+            # remote-button list and may omit otherwise supported actions.
+            response = await self._request("GET", "device/" + device_id + "/ctrls_library")
+            controls = response.get("controls")
+            if isinstance(controls, dict):
+                self._star_control_catalog[device_id] = controls
+                self._star_control_catalog_until[device_id] = now + 21600
+                return controls
+        except (InvalidCredentials, TokenRejected):
+            raise
+        except AccessDenied:
+            # Shared/limited accounts may not be allowed to read the catalog.
+            pass
+        except CloudError as exc:
+            if exc.retry_after:
+                raise
+            # A catalog failure must not take down otherwise valid telemetry.
+            pass
+
+        self._star_control_catalog[device_id] = None
+        self._star_control_catalog_until[device_id] = now + 3600
+        return fallback
 
     async def refresh(self):
         from starline import StarlineDevice
@@ -544,7 +580,12 @@ class StarlineClient(ExternalClient):
             if raw_id in self._obd:
                 device.update_obd(self._obd[raw_id])
             state = starline_state(device)
-            commands = starline_command_payloads(raw, is_owned)
+            command_source = raw
+            functions = raw.get("functions")
+            if is_owned and isinstance(functions, list) and "controls" in functions:
+                controls = await self._controls_for(raw_id, raw.get("controls"))
+                command_source = {**raw, "controls": controls}
+            commands = starline_command_payloads(command_source, is_owned)
             payloads[raw_id] = commands
             activity[raw_id] = {"ts_activity": raw.get("ts_activity")}
             key, record = self.record(raw_id, device.name, device.typename, state, commands, raw_id)
@@ -829,7 +870,7 @@ class PandoraClient(ExternalClient):
                 try:
                     await self.account.async_listen_for_updates(
                         state_callback=self._state_changed, point_callback=self._point_changed,
-                        reconnect_on_device_online=False, auto_reauth=False, auto_restart=False,
+                        reconnect_on_device_online=True, auto_reauth=False, auto_restart=False,
                         effective_read_timeout=180.0,
                     )
                     raise CloudError("Pandora stream closed")
