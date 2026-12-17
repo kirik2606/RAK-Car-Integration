@@ -18,7 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
-from .provider_model import COMMANDS, PROVIDERS, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_state, with_lock_fallback, zont_command, zont_state
+from .provider_model import COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_state, with_lock_fallback, zont_command, zont_heater_allowed, zont_state
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -188,6 +188,34 @@ class ExternalClient:
     def command_available(self, device_id, command):
         return self.command_availability_reason(device_id, command) == "available"
 
+    def additional_command_ready(self, device_id, command):
+        """Read-only readiness for a bound gateway's explicit action catalog."""
+        if command not in {"AutolaunchExtend", "TrunkOpen", "SearchOn", "SearchOff", "HeaterOn", "HeaterOff"}:
+            return False
+        if not self.command_available(device_id, command):
+            return False
+        state = self.device_states.get(device_id, {})
+        if command == "AutolaunchExtend":
+            return self._extension_ready(device_id, state)
+        if self.provider == "zont" and command in ("HeaterOn", "HeaterOff"):
+            return zont_heater_allowed(state, command)
+        return True
+
+    def _extension_ready(self, device_id, state):
+        if not extension_allowed(state, self.provider, time()):
+            return False
+        # A recent unrelated telemetry update must not refresh old engine evidence.
+        fields = ["remote_start"]
+        if self.provider in ("pandora", "zont"):
+            fields.append("engine_running")
+        if self.provider == "zont":
+            fields.append("remote_until")
+        observations = self.field_observed_monotonic.get(device_id, {})
+        now = monotonic()
+        return all(field in observations and
+                   0 <= now - observations[field] <= self.max_observation_age
+                   for field in fields)
+
     async def send_command(self, device_id, command, timeout=9.0):
         if command not in COMMANDS or not self.command_available(device_id, command):
             return False
@@ -203,6 +231,12 @@ class ExternalClient:
                         or monotonic() - self.last_seen.get(device_id, 0) > self.max_observation_age):
                     return False
                 if monotonic() < self._provider_not_before:
+                    return False
+                # Entity stays available independent of engine state; prevent a reused START
+                # command from knowingly starting a stopped engine under the extension label.
+                if command == "AutolaunchExtend" and not self._extension_ready(device_id, record[1]):
+                    return False
+                if self.provider == "zont" and command in ("HeaterOn", "HeaterOff") and not zont_heater_allowed(record[1], command):
                     return False
                 self.command_attempts += 1
                 dispatched = True
@@ -614,7 +648,9 @@ class ZontClient(ExternalClient):
                 commands.update(("GuardOn", "GuardOff"))
             autostart = io.get("auto-ignition")
             if isinstance(autostart, dict) and autostart.get("available") is True:
-                commands.update(("AutolaunchOn", "AutolaunchOff"))
+                commands.update(("AutolaunchOn", "AutolaunchOff", "AutolaunchExtend"))
+            if state.get("zont_heater_port") in ("webasto", "auto-ignition"):
+                commands.update(("HeaterOn", "HeaterOff"))
             key, record = self.record(raw_id, raw.get("name") or current.get("name"), model,
                                       state, commands, raw_id)
             records[key] = record
@@ -660,7 +696,12 @@ class ZontClient(ExternalClient):
                 self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
 
     async def _send(self, source, command):
-        await self._request("POST", "set_io_port", json=zont_command(source, command))
+        if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff"):
+            state = self.device_states.get(self.device_key(source), {})
+            payload = zont_command(source, command, state=state, now=time())
+        else:
+            payload = zont_command(source, command)
+        await self._request("POST", "set_io_port", json=payload)
         # The manufacturer's v1 documentation explicitly says ok=true even if
         # delivery failed. Report outcome unknown, never claim acceptance.
         return False
@@ -708,7 +749,12 @@ class PandoraClient(ExternalClient):
             commands.update(("GuardOn", "GuardOff"))
             features = device.features
             if features is not None and Features.AUTOSTART in features and Features.NO_AUTORUN not in features:
-                commands.update(("AutolaunchOn", "AutolaunchOff"))
+                commands.update(("AutolaunchOn", "AutolaunchOff", "AutolaunchExtend"))
+            commands.add("SearchOn")  # momentary horn on alarm devices, as in upstream
+            if features is not None and Features.TRUNK in features:
+                commands.add("TrunkOpen")
+            if features is not None and Features.HEATER in features and Features.NO_HEAT not in features and Features.NAV12 not in features:
+                commands.update(("HeaterOn", "HeaterOff"))
         return self.record(device.device_id, device.name, device.model, state, commands, device)
 
     async def refresh(self):
@@ -737,7 +783,7 @@ class PandoraClient(ExternalClient):
         # normalized values are observed here, never refresh all cached fields.
         self._ready = True
         # A bit-state observation also observes the derived central lock.
-        fresh = {"guard", "central_lock"} if changes and "bit_state" in changes else set()
+        fresh = {"guard", "central_lock", "remote_start", "engine_running"} if changes and "bit_state" in changes else set()
         self._publish_one(key, record, fresh=fresh)
         if "guard" in fresh:
             self._guard_refresh_event.set()
@@ -828,7 +874,10 @@ class PandoraClient(ExternalClient):
         from pandora_cas.enums import CommandID
 
         mapping = {"GuardOn": CommandID.LOCK, "GuardOff": CommandID.UNLOCK,
-                   "AutolaunchOn": CommandID.START_ENGINE, "AutolaunchOff": CommandID.STOP_ENGINE}
+                   "AutolaunchOn": CommandID.START_ENGINE, "AutolaunchOff": CommandID.STOP_ENGINE,
+                   "AutolaunchExtend": CommandID.START_ENGINE, "TrunkOpen": CommandID.TRIGGER_TRUNK,
+                   "SearchOn": CommandID.TRIGGER_HORN, "HeaterOn": CommandID.TURN_ON_BLOCK_HEATER,
+                   "HeaterOff": CommandID.TURN_OFF_BLOCK_HEATER}
         if not source.is_online:
             return False
         # Same endpoint and payload as the upstream library. Use bounded

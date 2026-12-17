@@ -96,6 +96,51 @@ class ModelTests(unittest.TestCase):
         self.assertFalse(model.starline_activity_fresh({"ts_activity": 1000}, 1800))
         self.assertFalse(model.starline_activity_fresh({}, 1100))
 
+    def test_zont_heater_only_session_never_stops_engine(self):
+        for state_name, engine, webasto, running, allowed in (
+                ("disabled", False, False, False, "HeaterOn"),
+                ("webasto", False, True, False, "HeaterOff"),
+                ("webasto-confirmed", False, True, False, "HeaterOff"),
+                ("enabled", True, True, True, None),
+                ("webasto", True, True, False, None),
+                ("webasto", False, True, True, None)):
+            state = model.zont_state({"io": {"engine-state": running, "webasto": False,
+                "auto-ignition": {"available": True, "state": state_name,
+                    "configuration": {"engine": True, "webasto": True},
+                    "current_mode": {"engine": engine, "webasto": webasto}}}}, True)
+            self.assertEqual(state["zont_heater_port"], "auto-ignition")
+            for action in ("HeaterOn", "HeaterOff"):
+                self.assertEqual(model.zont_heater_allowed(state, action), action == allowed)
+                if action == allowed:
+                    self.assertEqual(model.zont_command("42", action, state=state),
+                                     {"device_id": 42, "portname": "auto-ignition", "type": "auto-ignition",
+                                      "value": {"state": "webasto" if action == "HeaterOn" else "disabled"}})
+                else:
+                    with self.assertRaises(ValueError):
+                        model.zont_command("42", action, state=state)
+
+    def test_additional_controls_are_explicit_and_no_stop_is_guessed(self):
+        raw = {"functions": ["state"], "car_state": {"r_start": False},
+               "controls": [{"type": k} for k in ("ign_start", "disarm_trunk", "poke", "webasto")]}
+        commands = model.starline_command_payloads(raw, True)
+        self.assertEqual(commands["AutolaunchExtend"], {"type": "ign_start", "ign_start": 1})
+        self.assertEqual(commands["TrunkOpen"], {"type": "disarm_trunk", "disarm_trunk": 1})
+        self.assertEqual(commands["SearchOn"], {"type": "poke", "poke": 1})
+        self.assertEqual(commands["HeaterOff"], {"type": "webasto", "webasto": 0})
+        self.assertNotIn("SearchOff", commands)
+        self.assertFalse(model.extension_allowed({"remote_start": False}, "starline", 1000))
+        self.assertTrue(model.extension_allowed({"remote_start": True}, "starline", 1000))
+        self.assertFalse(model.extension_allowed({"remote_start": True, "engine_running": False}, "pandora", 1000))
+        legacy = model.zont_state({"io": {"webasto": True}}, True)
+        self.assertEqual(model.zont_command("42", "HeaterOff", state=legacy)["value"], False)
+        state = {"remote_start": True, "engine_running": True, "remote_until": 1250}
+        self.assertEqual(model.zont_command("42", "AutolaunchExtend", state=state, now=1000)["value"],
+                         {"state": "delay", "time": 850})
+        with self.assertRaises(ValueError):
+            model.zont_command("42", "AutolaunchExtend", state=state, now=1300)
+        with self.assertRaises(ValueError):
+            model.zont_command("42", "SearchOff")
+
     def test_pandora_bitfield_unknown_not_off(self):
         flags = SimpleNamespace(LOCKED=1, ALARM=2, ENGINE_RUNNING=4, IGNITION=8,
                                 DOOR_DRIVER_OPEN=16, DOOR_PASSENGER_OPEN=32,
@@ -223,6 +268,31 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.command_available(key, "GuardOn"))
         self.assertEqual(client.records, {})
 
+    async def test_extension_button_available_but_stale_or_stopped_never_dispatches(self):
+        client = StubClient(None, {"provider": "pandora", "_account": "a"},
+                            lambda *_: None)
+        client._send = AsyncMock(return_value=True)
+        state = {"connection_state": "Connected", "remote_start": True, "engine_running": True}
+        key, record = client.record("12", "Synthetic", "Test", state,
+                                    {"AutolaunchExtend"}, "12")
+        client.publish({key: record})
+        self.assertTrue(client.command_available(key, "AutolaunchExtend"))
+        self.assertTrue(client.additional_command_ready(key, "AutolaunchExtend"))
+        client.field_observed_monotonic[key]["remote_start"] = monotonic() - client.max_observation_age - 1
+        self.assertTrue(client.command_available(key, "AutolaunchExtend"))
+        self.assertFalse(client.additional_command_ready(key, "AutolaunchExtend"))
+        self.assertFalse(await client.send_command(key, "AutolaunchExtend"))
+        _, stopped = client.record("12", "Synthetic", "Test",
+                                   {**state, "remote_start": False, "engine_running": False},
+                                   {"AutolaunchExtend"}, "12")
+        client.publish({key: stopped})
+        self.assertTrue(client.command_available(key, "AutolaunchExtend"))
+        self.assertFalse(await client.send_command(key, "AutolaunchExtend"))
+        client._send.assert_not_awaited()
+        client.publish({key: record})
+        self.assertTrue(await client.send_command(key, "AutolaunchExtend"))
+        client._send.assert_awaited_once_with("12", "AutolaunchExtend")
+
     async def test_partial_observation_not_refreshed(self):
         client = StubClient(None, {"provider": "pandora", "_account": "a"},
                             lambda *_: None)
@@ -270,7 +340,9 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         package = types.ModuleType("pandora_cas")
         package.__path__ = []
         enums = types.ModuleType("pandora_cas.enums")
-        enums.CommandID = SimpleNamespace(LOCK=1, UNLOCK=2, START_ENGINE=3, STOP_ENGINE=4)
+        enums.CommandID = SimpleNamespace(LOCK=1, UNLOCK=2, START_ENGINE=4, STOP_ENGINE=8,
+                                          TRIGGER_TRUNK=35, TRIGGER_HORN=23,
+                                          TURN_ON_BLOCK_HEATER=21, TURN_OFF_BLOCK_HEATER=22)
         client = clients.PandoraClient(None, {"provider": "pandora", "_account": "42"}, lambda *_: None)
         client.account = SimpleNamespace(BASE_URL="https://example.invalid", access_token="synthetic")
         device = SimpleNamespace(device_id=12, is_online=True)
@@ -281,6 +353,13 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(client.http.calls), 2)
         self.assertEqual(client.http.calls[0][2]["data"], {"id": 12, "command": 1})
         self.assertEqual(client.http.calls[1][2]["data"], {"id": 12, "command": 2})
+        for action, code in (("AutolaunchExtend", 4), ("TrunkOpen", 35),
+                             ("SearchOn", 23), ("HeaterOn", 21), ("HeaterOff", 22)):
+            client.http = FakeHTTP([{"action_result": {"12": "sent"}}])
+            with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.enums": enums}):
+                self.assertTrue(await client._send(device, action))
+            self.assertEqual(len(client.http.calls), 1)
+            self.assertEqual(client.http.calls[0][2]["data"], {"id": 12, "command": code})
 
     async def test_polling_providers_guard_read_uses_cloud_only(self):
         cases = [

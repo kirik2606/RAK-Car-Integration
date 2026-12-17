@@ -85,6 +85,12 @@ BUTTON_TYPES = {
     "guard_off": ("Guard Off", "GuardOff", "mdi:shield-off"),
     "autolaunch_on": ("Autolaunch On", "AutolaunchOn", "mdi:engine"),
     "autolaunch_off": ("Autolaunch Off", "AutolaunchOff", "mdi:engine-off"),
+    "autolaunch_extend": ("Extend Autolaunch", "AutolaunchExtend", "mdi:timer-plus-outline"),
+    "trunk_open": ("Open Trunk", "TrunkOpen", "mdi:car-back"),
+    "search_on": ("Find Vehicle", "SearchOn", "mdi:car-search"),
+    "search_off": ("Stop Vehicle Search", "SearchOff", "mdi:car-off"),
+    "heater_on": ("Preheater On", "HeaterOn", "mdi:radiator"),
+    "heater_off": ("Preheater Off", "HeaterOff", "mdi:radiator-off"),
 }
 
 # Optional read-only SIM2 fields observed in owner diagnostics, not guessed.

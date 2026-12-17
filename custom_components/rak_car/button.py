@@ -29,7 +29,7 @@ async def async_setup_entry(
 
     # Remove only the duplicate identities introduced in RC7/RC8.
     registry = er.async_get(hass)
-    suffixes = "|".join(re.escape(key) for key in BUTTON_TYPES)
+    suffixes = "|".join(re.escape(key) for key in ("guard_on", "guard_off", "autolaunch_on", "autolaunch_off"))
     for item in er.async_entries_for_config_entry(registry, entry.entry_id):
         if (item.platform == DOMAIN and item.domain == "button"
                 and re.fullmatch(r"rak_car_[0-9]+_manual_(?:" + suffixes + r")", item.unique_id)):
