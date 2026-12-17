@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1-rc.12
+
+- Pandora wakeup on connection/recovery with per-device cooldown; preserve observed online state.
+
 ## 2.0.1 (stable candidate)
 
 - Восстановление потока Pandora при переходе автомобиля из offline в online.

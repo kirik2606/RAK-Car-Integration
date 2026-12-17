@@ -428,6 +428,26 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client._request.await_count, 1)
             self.assertEqual(client._request.call_args.args, (method, path))
 
+    async def test_pandora_wakeup_only_explicit_offline_and_rate_limited(self):
+        errors = types.ModuleType("pandora_cas.errors")
+        errors.AuthenticationError = type("AuthenticationError", (Exception,), {})
+        package = types.ModuleType("pandora_cas")
+        package.__path__ = []
+        client = clients.PandoraClient(None, {"provider": "pandora", "_account": "owner"}, lambda *_: None)
+        wake = AsyncMock()
+        client.account = SimpleNamespace(async_wake_up_device=wake)
+        client._running = True
+        client.records = {
+            "offline": ({}, {"connection_state": "Disconnected"}, set(), SimpleNamespace(device_id=12)),
+            "online": ({}, {"connection_state": "Connected"}, set(), SimpleNamespace(device_id=13)),
+            "unknown": ({}, {}, set(), SimpleNamespace(device_id=14)),
+        }
+        with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}):
+            await client._wake_offline()
+            await client._wake_offline()
+        wake.assert_awaited_once_with(12)
+        self.assertEqual(client.records["offline"][1]["connection_state"], "Disconnected")
+
     async def test_pandora_stream_reconnects_when_vehicle_returns_online(self):
         errors = types.ModuleType("pandora_cas.errors")
         errors.AuthenticationError = type("AuthenticationError", (Exception,), {})

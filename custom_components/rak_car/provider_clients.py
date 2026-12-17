@@ -752,6 +752,36 @@ class PandoraClient(ExternalClient):
     """Existing Pandora Connect community API library, cloud WebSocket updates."""
 
     max_observation_age = 180
+
+    async def _wake_offline(self):
+        # Only known alarm devices with an explicit offline state. Never wake on
+        # periodic polling, setup validation or an unknown telemetry value.
+        from pandora_cas.errors import AuthenticationError
+        if not hasattr(self, "_wake_until"):
+            self._wake_until = {}
+        for record in list(self.records.values()):
+            if not self._running or monotonic() < self._provider_not_before:
+                return
+            if record[1].get("connection_state") != "Disconnected":
+                continue
+            device = record[3]
+            device_id = device.device_id
+            now = monotonic()
+            if now < self._wake_until.get(device_id, 0):
+                continue
+            self._wake_until[device_id] = now + 300
+            try:
+                async with asyncio.timeout(10):
+                    await self.account.async_wake_up_device(device_id)
+            except (AuthenticationError, InvalidCredentials, TokenRejected, AccessDenied):
+                raise
+            except aiohttp.ClientResponseError as exc:
+                if exc.status in (401, 403, 429):
+                    raise
+            except Exception:
+                # A wake request is best effort; never replay it or claim online.
+                pass
+
     async def _authenticate(self):
         from pandora_cas.account import PandoraOnlineAccount
         from pandora_cas.errors import AuthenticationError
@@ -868,6 +898,8 @@ class PandoraClient(ExternalClient):
             delay = self.interval
             while self._running:
                 try:
+                    async with self._io_lock:
+                        await self._wake_offline()
                     await self.account.async_listen_for_updates(
                         state_callback=self._state_changed, point_callback=self._point_changed,
                         reconnect_on_device_online=True, auto_reauth=False, auto_restart=False,
