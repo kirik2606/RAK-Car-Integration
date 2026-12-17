@@ -560,6 +560,9 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(pending["field"], field)
             client.device_states[key] = {field: True}
             client.field_observed_monotonic[key] = {field: pending["sent"] + 1}
+            if provider == "pandora":
+                self.assertFalse(client._guard_confirmed(key, pending))
+                client.field_measured_at[key] = {field: datetime.fromtimestamp(pending["sent_wall"] + 1, timezone.utc)}
             self.assertTrue(client._guard_confirmed(key, pending))
             client._schedule_guard_refresh(12, "HeaterOn")
             pending = client._guard_refresh_pending[key]
@@ -593,6 +596,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             _, new = client.record(12, "Synthetic", "Test",
                 {"guard": "SafeGuardOn", "connection_state": "Connected"}, {"GuardOn"}, 12)
             client._publish_one(key, new, fresh={"guard", "central_lock"})
+            pending = client._guard_refresh_pending[key]
+            client.field_measured_at[key] = {"guard": datetime.fromtimestamp(pending["sent_wall"] + 1, timezone.utc)}
         client._state_changed = update
         with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}):
             worker = asyncio.create_task(client._guard_refresh_loop())

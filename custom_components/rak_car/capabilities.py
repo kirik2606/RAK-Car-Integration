@@ -29,6 +29,16 @@ EXTRA_TARGETS = {
 COMMANDS = PRIMARY_COMMANDS | frozenset(EXTRA_TARGETS)
 
 
+# Serialized optional capability fields from Prizrak 2.0 4.50.
+CAPABILITY_FIELDS = {
+    "TrunkOpen": "trunkOpen",
+    "TrunkClose": "trunkClose",
+    "AutolaunchProlongate": "autolaunchProlongate",
+    "HeaterProlongate": "heaterProlongate",
+}
+PARKING_SEARCH = frozenset({"ParkingSearchOn", "ParkingSearchOff"})
+
+
 def capability_status(value, command):
     if command not in COMMANDS:
         return "unsupported_command"
@@ -36,18 +46,25 @@ def capability_status(value, command):
     if isinstance(value, list) and all(isinstance(item, str) for item in value):
         return "allowed" if command in value else "not_listed"
     if isinstance(value, dict):
-        if command in value:
-            permission = value[command]
-            if permission is True:
-                return "allowed"
+        allowed = False
+        for name in {command, CAPABILITY_FIELDS.get(command, command[0].lower() + command[1:])}:
+            permission = value.get(name)
             if permission is False:
                 return "denied"
+            if permission is True:
+                allowed = True
             if isinstance(permission, dict):
                 flags = [permission[k] for k in ("enabled", "allowed", "available", "supported")
                          if k in permission and type(permission[k]) is bool]
                 if False in flags:
                     return "denied"
                 if True in flags:
-                    return "allowed"
+                    allowed = True
+        if allowed:
+            return "allowed"
+        # Native parking search does not require an optional hardware flag.
+        # Account permission and ordinary server authorization still apply.
+        if command in PARKING_SEARCH:
+            return "allowed"
         return "server_authorization_required"
     return "server_authorization_required" if value is not None else "capabilities_absent"

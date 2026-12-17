@@ -20,3 +20,7 @@ Static inspection of uploaded split APK base.apk classes.dex and classes2.dex co
 - SeasonalComfortOff: SeasonalComfortOff
 - AlarmOn: AlarmOn
 - AlarmOff: AlarmOff
+
+## RC20
+
+Recognize the serialized camel-case capability aliases, keep explicit denials, and make parking search available when the native capability object has no corresponding flag. A bounded post-command WatchDevice renewal uses the mobile payload before restoring the normal economy subscription. This remains a compatibility experiment; physical timing and energy behavior need owner validation.

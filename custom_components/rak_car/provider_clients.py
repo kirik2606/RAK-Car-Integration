@@ -879,6 +879,23 @@ class PandoraClient(ExternalClient):
     """Existing Pandora Connect community API library, cloud WebSocket updates."""
 
     max_observation_age = 180
+    guard_refresh_delay = 1
+
+    def _schedule_guard_refresh(self, source_id, command, *, sent_at=None):
+        super()._schedule_guard_refresh(source_id, command, sent_at=sent_at)
+        pending = self._guard_refresh_pending[self.device_key(source_id)]
+        pending["sent_wall"] = time() - max(0, monotonic() - pending["sent"])
+        if command == "TrunkOpen":
+            pending["field"], pending["expected"] = "trunk", "Open"
+
+    def _guard_confirmed(self, key, pending):
+        if not super()._guard_confirmed(key, pending):
+            return False
+        field = pending.get("field")
+        if field is None:
+            return True  # A bounded read, not physical confirmation of a momentary action.
+        measured = self.field_measured_at.get(key, {}).get(field)
+        return measured is not None and measured.timestamp() >= pending["sent_wall"]
 
     @staticmethod
     def _state_sample_time(device):
@@ -1071,7 +1088,9 @@ class PandoraClient(ExternalClient):
         # normalized values are observed here, never refresh all cached fields.
         self._ready = True
         # A bit-state observation also observes the derived central lock.
-        fresh = {"guard", "central_lock", "remote_start", "engine_running"} if changes and "bit_state" in changes else set()
+        fresh = {"guard", "central_lock", "remote_start", "engine_running", "driver_door",
+                 "front_pass_door", "rear_left_door", "rear_right_door", "hood", "trunk",
+                 "alarm", "ignition_switch"} if changes and "bit_state" in changes else set()
         if changes and "engine_rpm" in changes:
             fresh.add("rpm")
         self._publish_one(key, record, fresh=fresh)

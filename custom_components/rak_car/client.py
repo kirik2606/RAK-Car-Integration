@@ -357,6 +357,8 @@ class RakCarClient:
             return True
         device = next((d for d in self.devices if d["device_id"] == device_id), None)
         return bool(device is not None and command in EXTRA_TARGETS
+                    and not (isinstance(device.get("permissions"), dict)
+                             and device["permissions"].get("Control") is False)
                     and capability_status(device.get("possible_commands"), command) == "allowed")
 
     def additional_command_ready(self, device_id, command):
@@ -380,6 +382,8 @@ class RakCarClient:
         return await self.send_command(device_id, command, manual=True)
 
     def _command_observed(self, device_id, command, started):
+        if command not in PRIMARY_COMMANDS:
+            return False
         field = "guard" if command in ("GuardOn", "GuardOff") else "rpm"
         received = self.field_observed_monotonic.get(device_id, {}).get(field, 0)
         if received <= started:
@@ -392,7 +396,7 @@ class RakCarClient:
                 and (value > 0 if command == "AutolaunchOn" else value == 0))
 
     def _schedule_command_refresh(self, device_id, command, started):
-        if command not in ("GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"):
+        if command not in COMMANDS:
             return
         if not self.watch_confirmed or self.websocket is None or self.access_denied:
             return
@@ -403,33 +407,54 @@ class RakCarClient:
             self._command_refresh_task = asyncio.create_task(self._refresh_after_command(self.websocket))
 
     async def _refresh_after_command(self, socket):
-        # At most one optional subscription renewal per 10s; no reconnect and no command replay.
+        # Foreground-style subscription during a bounded post-command observation.
+        # Preserve the full watch set and restore economy mode; never replay a command.
+        boosted = False
+
+        def current():
+            return (self.websocket is socket and self.watch_confirmed
+                    and not self.access_denied and self.watch_invocation_id is None)
+
+        async def renew(economy):
+            self.invocation_counter += 1
+            invocation = str(self.invocation_counter)
+            self._command_refresh_invocation = invocation
+            args = {"device_ids": [d["device_id"] for d in self.devices]}
+            if economy:
+                args["keep_offline"] = True
+            request = {"type": 1, "invocationId": invocation, "target": "WatchDevice",
+                       "arguments": [args]}
+            self.event_log.add("command_refresh_restore" if economy else "command_refresh_sent")
+            try:
+                await asyncio.wait_for(socket.send(json.dumps(request) + "\x1e"), 5)
+            except (TimeoutError, OSError, CloudError, ConnectionClosed):
+                self._command_refresh_invocation = None
+
         try:
-            await asyncio.sleep(max(5, self._command_refresh_not_before - time.monotonic()))
+            await asyncio.sleep(max(1, self._command_refresh_not_before - time.monotonic()))
             targets, self._command_refresh_targets = self._command_refresh_targets, {}
-            if (self.websocket is not socket or not self.watch_confirmed or self.access_denied
-                    or self.watch_invocation_id is not None or self._busy_devices):
+            if not current() or self._busy_devices:
                 return
             if not any(not self._command_observed(device, command, started)
                        for device, (command, started) in targets.items()
                        if time.monotonic() - started < 20):
                 return
-            self.invocation_counter += 1
-            invocation = str(self.invocation_counter)
-            self._command_refresh_invocation = invocation
             self._command_refresh_not_before = time.monotonic() + 10
-            # Renew the entire existing watch set; never unsubscribe other vehicles.
-            request = {"type": 1, "invocationId": invocation, "target": "WatchDevice",
-                       "arguments": [{"device_ids": [d["device_id"] for d in self.devices],
-                                      "keep_offline": True}]}
-            self.event_log.add("command_refresh_sent")
-            try:
-                await asyncio.wait_for(socket.send(json.dumps(request) + "\x1e"), 5)
-            except (TimeoutError, OSError, CloudError, ConnectionClosed):
-                self._command_refresh_invocation = None
+            boosted = True
+            await renew(False)
+            await asyncio.sleep(8)
+        except asyncio.CancelledError:
+            # Disconnect closes the old subscription, so no restore on that socket.
+            boosted = False
+            raise
         finally:
-            self._command_refresh_task = None
-            self._command_refresh_targets.clear()
+            try:
+                if boosted and current():
+                    await renew(True)
+            finally:
+                self._command_refresh_task = None
+                if self._command_refresh_targets and current():
+                    self._command_refresh_task = asyncio.create_task(self._refresh_after_command(socket))
 
     async def send_command(self, device_id, command, timeout=9.0, *, manual=False):
         """One bounded attempt; completion is not physical confirmation."""

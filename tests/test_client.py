@@ -223,9 +223,11 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             return
         with patch.object(client_module.asyncio, "sleep", no_wait):
             await self.c._refresh_after_command(self.ws)
-        self.assertEqual(len(self.ws.sent), 1)
+        self.assertEqual(len(self.ws.sent), 2)
         self.assertEqual(self.ws.sent[0]["target"], "WatchDevice")
-        self.assertEqual(self.ws.sent[0]["arguments"], [{"device_ids": [1, 2], "keep_offline": True}])
+        self.assertEqual(self.ws.sent[0]["arguments"], [{"device_ids": [1, 2]}])
+        self.assertEqual(self.ws.sent[1]["target"], "WatchDevice")
+        self.assertEqual(self.ws.sent[1]["arguments"], [{"device_ids": [1, 2], "keep_offline": True}])
         await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[0]["invocationId"],
                                      "result": {"success": False}})
         self.assertTrue(self.c.watch_confirmed)
@@ -252,9 +254,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ws.sent[-1]["arguments"], [{"device_id": 1}])
         await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[-1]["invocationId"]})
         self.assertTrue(await attempt)
-        self.c.devices[0]["possible_commands"] = {"opaque": {}}
+        self.c.devices[0]["possible_commands"] = {"trunkOpen": True, "trunkClose": False,
+                                                   "autolaunchProlongate": True}
+        self.assertTrue(self.c.command_available(1, "SearchOn"))
+        self.assertTrue(self.c.command_available(1, "SearchOff"))
+        self.assertTrue(self.c.command_available(1, "TrunkOpen"))
+        self.assertFalse(self.c.command_available(1, "TrunkClose"))
+        self.assertTrue(self.c.command_available(1, "AutolaunchExtend"))
+        self.c.devices[0]["possible_commands"]["parkingSearchOn"] = False
         self.assertFalse(self.c.command_available(1, "SearchOn"))
-        self.assertTrue(self.c.command_available(1, "GuardOn"))
+        self.c.devices[0]["possible_commands"]["TrunkOpen"] = False
+        self.assertFalse(self.c.command_available(1, "TrunkOpen"))
+        self.c.devices[0]["permissions"] = {"Control": False}
+        self.assertFalse(self.c.supports_command(1, "SearchOff"))
+        self.assertFalse(self.c.command_available(1, "SearchOff"))
 
     async def test_completion_with_explicit_error_not_success(self):
         self.c.device_states = {1: {"connection_state": "Connected"}}
