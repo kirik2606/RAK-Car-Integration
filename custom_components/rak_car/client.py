@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected, AccessDenied
 
 from .protocol import RecordParser, ProtocolError
-from .state_model import merge_state
+from .state_model import merge_state, tecel_engine_running
 from .schema_evidence import SchemaEvidence
 from .capabilities import COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status
 from .command_result import completion_outcome
@@ -400,8 +400,7 @@ class RakCarClient:
             return
         if not self.watch_confirmed or self.websocket is None or self.access_denied:
             return
-        if self._command_observed(device_id, command, started):
-            return
+        # A target-field observation is not a full vehicle snapshot.
         self._command_refresh_targets[device_id] = (command, started)
         if self._command_refresh_task is None or self._command_refresh_task.done():
             self._command_refresh_task = asyncio.create_task(self._refresh_after_command(self.websocket))
@@ -435,14 +434,15 @@ class RakCarClient:
             targets, self._command_refresh_targets = self._command_refresh_targets, {}
             if not current() or self._busy_devices:
                 return
-            if not any(not self._command_observed(device, command, started)
-                       for device, (command, started) in targets.items()
-                       if time.monotonic() - started < 20):
+            deadline = max((started + 20 for _, started in targets.values()), default=0)
+            if deadline <= time.monotonic():
                 return
             self._command_refresh_not_before = time.monotonic() + 10
             boosted = True
             await renew(False)
-            await asyncio.sleep(8)
+            # Keep the existing foreground subscription for the entire bounded
+            # command window, even if an individual target changes immediately.
+            await asyncio.sleep(max(0, deadline - time.monotonic()))
         except asyncio.CancelledError:
             # Disconnect closes the old subscription, so no restore on that socket.
             boosted = False
@@ -548,6 +548,10 @@ class RakCarClient:
                 if path in {"sim_2_vendor", "balance_sim2", "gsm_level_sim2"} or path.startswith("balance_sim2."):
                     observed.pop(path, None)
                     monotonic.pop(path, None)
+        # The real provider trace contains EngineStarted before RPM is updated.
+        # Publish this distinct evidence with its own receipt; never invent RPM.
+        if "ignition_switch" in patch:
+            patch = {**patch, "engine_running": tecel_engine_running(patch["ignition_switch"])}
         now = datetime.now(timezone.utc)
         received = time.monotonic()
         for key, value in patch.items():

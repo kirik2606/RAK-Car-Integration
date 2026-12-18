@@ -34,6 +34,15 @@ _DOORS = {"driver_door", "front_pass_door", "rear_left_door", "rear_right_door",
           "trunk", "hood", "central_lock"}
 _UNKNOWN = {"", "unknown", "none", "null", "unavailable", "unrecognized"}
 
+def tecel_engine_running(value):
+    """Explicit observed ignition enum, not generic ignition-on or synthetic RPM."""
+    if value == "EngineStarted":
+        return True
+    if value in ("EngineOffNoKey", "EngineOff"):
+        return False
+    return None
+
+
 def binary_value(key, value):
     if key in {"engine_running", "doors", "siren"}:
         return value if type(value) is bool else None

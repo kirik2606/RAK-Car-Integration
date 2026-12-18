@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.2
+
+- Tecel: отдельное наблюдение работы двигателя из подтверждённых состояний EngineStarted / EngineOffNoKey / EngineOff, без подстановки RPM.
+- Сохраняется полное окно наблюдения после команды, даже при раннем частичном обновлении; исходная экономичная подписка восстанавливается без повторной команды.
+
+
 ## 2.0.1-rc.14
 
 - StarLine: asynchronous command POST and bounded GET polling by validated device, type, value and command ID. Never resend on timeout or adopt another running command. Pandora push and wakeup retained.

@@ -1,7 +1,7 @@
 """Discover supported entities without additional provider requests."""
 from homeassistant.core import callback
 
-EXTERNAL_ONLY = frozenset({"fuel_percent", "doors", "engine_running", "siren"})
+EXTERNAL_ONLY = frozenset({"fuel_percent", "doors", "siren"})
 
 
 def provider_supports_field(coordinator, device_id, path):

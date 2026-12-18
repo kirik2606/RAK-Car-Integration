@@ -233,7 +233,7 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.c.watch_confirmed)
         self.assertEqual(self.events, [])
 
-    async def test_post_command_watch_skipped_after_real_observation(self):
+    async def test_post_command_watch_keeps_full_window_after_partial_observation(self):
         started = monotonic()
         self.c.handle_event_object([{"device_id": 1, "device_state": {"guard": "SafeGuardOn"}}])
         self.c._command_refresh_targets[1] = ("GuardOn", started)
@@ -241,7 +241,19 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             return
         with patch.object(client_module.asyncio, "sleep", no_wait):
             await self.c._refresh_after_command(self.ws)
-        self.assertEqual(self.ws.sent, [])
+        self.assertEqual([frame["target"] for frame in self.ws.sent], ["WatchDevice", "WatchDevice"])
+
+    async def test_tecel_engine_event_is_independent_of_old_rpm(self):
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"rpm": 0, "ignition_switch": "EngineOffNoKey"}}])
+        old_rpm = self.c.field_observed_monotonic[1]["rpm"]
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"ignition_switch": "EngineStarted"}}])
+        self.assertIs(self.events[-1][1]["engine_running"], True)
+        self.assertEqual(self.events[-1][1]["rpm"], 0)
+        self.assertEqual(self.c.field_observed_monotonic[1]["rpm"], old_rpm)
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"ignition_switch": "ACC"}}])
+        self.assertIsNone(self.events[-1][1]["engine_running"])
+        self.c.handle_event_object([{"device_id": 1, "device_state": {"ignition_switch": "EngineOffNoKey"}}])
+        self.assertIs(self.events[-1][1]["engine_running"], False)
 
     async def test_extra_actions_require_explicit_native_capability(self):
         self.c.devices[0]["possible_commands"] = ["AutolaunchProlongate", "ParkingSearchOn"]
