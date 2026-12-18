@@ -262,6 +262,10 @@ class ExternalClient:
             self._lost()
         except asyncio.CancelledError:
             self.command_unknown += 1
+            # The HA gateway may time out after the one provider write is in
+            # flight. Keep the existing bounded observation, not the command.
+            if dispatched and self._running and self._ready:
+                self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
             raise
         except CloudError as exc:
             self.command_unknown += 1

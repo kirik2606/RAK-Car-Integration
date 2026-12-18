@@ -348,6 +348,49 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(client.command_available(key, "GuardOn"))
         self.assertEqual(client.records, {})
 
+    async def test_cancelled_in_flight_command_keeps_only_read_observation(self):
+        client = clients.ZontClient(None, {"provider": "zont", "_account": "owner"}, lambda *_: None)
+        entered, observed = asyncio.Event(), asyncio.Event()
+        client._running = True
+        key, record = client.record("12", "Synthetic", "Test",
+            {"connection_state": "Connected", "engine_running": False}, {"AutolaunchOn"}, "12")
+        client.publish({key: record})
+        client.guard_refresh_delay = 0
+
+        async def send(*_):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def read(_targets, _before):
+            observed.set()
+
+        client._send = AsyncMock(side_effect=send)
+        client._read_guard_state = AsyncMock(side_effect=read)
+        # An account already busy before the provider call is never queued.
+        async with client._io_lock:
+            self.assertFalse(await client.send_command(key, "AutolaunchOn"))
+        self.assertFalse(client._guard_refresh_pending)
+        client._send.assert_not_awaited()
+
+        # The gateway may time out while the cloud already has the request.
+        # Let cancellation propagate; reconcile through the existing read path only.
+        task = asyncio.create_task(client.send_command(key, "AutolaunchOn"))
+        await asyncio.wait_for(entered.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        worker = asyncio.create_task(client._guard_refresh_loop())
+        try:
+            self.assertIn(key, client._guard_refresh_pending)
+            await asyncio.wait_for(observed.wait(), 1)
+            client._read_guard_state.assert_awaited_once()
+            client._send.assert_awaited_once_with("12", "AutolaunchOn")
+            self.assertFalse(client.device_states[key]["engine_running"])
+        finally:
+            client.stop()
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
     async def test_extension_button_available_but_stale_or_stopped_never_dispatches(self):
         client = StubClient(None, {"provider": "pandora", "_account": "a"},
                             lambda *_: None)
