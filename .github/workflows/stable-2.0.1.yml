@@ -11,7 +11,14 @@ jobs:
   core:
     permissions:
       contents: read
-    uses: ./.github/workflows/core.yml
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - run: python -m compileall -q custom_components/rak_car tests
+      - run: python -m unittest discover -s tests -v
   package:
     permissions:
       contents: read
@@ -23,7 +30,11 @@ jobs:
   validation:
     permissions:
       contents: read
-    uses: ./.github/workflows/validate.yml
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
+      - uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa
   dependencies:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
