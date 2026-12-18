@@ -1,0 +1,15 @@
+{
+  "version": "2.0.3",
+  "baseline": "a5bea4c21a392772bc396aa6e05a65418a861976",
+  "owner_release_approval": {
+    "status": "approved",
+    "basis": "Owner requested stable patch releases and confirmed fixing Android and the server side together."
+  },
+  "owner_validation": {
+    "status": "not_retested",
+    "basis": "Synthetic regression covers ambiguous ignition and independently timestamped RPM; live vehicle retest pending."
+  },
+  "ci": {
+    "status": "required_before_publish"
+  }
+}

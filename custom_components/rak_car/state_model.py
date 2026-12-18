@@ -43,6 +43,19 @@ def tecel_engine_running(value):
     return None
 
 
+def tecel_engine_observation(state, observed):
+    """Choose an actual running-state observation and its original field."""
+    explicit = binary_value("engine_running", state.get("engine_running"))
+    rpm = number_value(state.get("rpm"), minimum=0)
+    engine_at = observed.get("engine_running")
+    rpm_at = observed.get("rpm")
+    if rpm is not None and rpm_at is not None and (
+        engine_at is None or rpm_at > engine_at or (rpm_at == engine_at and explicit is None)
+    ):
+        return "rpm", rpm > 0
+    return "engine_running", explicit
+
+
 def binary_value(key, value):
     if key in {"engine_running", "doors", "siren"}:
         return value if type(value) is bool else None

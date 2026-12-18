@@ -22,6 +22,7 @@ aio = types.ModuleType("aiohttp")
 with patch.dict(sys.modules, {"test_rak_car": pkg, "websockets": ws, "websockets.exceptions": wse, "aiohttp": aio}):
     client_module = importlib.import_module("test_rak_car.client")
     transport_module = importlib.import_module("test_rak_car.http_transport")
+    state_model = importlib.import_module("test_rak_car.state_model")
 
 Client = client_module.RakCarClient
 
@@ -468,6 +469,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         for secret in ("secret-provider-name", "987.654", "secret-currency", "private@example",
                        "secret-token", "private_name", "51.123456", "sensitive123"):
             self.assertNotIn(secret, repr(report))
+
+
+class TecelEngineObservationTests(unittest.TestCase):
+    def test_selects_valid_rpm_for_ambiguous_same_packet(self):
+        tecel_engine_observation = state_model.tecel_engine_observation
+
+        state = {"engine_running": None, "rpm": 850}
+        self.assertEqual(tecel_engine_observation(state, {"engine_running": 4, "rpm": 4}), ("rpm", True))
+        self.assertEqual(tecel_engine_observation(state, {"engine_running": 5, "rpm": 4}), ("engine_running", None))
+        self.assertEqual(tecel_engine_observation(state, {"engine_running": 4, "rpm": 5}), ("rpm", True))
+        state.update(engine_running=True, rpm=0)
+        self.assertEqual(tecel_engine_observation(state, {"engine_running": 6, "rpm": 5}), ("engine_running", True))
+        self.assertEqual(tecel_engine_observation(state, {"engine_running": 6, "rpm": 6}), ("engine_running", True))
+        self.assertEqual(tecel_engine_observation(state, {"engine_running": 6, "rpm": 7}), ("rpm", False))
 
 
 if __name__ == "__main__":
