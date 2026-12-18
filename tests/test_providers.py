@@ -554,6 +554,26 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(captured["auto_restart"], False)
         self.assertEqual(captured["effective_read_timeout"], 180.0)
 
+    async def test_pandora_transient_reconnect_and_retry_after(self):
+        errors = types.ModuleType("pandora_cas.errors")
+        errors.AuthenticationError = type("AuthenticationError", (Exception,), {})
+        package = types.ModuleType("pandora_cas")
+        package.__path__ = []
+        client = clients.PandoraClient(None, {"provider": "pandora", "_account": "owner"},
+                                       lambda *_: None)
+        listen = AsyncMock(side_effect=[OSError("synthetic transport loss"),
+            clients.CloudError("Cloud temporarily unavailable", 900, status=429), asyncio.CancelledError()])
+        client.account = SimpleNamespace(async_listen_for_updates=listen, async_check_access_token=AsyncMock())
+        client.refresh = AsyncMock(return_value={})
+        wait = AsyncMock()
+        with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}), \
+                patch.object(clients.asyncio, "sleep", wait), patch.object(clients, "uniform", return_value=0):
+            with self.assertRaises(asyncio.CancelledError):
+                await client.run()
+        self.assertEqual([call.args[0] for call in wait.await_args_list], [15, 900])
+        self.assertEqual(client.refresh.await_count, 2)
+        self.assertEqual(listen.await_count, 3)
+
     async def test_engine_and_additional_refresh_targets(self):
         for provider, cls in (("starline", clients.StarlineClient), ("zont", clients.ZontClient), ("pandora", clients.PandoraClient)):
             client = cls(None, {"provider": provider, "_account": "owner"}, lambda *_: None)

@@ -374,6 +374,44 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(module.CloudError):
             module.require_cooldown_complete()
 
+    async def test_provider_retry_after_does_not_block_independent_cloud(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("isolated_policy_http", ROOT / "http_transport.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"aiohttp": aio}):
+            spec.loader.exec_module(module)
+
+        class Response:
+            def __init__(self, status=200, **headers):
+                self.status, self.headers, self.content = status, headers, self
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                pass
+
+            async def iter_chunked(self, _):
+                yield b'{"ok":true}'
+
+        calls = []
+
+        def request(method, url, **kwargs):
+            calls.append(url)
+            return Response(429, **{"Retry-After": "180"}) if len(calls) == 1 else Response()
+
+        session = types.SimpleNamespace(request=request)
+        with patch.object(aio, "ClientTimeout", create=True), patch.object(aio, "ClientError", OSError, create=True):
+            with self.assertRaises(module.CloudError) as refused:
+                await module.CloudHTTP(session).request("GET", "https://id.starline.ru/synthetic")
+            self.assertEqual(refused.exception.retry_after, 180)
+            with self.assertRaises(module.CloudError) as same_provider:
+                await module.CloudHTTP(session).request("GET", "https://developer.starline.ru/synthetic")
+            self.assertGreater(same_provider.exception.retry_after, 179)
+            data, _ = await module.CloudHTTP(session).request("GET", "https://services.tecel.ru/synthetic")
+            self.assertEqual(data, {"ok": True})
+        self.assertEqual(len(calls), 2)
+
     async def test_read_only_blocks_even_supported_command(self):
         self.c.allow_commands = False
         self.c.device_states = {1: {"connection_state": "Connected"}}

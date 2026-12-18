@@ -998,8 +998,6 @@ class PandoraClient(ExternalClient):
             async def _iterate_websockets(self, effective_read_timeout=None):
                 # Reuse the library's message dispatch and device state merge, not its v4 URL.
                 from urllib.parse import urlencode
-                from .http_transport import require_cooldown_complete
-                require_cooldown_complete()
                 url = self.BASE_URL + "/api/v5/updates/ws?" + urlencode({"access_token": self.access_token})
                 socket = await owner.http.connect(url.replace("https://", "wss://", 1), self.BASE_URL)
                 try:
@@ -1135,8 +1133,12 @@ class PandoraClient(ExternalClient):
             self.publish(self.initial_records)
             self.initial_records = {}
             self.devices_ready.set()
-            delay = self.interval
+            # A push stream can recover faster than a five-minute polling
+            # period. Keep retry backoff separate from the polling providers.
+            reconnect_initial_delay = 15
+            delay = reconnect_initial_delay
             while self._running:
+                started = monotonic()
                 try:
                     async with self._io_lock:
                         await self._alive()
@@ -1160,7 +1162,12 @@ class PandoraClient(ExternalClient):
                         break
                     self._lost()
                     self.reconnect_count += 1
-                    retry = retry_delay(exc.headers.get("Retry-After")) if isinstance(exc, aiohttp.ClientResponseError) and exc.headers else 0
+                    if monotonic() - started >= 180:
+                        delay = reconnect_initial_delay
+                    retry = getattr(exc, "retry_after", 0) or 0
+                    if isinstance(exc, aiohttp.ClientResponseError):
+                        retry = max(retry, retry_delay((exc.headers or {}).get("Retry-After")),
+                                    60 if exc.status == 429 else 0)
                     await asyncio.sleep(max(delay, retry) + uniform(0, 10))
                     if not self._running:
                         break
@@ -1174,6 +1181,19 @@ class PandoraClient(ExternalClient):
                         break
                     except AccessDenied:
                         break
+                    except aiohttp.ClientResponseError as refresh_error:
+                        if refresh_error.status == 401:
+                            self.auth_failed_callback()
+                            break
+                        if refresh_error.status == 403:
+                            break
+                        if refresh_error.status in (429, 503):
+                            retry = retry_delay((refresh_error.headers or {}).get("Retry-After"))
+                            delay_floor = 60 if refresh_error.status == 429 else 0
+                            await asyncio.sleep(max(delay_floor, retry) + uniform(0, 10))
+                    except CloudError as refresh_error:
+                        if refresh_error.retry_after:
+                            await asyncio.sleep(refresh_error.retry_after + uniform(0, 10))
                     except Exception:
                         continue
         finally:

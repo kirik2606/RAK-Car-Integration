@@ -73,6 +73,25 @@ async def run():
         await asyncio.sleep(0.85)
         assert coordinator.devices[1]["accum_voltage"] == 12.2
         print("PASS: trailing flush, elapsed ms:", round((perf_counter() - start) * 1000, 1))
+        # A coalesced voltage must carry its own sample time, even while
+        # another car publishes and causes entities to refresh.
+        voltage_state = {**coordinator.devices[1]}
+        old_measurement, new_measurement = now - timedelta(seconds=2), now - timedelta(seconds=1)
+        client.field_measured_at = {1: {"accum_voltage": old_measurement}}
+        coordinator.handle_device_update(1, voltage_state)
+        coordinator._flush(1)
+        client.field_measured_at[1]["accum_voltage"] = new_measurement
+        coordinator.handle_device_update(1, {**voltage_state, "accum_voltage": 12.4})
+        coordinator.handle_device_update(2, {"connection_state": "Connected"})
+        assert voltage.native_value == 12.2
+        assert voltage.extra_state_attributes["vehicle_measured_at"] == old_measurement.isoformat()
+        coordinator._flush(1)
+        assert voltage.native_value == 12.4
+        assert voltage.extra_state_attributes["vehicle_measured_at"] == new_measurement.isoformat()
+        # Restore the original snapshot for the age/disconnect checks below.
+        client.field_measured_at[1]["accum_voltage"] = old_measurement
+        coordinator.handle_device_update(1, voltage_state)
+        coordinator._flush(1)
         # An expiry is a local policy, not a cloud disconnection or source timestamp.
         coordinator.observed_monotonic[1]["speed"] = monotonic() - 121
         client.field_observed_monotonic[1]["speed"] = coordinator.observed_monotonic[1]["speed"]

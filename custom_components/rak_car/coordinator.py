@@ -29,6 +29,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.devices = {}
         self.observed = {}
         self.observed_monotonic = {}
+        self.measured = {}
         self._pending = {}
         self._flushes = {}
         self._age_timer = None
@@ -65,6 +66,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                 self.devices.pop(current, None)
                 self.observed.pop(current, None)
                 self.observed_monotonic.pop(current, None)
+                self.measured.pop(current, None)
                 self._connection_epoch.pop(current, None)
         self._recompute_stale()
         self.async_set_updated_data(self.devices)
@@ -91,7 +93,8 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         previous = self.devices.get(device_id)
         observed = dict(self.client.field_observed_at.get(device_id, {}))
         received = dict(self.client.field_observed_monotonic.get(device_id, {}))
-        self._pending[device_id] = (state, observed, received)
+        measured = dict(getattr(self.client, "field_measured_at", {}).get(device_id, {}))
+        self._pending[device_id] = (state, observed, received, measured)
         immediate = previous is None or any(
             previous.get(key) != state.get(key) or (key in previous) != (key in state)
             for key in (previous.keys() | state.keys()) - SLOW_FIELDS - {"last_update"}
@@ -113,13 +116,14 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         pending = self._pending.pop(device_id, None)
         if pending is None:
             return
-        state, observed, received = pending
+        state, observed, received, measured = pending
         previous = self.devices.get(device_id, {})
         if previous.get("connection_state") != state.get("connection_state"):
             self._connection_epoch[device_id] = received.get("connection_state", monotonic())
         self.devices = {**self.devices, device_id: state}
         self.observed = {**self.observed, device_id: observed}
         self.observed_monotonic = {**self.observed_monotonic, device_id: received}
+        self.measured = {**self.measured, device_id: measured}
         self._recompute_stale()
         self.published_events += 1
         self.async_set_updated_data(self.devices)
@@ -158,7 +162,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         observed = self.observed.get(device_id, {}).get(key)
         quality = ("stale" if (device_id, key) in self._stale else
                    "unverified" if observed is not None else "unknown")
-        measured = getattr(self.client, "field_measured_at", {}).get(device_id, {}).get(key)
+        measured = self.measured.get(device_id, {}).get(key)
         if measured is not None and (dt_util.utcnow() - measured).total_seconds() > getattr(
             self.client, "max_observation_age", MAX_OBSERVATION_AGE
         ):
@@ -193,6 +197,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.devices = {}
         self.observed = {}
         self.observed_monotonic = {}
+        self.measured = {}
         self._stale.clear()
         self._connection_epoch.clear()
         self.async_set_updated_data(self.devices)

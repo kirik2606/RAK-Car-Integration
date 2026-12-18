@@ -6,13 +6,21 @@ import json
 import logging
 import ssl
 import time
+from urllib.parse import urlsplit
 
 import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
 MAX_BODY = 1024 * 1024
-# Process-local provider cooldown shared by config flow and all entries.
-_retry_not_before = 0.0
+# Process-local cooldown per provider, shared by its config flow and all
+# entries. A provider's identity and API hosts share the same limit.
+_retry_not_before = {}
+_STARLINE_HOSTS = frozenset({"id.starline.ru", "developer.starline.ru"})
+
+
+def _provider(url):
+    host = urlsplit(url).hostname
+    return "starline" if host in _STARLINE_HOSTS else host
 
 
 class CloudError(Exception):
@@ -62,23 +70,22 @@ def retry_delay(value):
             return 0
 
 
-def check_status(status, headers):
+def check_status(status, headers, provider=None):
     if status == 401:
         raise TokenRejected("Cloud rejected authentication", status=status)
     if status == 403:
         raise AccessDenied("Cloud refused access", status=status)
     if status == 429 or status == 503:
-        global _retry_not_before
         delay = retry_delay(headers.get("Retry-After"))
         delay = max(60, delay) if status == 429 else delay
-        _retry_not_before = max(_retry_not_before, time.monotonic() + delay)
+        _retry_not_before[provider] = max(_retry_not_before.get(provider, 0), time.monotonic() + delay)
         raise CloudError("Cloud temporarily unavailable", delay, status=status)
     if status != 200:
         raise CloudError("Unexpected cloud HTTP status", status=status)
 
 
-def require_cooldown_complete():
-    remaining = _retry_not_before - time.monotonic()
+def require_cooldown_complete(provider=None):
+    remaining = _retry_not_before.get(provider, 0) - time.monotonic()
     if remaining > 0:
         raise CloudError("Cloud cooldown active", remaining)
 
@@ -95,12 +102,13 @@ class CloudHTTP:
             self.event_log.add("http_status", status=status)
 
     async def request(self, method, url, **kwargs):
-        require_cooldown_complete()
+        provider = _provider(url)
+        require_cooldown_complete(provider)
         try:
             async with self.session.request(method, url, allow_redirects=False,
                                             timeout=aiohttp.ClientTimeout(total=15), **kwargs) as response:
                 self._record_status(response.status)
-                check_status(response.status, response.headers)
+                check_status(response.status, response.headers, provider)
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
                     body.extend(chunk)
@@ -117,7 +125,8 @@ class CloudHTTP:
             raise CloudError("Cloud HTTP transport failed") from None
 
     async def connect(self, url, origin, *, headers=None):
-        require_cooldown_complete()
+        provider = _provider(url)
+        require_cooldown_complete(provider)
         # websockets handles the WSS protocol; disable redirects by rejecting
         # handshake redirect processing. A redirect is a protocol change, not a retry.
         from websockets.asyncio.client import connect
@@ -142,7 +151,7 @@ class CloudHTTP:
                                        max_size=MAX_BODY, ping_interval=20)
         except InvalidStatus as exc:
             self._record_status(exc.response.status_code)
-            check_status(exc.response.status_code, exc.response.headers)
+            check_status(exc.response.status_code, exc.response.headers, provider)
             raise CloudError("WebSocket handshake failed") from None
         except (WebSocketException, TimeoutError, OSError):
             raise CloudError("Cloud WebSocket transport failed") from None
