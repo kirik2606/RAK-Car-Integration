@@ -1,0 +1,100 @@
+name: Promote exactly tested RAK Car Integration 2.0.5
+on:
+  push:
+    branches: ['release-promote/car-2.0.5-0dd3c27']
+    paths: ['.github/workflows/promote-car-2.0.5-0dd3c27.yml']
+permissions: {}
+concurrency:
+  group: rak-car-immutable-promotion-2.0.5
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release-promote/car-2.0.5-0dd3c27' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: kirik2606/RAK-Car-Integration
+      TARGET: 0dd3c27c3d7d8b17e452d773012a6a6d574a44e2
+      TAG: v2.0.5
+      PREVIOUS: v2.0.4
+      RUN_ID: '50484887319'
+      ART_ID: '17308537355'
+      WRAPPER: f402aced17e8f8528b288505f1102d332723e0319bc772efe17752a4eacc6b75
+      INNER: 89694b7d8519a0b946fa31e21db5844710d996929eec039de3ba8a7eedf50d0f
+    steps:
+      - name: Verify pinned CI and exact archive, then publish the stable release
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          require_absent() {
+            local http
+            http="$(curl -sS -o /dev/null --write-out '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/$1")"
+            test "$http" = 404
+          }
+
+          verify_release() {
+            test "$(gh api "repos/$REPO/git/ref/tags/$TAG" --jq .object.sha)" = "$TARGET"
+            gh api "repos/$REPO/releases/tags/$TAG" | jq -e --arg tag "$TAG" '
+              .tag_name == $tag and (.draft | not) and (.prerelease | not) and
+              ([.assets[].name] | sort) == ["rak_car.zip", "rak_car.zip.sha256"]
+            ' >/dev/null
+            test "$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" = "$TAG"
+            mkdir -p "$RUNNER_TEMP/verify"
+            gh release download "$TAG" --repo "$REPO" --pattern 'rak_car.zip' --pattern 'rak_car.zip.sha256' --dir "$RUNNER_TEMP/verify"
+            (cd "$RUNNER_TEMP/verify"; sha256sum -c rak_car.zip.sha256; test "$(sha256sum rak_car.zip | cut -d ' ' -f1)" = "$INNER")
+          }
+
+          latest="$(gh api "repos/$REPO/releases/latest" --jq .tag_name)"
+          if [[ "$latest" == "$TAG" ]]; then
+            verify_release
+            echo "Exact stable release already exists; no changes made."
+            exit 0
+          fi
+          test "$latest" = "$PREVIOUS"
+          require_absent "repos/$REPO/git/ref/tags/$TAG"
+          require_absent "repos/$REPO/releases/tags/$TAG"
+
+          gh api "repos/$REPO/actions/runs/$RUN_ID" | jq -e --arg commit "$TARGET" '
+            .head_sha == $commit and .status == "completed" and .conclusion == "success"
+          ' >/dev/null
+          gh api "repos/$REPO/actions/artifacts/$ART_ID" | jq -e --arg commit "$TARGET" --arg digest "sha256:$WRAPPER" --arg run "$RUN_ID" '
+            .workflow_run.head_sha == $commit and (.workflow_run.id | tostring) == $run and
+            .name == "rak-car-2.0.5-validated-package" and .digest == $digest and (.expired | not)
+          ' >/dev/null
+
+          cd "$RUNNER_TEMP"
+          gh api "repos/$REPO/actions/artifacts/$ART_ID/zip" > candidate.zip
+          test "$(sha256sum candidate.zip | cut -d ' ' -f1)" = "$WRAPPER"
+          python3 - <<'PY'
+          from hashlib import sha256
+          from io import BytesIO
+          import json, os
+          from pathlib import Path
+          import zipfile
+          with zipfile.ZipFile("candidate.zip") as outer:
+              assert sorted(outer.namelist()) == ["rak_car.zip", "rak_car.zip.sha256"]
+              assert outer.testzip() is None
+              bits = outer.read("rak_car.zip")
+              sidecar = outer.read("rak_car.zip.sha256")
+          expected = os.environ["INNER"]
+          assert sha256(bits).hexdigest() == expected
+          assert sidecar.decode().strip().split() == [expected, "rak_car.zip"]
+          with zipfile.ZipFile(BytesIO(bits)) as inner:
+              assert inner.testzip() is None and len(inner.namelist()) == 46
+              assert all(not name.startswith("/") and ".." not in name.split("/") for name in inner.namelist())
+              assert json.loads(inner.read("manifest.json"))["version"] == "2.0.5"
+          Path("rak_car.zip").write_bytes(bits)
+          Path("rak_car.zip.sha256").write_bytes(sidecar)
+          PY
+          gh api -H 'Accept: application/vnd.github.raw+json' "repos/$REPO/contents/docs/RELEASE_2.0.5.md?ref=$TARGET" > release-notes.md
+          test -s release-notes.md
+          test "$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" = "$PREVIOUS"
+          require_absent "repos/$REPO/git/ref/tags/$TAG"
+          require_absent "repos/$REPO/releases/tags/$TAG"
+          gh release create "$TAG" --repo "$REPO" --target "$TARGET" --title 'RAK Car Integration 2.0.5' --notes-file release-notes.md --latest=true rak_car.zip rak_car.zip.sha256
+          verify_release
