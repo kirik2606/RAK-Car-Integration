@@ -42,6 +42,7 @@ async def async_setup_entry(
         device_name = device_info.get('name', f"RakCar {device_id}") if device_info else f"RakCar {device_id}"
         device_model = device_info.get('model', 'Unknown') if device_info else 'Unknown'
 
+        entities.append(RakCarRefreshButton(coordinator, device_id, device_name, device_model))
         for button_key, (name, command, icon) in BUTTON_TYPES.items():
             if not provider_supports_command(coordinator, device_id, command):
                 continue
@@ -61,6 +62,37 @@ async def async_setup_entry(
         return entities
 
     register_device_entities(entry, coordinator, async_add_entities, factory)
+
+
+class RakCarRefreshButton(CoordinatorEntity, ButtonEntity):
+    """Request a read on this exact car without issuing vehicle commands."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "refresh_data"
+    _attr_icon = "mdi:refresh"
+
+    def __init__(self, coordinator, device_id, device_name, device_model):
+        super().__init__(coordinator)
+        self._device_id = device_id
+        self._attr_unique_id = f"rak_car_{device_id}_refresh_data"
+        self.entity_id = f"button.rak_car_{device_id}_refresh_data"
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, str(device_id))},
+            "name": device_name,
+            "manufacturer": getattr(coordinator.client, "manufacturer", "Vehicle telematics"),
+            "model": device_model,
+            "suggested_area": "Garage",
+        }
+
+    @property
+    def available(self):
+        return self.coordinator.vehicle_refresh_supported(self._device_id)
+
+    async def async_press(self):
+        status = await self.coordinator.async_request_vehicle_refresh(self._device_id, lambda: True)
+        if status not in {"accepted", "reused"}:
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key=(
+                "vehicle_refresh_deferred" if status == "deferred" else "vehicle_refresh_unavailable"))
 
 
 class RakCarButton(CoordinatorEntity, ButtonEntity):

@@ -85,6 +85,29 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
     def catalog(self):
         return self._catalog
 
+    def _catalog_has_vehicle(self, device_id):
+        return any(type(info.get("device_id")) is type(device_id)
+                   and info["device_id"] == device_id for info in self.catalog)
+
+    @callback
+    def vehicle_refresh_supported(self, device_id):
+        supported = getattr(self.client, "vehicle_refresh_supported", None)
+        return bool(self._catalog_has_vehicle(device_id) and callable(supported)
+                    and supported(device_id) is True)
+
+    async def async_request_vehicle_refresh(self, device_id, authorize):
+        """One scoped read; never treat admission as a fresh vehicle snapshot."""
+        client = self.client
+        request = getattr(client, "async_request_vehicle_refresh", None)
+        if not callable(request) or not callable(authorize) or not self.vehicle_refresh_supported(device_id):
+            return "unavailable"
+
+        def current_authorization():
+            return (self.client is client and self._catalog_has_vehicle(device_id)
+                    and authorize() is True)
+
+        return await request(device_id, current_authorization)
+
     @callback
     def handle_device_update(self, device_id, snapshot) -> None:
         if str(device_id) in self._hidden_devices:

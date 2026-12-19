@@ -148,5 +148,20 @@
     "abort": {
       "no_vehicles": "Нет обнаруженных автомобилей. Загрузите интеграцию и повторите попытку."
     }
+  },
+  "entity": {
+    "button": {
+      "refresh_data": {
+        "name": "Обновить данные"
+      }
+    }
+  },
+  "exceptions": {
+    "vehicle_refresh_deferred": {
+      "message": "Обновление пока недоступно. Дождитесь следующего опроса."
+    },
+    "vehicle_refresh_unavailable": {
+      "message": "Обновление данных недоступно."
+    }
   }
 }

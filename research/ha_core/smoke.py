@@ -1,5 +1,6 @@
 """HA Core real-runtime smoke test. Network disabled by Docker."""
 import asyncio
+import json
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 from time import perf_counter, monotonic
@@ -11,12 +12,13 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, Context
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
+from custom_components import rak_car
 from custom_components.rak_car.const import CONF_TECEL_REMOTE_START_MINUTES_VERIFIED
 from custom_components.rak_car.coordinator import RakCarDataUpdateCoordinator
 from custom_components.rak_car.sensor import RakCarSensor
 from custom_components.rak_car.binary_sensor import RakCarBinarySensor
 from custom_components.rak_car.device_tracker import RakCarDeviceTracker
-from custom_components.rak_car.button import RakCarButton
+from custom_components.rak_car.button import RakCarButton, RakCarRefreshButton
 from homeassistant.exceptions import HomeAssistantError
 from unittest.mock import AsyncMock
 from custom_components.rak_car.config_flow import ConfigFlow
@@ -63,6 +65,37 @@ async def run():
                 await button.async_press()
             assert send.await_count == 3
             send.assert_awaited_with(1, "GuardOn")
+        # The real native HA button uses the same exact, read-only coordinator
+        # admission as the gateway. Accepted does not write or age HA state.
+        coordinator.handle_catalog([{"device_id": 1, "name": "Synthetic"}])
+        client._session_discovered = client.watch_confirmed = True
+        client.devices = [{"device_id": 1}]
+        client.websocket = SimpleNamespace(send=AsyncMock(), close=AsyncMock())
+        refresh_button = RakCarRefreshButton(coordinator, 1, "Synthetic", "Test")
+        assert refresh_button.translation_key == "refresh_data"
+        assert refresh_button.unique_id == "rak_car_1_refresh_data"
+        assert refresh_button.entity_id == "button.rak_car_1_refresh_data" and refresh_button.available
+        strings = Path(rak_car.__file__).parent
+        translated = json.loads((strings / "translations/ru.json").read_text())
+        assert translated["entity"]["button"]["refresh_data"]["name"] == "Обновить данные"
+        old_receipt = sensor.extra_state_attributes["field_observed_at"]
+        await refresh_button.async_press()
+        assert await coordinator.async_request_vehicle_refresh(1, lambda: True) == "reused"
+        assert await coordinator.async_request_vehicle_refresh(2, lambda: True) == "unavailable"
+        await client._manual_watch_task
+        client.websocket.send.assert_awaited_once()
+        transport = json.loads(client.websocket.send.call_args.args[0].rstrip("\x1e"))
+        assert transport["target"] == "WatchDevice" and transport["arguments"] == [{"device_ids": [1], "keep_offline": True}]
+        assert sensor.extra_state_attributes["field_observed_at"] == old_receipt
+        await client._handle_record({"type": 3, "invocationId": transport["invocationId"], "result": True})
+        try:
+            await refresh_button.async_press()
+        except HomeAssistantError as error:
+            assert error.translation_key == "vehicle_refresh_deferred"
+        else:
+            raise AssertionError("Native button did not report deferred")
+        client._manual_watch_replay_until = 0  # Below: independent fixture events.
+        print("PASS: real HA refresh button, exact target, reuse, deferred, no fabricated freshness")
         # Low-priority updates coalesce without resetting the trailing deadline.
         client.field_observed_at[1]["accum_voltage"] = now
         client.field_observed_monotonic[1]["accum_voltage"] = monotonic()

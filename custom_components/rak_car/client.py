@@ -110,6 +110,11 @@ class RakCarClient:
         self._command_refresh_targets = {}
         self._command_refresh_invocation = None
         self._command_refresh_not_before = 0.0
+        self._manual_watch_lock = asyncio.Lock()
+        self._manual_watch_task = None
+        self._manual_watch_invocation = None
+        self._manual_watch_replay_until = 0.0
+        self._initial_watch_not_before = 0.0
 
         # Track GetDevices invocation id to detect its response
         self.get_devices_invocation_id: Optional[str] = None
@@ -324,8 +329,60 @@ class RakCarClient:
             "target": "WatchDevice",
             "arguments": [{"device_ids": device_ids, "keep_offline": True}]
         }
+        self._initial_watch_not_before = time.monotonic() + 10
         await asyncio.wait_for(self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'), 5)
         _LOGGER.debug("Cloud operation detail omitted")
+
+    def vehicle_refresh_supported(self, device_id):
+        return (type(device_id) is int and self.websocket is not None
+                and self.watch_confirmed and self._session_discovered and not self.access_denied
+                and any(d["device_id"] == device_id for d in self.devices))
+
+    async def async_request_vehicle_refresh(self, device_id, authorize):
+        if not self.vehicle_refresh_supported(device_id) or not callable(authorize) or authorize() is not True:
+            return "unavailable"
+        now = time.monotonic()
+        if (self._manual_watch_task is not None or
+                (self._manual_watch_invocation is not None and now < self._manual_watch_replay_until)):
+            return "reused"
+        if (now < max(self._command_refresh_not_before, self._initial_watch_not_before)
+                or self._command_refresh_task is not None
+                or self.watch_invocation_id is not None or self._busy_devices):
+            return "deferred"
+        socket = self.websocket
+        watched = tuple(d["device_id"] for d in self.devices)
+        self._manual_watch_task = asyncio.create_task(self._run_manual_watch(device_id, socket, watched, authorize))
+        return "accepted"
+
+    async def _run_manual_watch(self, device_id, socket, watched, authorize):
+        try:
+            async with self._manual_watch_lock:
+                if (self.websocket is not socket or not self.vehicle_refresh_supported(device_id)
+                        or watched != tuple(d["device_id"] for d in self.devices)
+                        or time.monotonic() < max(self._command_refresh_not_before, self._initial_watch_not_before)
+                        or self._command_refresh_task is not None or self.watch_invocation_id is not None
+                        or self._busy_devices or authorize() is not True):
+                    return
+                # Reassert the exact existing inexpensive background watch.
+                # This is not a new subscription list, wake or vehicle command.
+                self.invocation_counter += 1
+                invocation = str(self.invocation_counter)
+                self._manual_watch_invocation = invocation
+                deadline = time.monotonic() + 10
+                self._command_refresh_not_before = deadline
+                self._manual_watch_replay_until = deadline
+                request = {"type": 1, "invocationId": invocation, "target": "WatchDevice",
+                           "arguments": [{"device_ids": list(watched), "keep_offline": True}]}
+                # Use the same bounded socket send as the original watch.
+                async with asyncio.timeout(5):
+                    await socket.send(json.dumps(request) + "\x1e")
+        except (TimeoutError, OSError, CloudError, ConnectionClosed):
+            self._manual_watch_invocation = None
+        except Exception as exc:
+            self._manual_watch_invocation = None
+            _LOGGER.debug("Manual watch unavailable (%s)", type(exc).__name__)
+        finally:
+            self._manual_watch_task = None
 
     command_session_independent = True
 
@@ -554,21 +611,34 @@ class RakCarClient:
             patch = {**patch, "engine_running": tecel_engine_running(patch["ignition_switch"])}
         now = datetime.now(timezone.utc)
         received = time.monotonic()
+        # A reasserted subscription can replay an identical snapshot. Tecel
+        # does not expose a trusted per-field clock for these EventObject fields;
+        # do not change last-known clocks merely because a cache replay arrived.
+        manual_replay = received < self._manual_watch_replay_until
+        learned = False
         for key, value in patch.items():
             if isinstance(value, dict):
                 observed.pop(key, None)
                 monotonic.pop(key, None)
+                previous_parts = previous.get(key)
                 for sub in value:
                     path = f"{key}.{sub}"
+                    if (manual_replay and path in observed and isinstance(previous_parts, dict)
+                            and sub in previous_parts and previous_parts[sub] == value[sub]):
+                        continue
                     observed[path] = now
                     monotonic[path] = received
+                    learned = True
             else:
+                if manual_replay and key in observed and key in previous and previous[key] == value:
+                    continue
                 for old in list(observed):
                     if old.startswith(key + "."):
                         del observed[old]
                         monotonic.pop(old, None)
                 observed[key] = now
                 monotonic[key] = received
+                learned = True
         snapshot = merge_state(previous, patch)
         if snapshot.get("sim_2_is_plugged") is False or snapshot.get("is_dual_sim") is False:
             for key in ("sim_2_vendor", "balance_sim2", "gsm_level_sim2"):
@@ -583,7 +653,7 @@ class RakCarClient:
             self.event_log.add("first_telemetry", stage="receive")
         if "connection_state" in patch and previous.get("connection_state") != patch["connection_state"]:
             self.event_log.add("vehicle_connection_changed", stage="receive")
-        if self.watch_confirmed:
+        if self.watch_confirmed and (not manual_replay or learned or snapshot != previous):
             self._state_callback(device_id, snapshot)
 
     async def _handle_record(self, data):
@@ -609,6 +679,10 @@ class RakCarClient:
         if future is not None and not future.done():
             self.schema_evidence.inventory.observe("command_result", result)
             future.set_result(completion_outcome(result, error))
+        if invocation_id == self._manual_watch_invocation:
+            self._manual_watch_invocation = None
+            self.event_log.add("manual_watch_rejected" if failed else "manual_watch_ack")
+            return  # ACK delivers no new telemetry and never alters watch state.
         if invocation_id == self._command_refresh_invocation:
             self._command_refresh_invocation = None
             self.event_log.add("command_refresh_rejected" if failed else "command_refresh_ack")
@@ -701,6 +775,12 @@ class RakCarClient:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _disconnect(self):
+        manual, self._manual_watch_task = self._manual_watch_task, None
+        if manual is not None:
+            manual.cancel()
+            await asyncio.gather(manual, return_exceptions=True)
+        self._manual_watch_invocation = None
+        self._manual_watch_replay_until = 0.0
         task, self._command_refresh_task = self._command_refresh_task, None
         self._command_refresh_targets.clear()
         if task is not None:

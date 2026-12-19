@@ -84,6 +84,9 @@ class ExternalClient:
         self._guard_refresh_pending = {}
         self._guard_refresh_not_before = 0.0
         self._provider_not_before = 0.0
+        self._telemetry_not_before = 0.0
+        self._provider_polling = False
+        self._manual_telemetry_task = None
         self.stage = "authentication"
         self.websocket = None  # legacy reconnect service never touches another provider
         self.command_attempts = 0
@@ -116,11 +119,73 @@ class ExternalClient:
                 await self._authenticate()
                 self.stage = "discovery"
                 self.initial_records = await self.refresh()
+                self._telemetry_not_before = monotonic() + self.interval
         except TokenRejected:
             raise InvalidCredentials("Provider authentication rejected") from None
         except (aiohttp.ClientError, TimeoutError, OSError):
             raise CloudError("Provider unavailable") from None
         self.stage = "ready"
+
+    def vehicle_refresh_supported(self, device_id):
+        # A recently discovered but sleeping vehicle is still readable from
+        # its own account. No physical online/state predicate or wake command.
+        return self._running and self._ready and device_id in self.records
+
+    async def async_request_vehicle_refresh(self, device_id, authorize):
+        if not self.vehicle_refresh_supported(device_id) or not callable(authorize) or authorize() is not True:
+            return "unavailable"
+        if self._provider_polling or self._manual_telemetry_task is not None:
+            return "reused"
+        if self._io_lock.locked() or monotonic() < max(self._provider_not_before, self._telemetry_not_before):
+            return "deferred"
+        self._manual_telemetry_task = asyncio.create_task(self._run_manual_telemetry(device_id, authorize))
+        return "accepted"
+
+    async def _run_manual_telemetry(self, device_id, authorize):
+        try:
+            async with self._io_lock:
+                if (not self.vehicle_refresh_supported(device_id)
+                        or monotonic() < max(self._provider_not_before, self._telemetry_not_before)
+                        or authorize() is not True):
+                    return
+                before = {key: dict(fields) for key, fields in self.field_measured_at.items()}
+                try:
+                    async with asyncio.timeout(90):
+                        records = await self.refresh()
+                    # Reuse the ordinary authorized account batch; the owning
+                    # HA entry publishes only its original per-car identities.
+                    if self._running:
+                        self.publish(records, fresh=self._manual_telemetry_fresh(records, before))
+                finally:
+                    self._telemetry_not_before = monotonic() + self.interval
+        except (InvalidCredentials, TokenRejected):
+            self._running = False
+            self._lost()
+            self.auth_failed_callback()
+        except AccessDenied:
+            self._running = False
+            self._lost()
+        except CloudError as exc:
+            if exc.retry_after:
+                self._respect_provider_cooldown(exc.retry_after)
+        except Exception as exc:
+            _LOGGER.debug("Manual cloud read unavailable (%s)", type(exc).__name__)
+        finally:
+            self._manual_telemetry_task = None
+
+    def _manual_telemetry_fresh(self, records, before):
+        # A changed value is handled by normal publication. A replay of the
+        # same value can renew the field only with a newer provider clock.
+        return {key: {path for path, stamp in self.field_measured_at.get(key, {}).items()
+                      if path not in before.get(key, {}) or stamp > before[key][path]}
+                for key in records}
+
+    async def _cancel_manual_telemetry(self):
+        if self._manual_telemetry_task is not None:
+            task = self._manual_telemetry_task
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self._manual_telemetry_task = None
 
     async def _authenticate(self):
         raise NotImplementedError
@@ -528,16 +593,27 @@ class ExternalClient:
             self.devices_ready.set()
             delay = self.interval
             while self._running:
-                await asyncio.sleep(max(delay, self._provider_not_before - monotonic()))
+                next_at = max(self._provider_not_before, self._telemetry_not_before)
+                await asyncio.sleep(max(delay, next_at - monotonic()))
                 if not self._running:
                     break
                 try:
+                    if self._manual_telemetry_task is not None:
+                        await asyncio.shield(self._manual_telemetry_task)
+                        delay = 0
+                        continue
                     async with self._io_lock:
-                        if monotonic() < self._provider_not_before:
-                            delay = 0  # While waiting, another read/command received a cooldown.
+                        if (self._manual_telemetry_task is not None
+                                or monotonic() < max(self._provider_not_before, self._telemetry_not_before)):
+                            delay = 0
                             continue
-                        async with asyncio.timeout(90):
-                            records = await self.refresh()
+                        self._provider_polling = True
+                        try:
+                            async with asyncio.timeout(90):
+                                records = await self.refresh()
+                        finally:
+                            self._provider_polling = False
+                            self._telemetry_not_before = monotonic() + self.interval
                     self.publish(records, fresh=getattr(self, "fresh_paths", None))
                     delay = self.interval
                 except (InvalidCredentials, TokenRejected):
@@ -556,10 +632,13 @@ class ExternalClient:
             self._running = False
             refresh_task.cancel()
             await asyncio.gather(refresh_task, return_exceptions=True)
+            await self._cancel_manual_telemetry()
             self._lost()
 
     def stop(self):
         self._running = False
+        if self._manual_telemetry_task is not None:
+            self._manual_telemetry_task.cancel()
         self._lost()
 
 
@@ -1298,9 +1377,12 @@ class PandoraClient(ExternalClient):
         from pandora_cas.errors import AuthenticationError
 
         try:
-            await self.account.async_request_updates(timestamp=-1)
+            changed, _ = await self.account.async_request_updates(timestamp=-1)
         except AuthenticationError:
             raise InvalidCredentials("Pandora authentication rejected") from None
+        self._http_refresh_fields = {self.device_key(device_id): {
+            path for path, attr in self._OBSERVATION_FIELDS.items() if attr in attrs
+        } for device_id, attrs in changed.items()}
         records = {}
         for device in self.account.devices.values():
             item = self._record(device)
@@ -1308,6 +1390,11 @@ class PandoraClient(ExternalClient):
                 key, record = item
                 records[key] = record
         return records
+
+    def _manual_telemetry_fresh(self, records, before):
+        # Pandora's SDK reports the matching field list; its merged device
+        # snapshot is not in itself proof of a new source sample.
+        return getattr(self, "_http_refresh_fields", {})
 
     def _state_changed(self, device, state, changes):
         if not self._running:
@@ -1403,8 +1490,13 @@ class PandoraClient(ExternalClient):
                     delay = min(3600, delay * 2)
                     try:
                         async with self._io_lock:
-                            async with asyncio.timeout(60):
-                                self.publish(await self.refresh())
+                            self._provider_polling = True
+                            try:
+                                async with asyncio.timeout(60):
+                                    self.publish(await self.refresh())
+                            finally:
+                                self._provider_polling = False
+                                self._telemetry_not_before = monotonic() + self.interval
                     except (AuthenticationError, InvalidCredentials, TokenRejected):
                         self.auth_failed_callback()
                         break
@@ -1430,6 +1522,7 @@ class PandoraClient(ExternalClient):
             refresh_task.cancel()
             alive_task.cancel()
             await asyncio.gather(refresh_task, alive_task, return_exceptions=True)
+            await self._cancel_manual_telemetry()
             self._guard_refresh_pending.clear()
             self._lost()
 

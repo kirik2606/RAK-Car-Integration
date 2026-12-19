@@ -148,5 +148,20 @@
     "abort": {
       "no_vehicles": "No vehicles discovered. Load the integration and try again."
     }
+  },
+  "entity": {
+    "button": {
+      "refresh_data": {
+        "name": "Refresh data"
+      }
+    }
+  },
+  "exceptions": {
+    "vehicle_refresh_deferred": {
+      "message": "Refresh is deferred. Wait for the next allowed read."
+    },
+    "vehicle_refresh_unavailable": {
+      "message": "Vehicle data refresh is unavailable."
+    }
   }
 }
