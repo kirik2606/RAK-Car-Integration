@@ -57,7 +57,7 @@ def tecel_engine_observation(state, observed):
 
 
 def binary_value(key, value):
-    if key in {"engine_running", "doors", "siren"}:
+    if key in {"engine_running", "doors", "siren", "remote_start", "program_neutral"}:
         return value if type(value) is bool else None
     if not isinstance(value, str) or value.strip().lower() in _UNKNOWN:
         return None
@@ -70,7 +70,9 @@ def binary_value(key, value):
     if key == "alarm":
         return value != "Off"
     if key == "ignition_switch":
-        return value not in {"EngineOffNoKey", "EngineOff"}
+        if value in ("EngineOn", "EngineStarted"):
+            return True
+        return False if value in ("EngineOffNoKey", "EngineOff") else None
     if key == "geo.gps_state":
         return value == "Actual"
     if key == "parking_brake":
@@ -92,6 +94,14 @@ def number_value(value, minimum=None, maximum=None):
     if maximum is not None and value > maximum:
         return None
     return value
+
+
+def remote_start_whole(value, maximum):
+    """Provider counter display only; reject coercion, bool and fractional values."""
+    if type(value) not in (int, float):
+        return None
+    numeric = number_value(value, 0, maximum)
+    return int(numeric) if numeric is not None and numeric.is_integer() else None
 
 
 def gsm_percent(value):

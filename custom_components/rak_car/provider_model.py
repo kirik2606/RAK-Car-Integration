@@ -3,6 +3,7 @@
 Only explicit, documented values are projected. A missing value is not false.
 RAK sensor keys are retained; provider-specific IDs cannot collide.
 """
+from datetime import datetime, timezone
 from math import isfinite
 
 PROVIDERS = {"prizrak": "Призрак (TEC)", "pandora": "Pandora / PanDECT",
@@ -49,6 +50,58 @@ def with_lock_fallback(snapshot, native_lock=False):
     return out
 
 
+def starline_boolean(value):
+    """Accept the documented boolean and legacy 0/1 strings, not int enums."""
+    if type(value) is bool:
+        return value
+    if isinstance(value, str) and value in ("0", "1"):
+        return value == "1"
+    return None
+
+
+def starline_status(car):
+    """Do not substitute physical ignition, engine or session evidence."""
+    if not isinstance(car, dict):
+        return {}
+    out = {}
+    put(out, "ignition_switch", boolean(starline_boolean(car.get("run")), "EngineOn", "EngineOff"))
+    for wire, field in (("ign", "engine_running"), ("r_start", "remote_start"), ("neutral", "program_neutral")):
+        put(out, field, starline_boolean(car.get(wire)))
+    return out
+
+
+def starline_timer_sample(response, device_id, now, max_age=660, *, previous=None):
+    """Recognize the tested integer-seconds countdown in a same-vehicle v3 reply.
+
+    state.ts is only a packet/session ordering aid, not the timer's sample
+    time: a valid countdown can advance without that clock advancing.
+    """
+    data = response.get("data") if isinstance(response, dict) else None
+    if not isinstance(data, dict) or str(data.get("device_id")) != str(device_id):
+        return None
+    state = data.get("state")
+    if not isinstance(state, dict) or state.get("r_start") is not True:
+        return None
+    counter, stamp = state.get("r_start_timer"), num(state.get("ts"))
+    if (type(counter) is not int or not 0 <= counter <= 86400 or stamp is None
+            or not 0 < stamp < 4102444800 or stamp > now + 30):
+        return None
+    if now - stamp > max_age and not (previous is not None and stamp == previous[0] and counter < previous[1]):
+        return None
+    return stamp, counter
+
+
+def starline_new_timer_sample(previous, candidate):
+    """Cache repeats never renew the timer; an older packet cannot regress it."""
+    if candidate is None:
+        return False
+    if previous is None:
+        return True
+    stamp, left = candidate
+    old_stamp, old_left = previous
+    return left != old_left and (stamp > old_stamp or (stamp == old_stamp and left < old_left))
+
+
 def starline_command_payloads(raw, owned):
     """Only controls advertised by the selected device; never infer from car_state alone."""
     if not owned or not isinstance(raw, dict):
@@ -69,16 +122,17 @@ def starline_command_payloads(raw, owned):
         ("AutolaunchOn", "ign", "ign_start", "r_start", True),
         ("AutolaunchOff", "ign", "ign_stop", "r_start", False),
     ):
-        # r_start is the remote-start flag, not proof of actual RPM.
-        # Older devices expose the remote control switch as ign only.
-        observed = car.get(field, car.get("ign") if field == "r_start" else None)
-        if type(observed) is not bool:
+        # Advertised directional capabilities remain available for older
+        # devices. The shape of ign may identify a legacy control, but its
+        # value is never substituted for r_start in telemetry or decisions.
+        observed = starline_boolean(car.get(field))
+        if observed is None and not (field == "r_start" and starline_boolean(car.get("ign")) is not None):
             continue
         if toggle in types:
             result[action] = {"type": toggle, toggle: int(on)}
         elif directional in types:
             result[action] = {"type": directional, directional: 1}
-    if "ign_start" in types and type(car.get("r_start")) is bool:
+    if "ign_start" in types and starline_boolean(car.get("r_start")) is not None:
         result["AutolaunchExtend"] = {"type": "ign_start", "ign_start": 1}
     for action, field in (("TrunkOpen", "disarm_trunk"), ("SearchOn", "poke")):
         if field in types:
@@ -115,13 +169,18 @@ def starline_obd_v3(response, device_id, now):
     return result, stamp
 
 
-def starline_activity_fresh(raw, now, max_age=660):
+def starline_activity(raw):
     """Provider activity time is not a per-sensor measurement timestamp."""
     value = raw.get("ts_activity")
     if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 16:
         value = int(value)
     value = num(value)
-    return value is not None and 0 < value and -30 <= now - value <= max_age
+    return value if value is not None and 0 < value < 4102444800 else None
+
+
+def starline_activity_fresh(raw, now, max_age=660):
+    value = starline_activity(raw)
+    return value is not None and -30 <= now - value <= max_age
 
 
 def starline_state(device):
@@ -131,11 +190,8 @@ def starline_state(device):
                       "engine_temp": "temp_engine"}.items():
         put(out, key, num(getattr(device, attr, None)))
     put(out, "connection_state", boolean(device.online, "Connected", "Disconnected"))
-    put(out, "guard", boolean(car.get("arm"), "SafeGuardOn", "SafeGuardOff"))
-    put(out, "ignition_switch", boolean(car.get("run"), "EngineOn", "EngineOff"))
-    # Remote-start status is separate from ignition and from physical engine-running evidence.
-    remote = car.get("r_start", car.get("ign"))
-    put(out, "remote_start", remote if type(remote) is bool else None)
+    put(out, "guard", boolean(starline_boolean(car.get("arm")), "SafeGuardOn", "SafeGuardOff"))
+    out.update(starline_status(car))
     for key in ("hood", "trunk"):
         put(out, key, boolean(car.get(key), "Open", "Close"))
     put(out, "doors", car.get("door") if type(car.get("door")) is bool else None)
@@ -189,6 +245,11 @@ def pandora_state(device, flags):
         remote_flag = getattr(flags, "AUTOSTART_ACTIVE", None)
         if remote_flag is not None:
             out["remote_start"] = bool(bits & remote_flag)
+    remaining = getattr(state, "engine_remains", None)
+    updated = (getattr(state, "last_updated", {}) or {}).get("engine_remains")
+    if (out.get("remote_start") is True and type(remaining) is int and 0 <= remaining <= 1440
+            and type(updated) in (int, float) and 0 < updated < 4102444800):
+        out["remote_start_remaining_minutes"] = remaining
     return out
 
 
@@ -221,11 +282,18 @@ def zont_state(device, online):
         if isinstance(auto.get("state"), str) and type(out.get("engine_running")) is bool:
             out["zont_autostart_idle"] = auto["state"] == "disabled" and out["engine_running"] is False
         mode = auto.get("current_mode")
-        if isinstance(mode, dict) and type(mode.get("engine")) is bool and isinstance(auto.get("state"), str):
-            out["remote_start"] = auto["state"] == "enabled" and mode["engine"]
-        until = num(auto.get("until"))
-        if until is not None and 0 < until < 4102444800:
-            out["remote_until"] = int(until)
+        phase = auto.get("state")
+        if phase == "disabled":
+            out["remote_start"] = False
+        elif phase == "enabled" and isinstance(mode, dict) and type(mode.get("engine")) is bool:
+            out["remote_start"] = mode["engine"]
+        elif phase in ("webasto", "webasto-confirmed") and isinstance(mode, dict) and mode.get("engine") is False:
+            out["remote_start"] = False
+        # Pending/enabling/unknown phase is not proof of an inactive session.
+        until = auto.get("until")
+        if out.get("remote_start") is True and type(until) is int and 0 < until < 4102444800:
+            out["remote_until"] = until  # existing ZONT delay command representation
+            out["remote_start_until"] = datetime.fromtimestamp(until, tz=timezone.utc)
     # ZTC-5xx/7xx use the auto-ignition session; never stop a mixed
     # engine/heater session through the heater-only control.
     if isinstance(auto, dict) and auto.get("available") is True:

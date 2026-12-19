@@ -9,7 +9,8 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import CONF_TECEL_REMOTE_START_MINUTES_VERIFIED, DOMAIN
+from .state_model import remote_start_whole
 
 _LOGGER = logging.getLogger(__name__)
 # Only explicitly reviewed low-rate display fields may be coalesced.
@@ -40,6 +41,14 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self._catalog_listeners = set()
         self._catalog = []
         self._hidden_devices = set(config_entry.options.get("hidden_devices", [])) if config_entry else set()
+        choices = config_entry.options.get(CONF_TECEL_REMOTE_START_MINUTES_VERIFIED, []) if config_entry else []
+        self._tecel_minutes_vehicles = frozenset(str(item) for item in choices
+                                                 if isinstance(item, (str, int))) if isinstance(choices, list) else frozenset()
+
+    def tecel_minutes_verified(self, device_id):
+        """Per-vehicle display calibration confirmed by the owner, never a permission."""
+        return (getattr(self.client, "command_session_independent", False) is True
+                and str(device_id) in self._tecel_minutes_vehicles)
 
     @callback
     def async_add_catalog_listener(self, listener):
@@ -94,6 +103,20 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         observed = dict(self.client.field_observed_at.get(device_id, {}))
         received = dict(self.client.field_observed_monotonic.get(device_id, {}))
         measured = dict(getattr(self.client, "field_measured_at", {}).get(device_id, {}))
+        if self.tecel_minutes_verified(device_id):
+            raw_key, key = "autolaunch_remaining_time", "remote_start_remaining_minutes"
+            remaining = remote_start_whole(state.get(raw_key), 1440)
+            if remaining is not None and raw_key in observed and raw_key in received:
+                state[key] = remaining
+                # A cached copy or repeated timer reading is not a new sample.
+                if (previous is not None and previous.get(key) == remaining
+                        and key in self.observed.get(device_id, {})
+                        and key in self.observed_monotonic.get(device_id, {})):
+                    observed[key] = self.observed[device_id][key]
+                    received[key] = self.observed_monotonic[device_id][key]
+                else:
+                    observed[key] = observed[raw_key]
+                    received[key] = received[raw_key]
         self._pending[device_id] = (state, observed, received, measured)
         immediate = previous is None or any(
             previous.get(key) != state.get(key) or (key in previous) != (key in state)

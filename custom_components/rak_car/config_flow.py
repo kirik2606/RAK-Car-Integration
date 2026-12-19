@@ -14,7 +14,7 @@ from homeassistant.exceptions import HomeAssistantError, TemplateError
 from homeassistant.helpers import selector
 from homeassistant.helpers.template import Template
 
-from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
+from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD, CONF_TECEL_REMOTE_START_MINUTES_VERIFIED
 from .client import RakCarClient
 from .tecel_identity import async_tecel_client_data
 from .custom_sensor import CONF_CUSTOM_SENSORS
@@ -310,7 +310,35 @@ class CustomSensorOptionsFlow(config_entries.OptionsFlowWithReload):
         menu = ["add_custom_sensor"]
         if self._definitions():
             menu.extend(["edit_custom_sensor", "delete_custom_sensor"])
+        if self.config_entry.data.get("provider", "prizrak") == "prizrak" and self._vehicles():
+            menu.append("tecel_timer_minutes")
         return self.async_show_menu(step_id="init", menu_options=menu)
+
+    async def async_step_tecel_timer_minutes(self, user_input=None):
+        """Opt in only for vehicles whose raw timer unit the owner checked."""
+        vehicles = self._vehicles()
+        if self.config_entry.data.get("provider", "prizrak") != "prizrak" or not vehicles:
+            return await self.async_step_init()
+        key = CONF_TECEL_REMOTE_START_MINUTES_VERIFIED
+        existing = [i for i in self.config_entry.options.get(key, []) if i in vehicles]
+        errors = {}
+        if user_input is not None:
+            selected = user_input.get(key, [])
+            if isinstance(selected, list) and all(isinstance(i, str) and i in vehicles for i in selected):
+                return self.async_create_entry(
+                    title="", data={**self.config_entry.options, key: sorted(set(selected))}
+                )
+            errors["base"] = "invalid_vehicle"
+        choices = [{"value": vehicle, "label": label} for vehicle, label in vehicles.items()]
+        return self.async_show_form(
+            step_id="tecel_timer_minutes",
+            data_schema=vol.Schema({
+                vol.Optional(key, default=existing): selector.SelectSelector(selector.SelectSelectorConfig(
+                    options=choices, multiple=True, mode=selector.SelectSelectorMode.DROPDOWN,
+                )),
+            }),
+            errors=errors,
+        )
 
     def _vehicles(self):
         coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)

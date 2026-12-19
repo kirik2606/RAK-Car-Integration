@@ -61,7 +61,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(result["connection_state"], "Connected")
         self.assertEqual(result["gsm_level"], 10)
 
-    def test_starline_fuel_units_and_no_inferred_engine_state(self):
+    def test_starline_fuel_units_and_distinct_engine_state(self):
         device = SimpleNamespace(
             car_state={"arm": True, "run": False, "ign": True, "door": False},
             battery_level=12.4, temp_inner=0, temp_engine=30, online=True,
@@ -70,8 +70,8 @@ class ModelTests(unittest.TestCase):
         state = model.starline_state(device)
         self.assertEqual(state["fuel_percent"], 50)
         self.assertNotIn("fuel_level", state)
-        self.assertNotIn("engine_running", state)
-        self.assertIs(state["remote_start"], True)
+        self.assertIs(state["engine_running"], True)
+        self.assertNotIn("remote_start", state)
         self.assertEqual(state["inside_temp"], 0)
         self.assertEqual(state["geo"], {"lat": 51.0, "lon": 4.0})
         device.fuel = {"val": 45, "type": "litres"}

@@ -93,7 +93,8 @@
         "menu_options": {
           "add_custom_sensor": "Add sensor",
           "edit_custom_sensor": "Edit sensor",
-          "delete_custom_sensor": "Delete sensor"
+          "delete_custom_sensor": "Delete sensor",
+          "tecel_timer_minutes": "Prizrak: verified remote start minutes"
         }
       },
       "add_custom_sensor": {
@@ -129,6 +130,13 @@
         "description": "The selected entity will be removed from the integration.",
         "data": {
           "sensor_id": "Sensor"
+        }
+      },
+      "tecel_timer_minutes": {
+        "title": "Verified timer unit",
+        "description": "Select only vehicles for which you checked that Prizrak reports the remaining time in minutes. This affects display only and never permits a start.",
+        "data": {
+          "tecel_remote_start_minutes_vehicles": "Vehicles with verified minutes"
         }
       }
     },

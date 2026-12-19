@@ -19,7 +19,12 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
-from .provider_model import COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state, starline_activity_fresh, starline_command_payloads, starline_obd_v3, starline_state, with_lock_fallback, zont_command, zont_heater_allowed, zont_state
+from .provider_model import (
+    COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state,
+    starline_activity, starline_activity_fresh, starline_boolean, starline_command_payloads,
+    starline_new_timer_sample, starline_obd_v3, starline_state, starline_status,
+    starline_timer_sample, with_lock_fallback, zont_command, zont_heater_allowed, zont_state,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -421,15 +426,19 @@ class ExternalClient:
             fresh.add("central_lock")
         self._publish_one(key, (info, snapshot, commands, source), fresh=fresh)
 
-    def _apply_command_read(self, key, values, fields, before, pending):
+    def _apply_command_read(self, key, values, fields, before, pending, *, clear=(), fresh_paths=None):
         field = pending.get("field")
         if key not in self.records or (field is not None and
                 self.field_observed_monotonic.get(key, {}).get(field) != before[key]):
             return
         info, old, commands, source = self.records[key]
-        fresh = {name for name in fields if name in values}
-        if fresh:
-            self._publish_one(key, (info, {**old, **{name: values[name] for name in fresh}}, commands, source), fresh=fresh)
+        updated = {name: values[name] for name in fields if name in values}
+        removed = set(clear) & old.keys() - updated.keys()
+        if updated or removed:
+            snapshot = {name: value for name, value in old.items() if name not in removed}
+            snapshot.update(updated)
+            fresh = set(updated) if fresh_paths is None else set(updated) & fresh_paths
+            self._publish_one(key, (info, snapshot, commands, source), fresh=fresh)
 
     async def _read_guard_state(self, targets, before):
         """Provider-specific account-wide read; no physical update request."""
@@ -479,10 +488,15 @@ class ExternalClient:
 class StarlineClient(ExternalClient):
     """StarLine Open API, conservative account-wide cloud polling."""
 
+    _STATUS_FIELDS = frozenset({"ignition_switch", "engine_running", "remote_start", "program_neutral"})
+    _TIMER_FIELD = "remote_start_remaining_seconds"
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._obd = {}
         self._obd_v3 = {}
+        self._star_timers = {}
+        self._star_timer_history = {}
         self._obd_index = 0
         self._next_obd = 0.0
         self._star_controls = {}
@@ -565,7 +579,7 @@ class StarlineClient(ExternalClient):
         candidates = [raw for raw, _ in all_devices
                       if isinstance(raw, dict) and str(raw.get("device_id", "")).isdigit()
                       and isinstance(raw.get("functions"), list) and "obd_params" in raw["functions"]]
-        fresh_obd = None
+        fresh_obd = fresh_timer = None
         if candidates and monotonic() >= self._next_obd:
             raw = candidates[self._obd_index % len(candidates)]
             self._obd_index += 1
@@ -573,7 +587,15 @@ class StarlineClient(ExternalClient):
             raw_id = str(raw["device_id"])
             try:
                 detail = await self._request("GET", "v3/device/" + raw_id + "/data")
-                projected = starline_obd_v3(detail, raw_id, time())
+                now = time()
+                timer = starline_timer_sample(detail, raw_id, now, self.max_observation_age,
+                                             previous=self._star_timer_history.get(raw_id))
+                if starline_new_timer_sample(self._star_timer_history.get(raw_id), timer):
+                    self._star_timer_history[raw_id] = self._star_timers[raw_id] = timer
+                    fresh_timer = raw_id
+                elif timer is None:
+                    self._star_timers.pop(raw_id, None)
+                projected = starline_obd_v3(detail, raw_id, now)
                 if projected is not None:
                     self._obd_v3[raw_id] = projected
                     self._obd.pop(raw_id, None)
@@ -594,6 +616,7 @@ class StarlineClient(ExternalClient):
                 # Unsupported OBD on a model does not hide core telemetry.
                 self._obd.pop(raw_id, None)
                 self._obd_v3.pop(raw_id, None)
+                self._star_timers.pop(raw_id, None)
         records, fresh_paths, payloads, activity = {}, {}, {}, {}
         measured = {}
         seen = set()
@@ -613,6 +636,24 @@ class StarlineClient(ExternalClient):
             if raw_id in self._obd:
                 device.update_obd(self._obd[raw_id])
             state = starline_state(device)
+            source_activity = {"ts_activity": raw.get("ts_activity")}
+            old_activity = self._star_activity.get(raw_id, {})
+            old_stamp, new_stamp = starline_activity(old_activity), starline_activity(source_activity)
+            source_newer = new_stamp is not None and (old_stamp is None or new_stamp > old_stamp)
+            fresh_activity = starline_activity_fresh(source_activity, time(), self.max_observation_age)
+            regressed = old_stamp is not None and (new_stamp is None or new_stamp < old_stamp)
+            if regressed or not fresh_activity:
+                # A stale account packet cannot replace/re-age distinct facts.
+                old = self.device_states.get(self.device_key(raw_id), {})
+                for field in self._STATUS_FIELDS:
+                    state.pop(field, None)
+                    if field in old:
+                        state[field] = old[field]
+            if not fresh_activity or regressed or state.get("remote_start") is not True:
+                self._star_timers.pop(raw_id, None)
+            timer = self._star_timers.get(raw_id)
+            if timer is not None:
+                state[self._TIMER_FIELD] = timer[1]
             projection = self._obd_v3.get(raw_id)
             if projection is not None:
                 values, stamp = projection
@@ -624,7 +665,7 @@ class StarlineClient(ExternalClient):
                 command_source = {**raw, "controls": controls}
             commands = starline_command_payloads(command_source, is_owned)
             payloads[raw_id] = commands
-            activity[raw_id] = {"ts_activity": raw.get("ts_activity")}
+            activity[raw_id] = old_activity if regressed else source_activity
             key, record = self.record(raw_id, device.name, device.typename, state, commands, raw_id)
             records[key] = record
             if projection is not None:
@@ -641,6 +682,15 @@ class StarlineClient(ExternalClient):
             fresh_paths[key] = set(leaves(state))
             if fresh_obd != raw_id:
                 fresh_paths[key] -= {"route", "fuel_level", "fuel_percent"}
+            if not (source_newer and fresh_activity):
+                fresh_paths[key] -= self._STATUS_FIELDS
+            if fresh_timer != raw_id:
+                fresh_paths[key].discard(self._TIMER_FIELD)
+        # Removed vehicles cannot inherit a countdown from an older catalog.
+        for raw_id in self._star_timers.keys() - activity.keys():
+            self._star_timers.pop(raw_id, None)
+        for raw_id in self._star_timer_history.keys() - activity.keys():
+            self._star_timer_history.pop(raw_id, None)
         self.field_measured_at = measured
         self._star_controls = payloads
         self._star_activity = activity
@@ -666,24 +716,42 @@ class StarlineClient(ExternalClient):
                 continue
             if not starline_activity_fresh(raw, time()):
                 continue
-            arm = (raw.get("car_state") or {}).get("arm")
+            if key not in self.records or str(self.records[key][3]) != str(raw.get("device_id")):
+                continue
+            raw_id = str(raw["device_id"])
+            old_stamp = starline_activity(self._star_activity.get(raw_id, {}))
+            stamp = starline_activity(raw)
+            if old_stamp is not None and stamp is not None and stamp < old_stamp:
+                continue
+            car = raw.get("car_state")
+            if not isinstance(car, dict):
+                continue
             if targets[key].get("field", "guard") == "guard":
-                if type(arm) is bool:
+                arm = starline_boolean(car.get("arm"))
+                if arm is not None:
                     self._apply_guard_read(key, "SafeGuardOn" if arm else "SafeGuardOff", before)
             else:
-                car = raw.get("car_state") or {}
-                remote = car.get("r_start", car.get("ign"))
-                values = {}
-                if type(remote) is bool:
-                    values["remote_start"] = remote
+                values = starline_status(car)
                 for field in ("trunk", "hood"):
-                    if type(car.get(field)) is bool:
-                        values[field] = "Open" if car[field] else "Close"
-                self._apply_command_read(key, values, set(values), before, targets[key])
+                    value = starline_boolean(car.get(field))
+                    if value is not None:
+                        values[field] = "Open" if value else "Close"
+                clear = set()
+                if values.get("remote_start") is False:
+                    clear.add(self._TIMER_FIELD)
+                    self._star_timers.pop(raw_id, None)
+                # Same packet may change a status but repeated unchanged values
+                # must not turn an acknowledgement into fresh observation.
+                fresh = set(values) if old_stamp is None or stamp > old_stamp else set()
+                self._apply_command_read(key, values, set(values), before, targets[key],
+                                         clear=clear, fresh_paths=fresh)
+                self._star_activity[raw_id] = {"ts_activity": stamp}
 
     def _lost(self):
         self._obd.clear()
         self._obd_v3.clear()
+        self._star_timers.clear()
+        self._star_timer_history.clear()
         self._star_controls.clear()
         self._star_activity.clear()
         super()._lost()
@@ -849,8 +917,11 @@ class ZontClient(ExternalClient):
                     self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
             else:
                 values = zont_state(raw, None)
-                self._apply_command_read(key, values, {"engine_running", "remote_start", "ignition_switch",
-                    "trunk", "hood", "zont_heater_session", "siren", "zont_autostart_idle"}, before, targets[key])
+                fields = {"engine_running", "remote_start", "ignition_switch", "remote_until",
+                          "remote_start_until", "trunk", "hood", "zont_heater_session", "siren", "zont_autostart_idle"}
+                auto = (raw.get("io") or {}).get("auto-ignition")
+                clear = {"remote_start", "remote_until", "remote_start_until"} if isinstance(auto, dict) else set()
+                self._apply_command_read(key, values, fields, before, targets[key], clear=clear)
 
     async def _send(self, source, command):
         if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff", "AutolaunchCombined", "SirenOn", "SirenOff"):
@@ -872,6 +943,9 @@ def pandora_v5_frame(frame):
     if frame.get("type") not in ("state", "initial-state") or not isinstance(data, dict):
         return frame
     data = dict(data)
+    genuine_utc = data.get("state_utc")
+    if type(genuine_utc) not in (int, float) or not 0 < genuine_utc < 4102444800:
+        data.pop("engine_remains", None)  # legacy fallback is not the timer's sample time
     if "state_utc" not in data and type(data.get("state")) is int and 0 < data["state"] < 4102444800:
         data["state_utc"] = data["state"]
     if type(data.get("online_mode")) is int:
@@ -914,6 +988,7 @@ class PandoraClient(ExternalClient):
         # Upstream CurrentState.last_updated tracks each property independently.
         mapping = {"guard": "bit_state", "central_lock": "bit_state",
                    "remote_start": "bit_state", "engine_running": "bit_state",
+                   "remote_start_remaining_minutes": "engine_remains",
                    "rpm": "engine_rpm", "speed": "speed", "accum_voltage": "voltage",
                    "inside_temp": "interior_temperature", "outside_temp": "exterior_temperature",
                    "engine_temp": "engine_temperature", "route": "mileage", "fuel_percent": "fuel",
@@ -1095,6 +1170,8 @@ class PandoraClient(ExternalClient):
                  "alarm", "ignition_switch"} if changes and "bit_state" in changes else set()
         if changes and "engine_rpm" in changes:
             fresh.add("rpm")
+        if changes and "engine_remains" in changes:
+            fresh.add("remote_start_remaining_minutes")
         self._publish_one(key, record, fresh=fresh)
         if "guard" in fresh or "rpm" in fresh:
             self._guard_refresh_event.set()

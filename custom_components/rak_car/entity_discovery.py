@@ -1,12 +1,18 @@
 """Discover supported entities without additional provider requests."""
 from homeassistant.core import callback
 
-EXTERNAL_ONLY = frozenset({"fuel_percent", "doors", "siren"})
+EXTERNAL_ONLY = frozenset({
+    "fuel_percent", "doors", "siren", "program_neutral",
+    "remote_start_remaining_seconds", "remote_start_remaining_minutes",
+    "remote_start_until", "remote_start_readiness", "remote_start_reason",
+})
 
 
 def provider_supports_field(coordinator, device_id, path):
     check = getattr(coordinator.client, "supports_field", None)
     if check is None:
+        if path == "remote_start_remaining_minutes":
+            return coordinator.tecel_minutes_verified(device_id)
         return path not in EXTERNAL_ONLY
     return check(device_id, path)
 

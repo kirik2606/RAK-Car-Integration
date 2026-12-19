@@ -5,6 +5,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 DOMAIN = "rak_car"
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
+CONF_TECEL_REMOTE_START_MINUTES_VERIFIED = "tecel_remote_start_minutes_vehicles"
 
 PLATFORMS = ["sensor", "binary_sensor", "button", "device_tracker"]
 
@@ -33,7 +34,13 @@ SENSOR_TYPES = {
     "rpm": ("Engine RPM", "RPM", None, "mdi:engine", "rpm", SensorStateClass.MEASUREMENT),
     "odometer": ("Odometer", "km", SensorDeviceClass.DISTANCE, "mdi:counter", "route", SensorStateClass.TOTAL_INCREASING),
 
-    # Engine & Systems (ignition and parking_brake moved to binary_sensor)
+    # Optional remote-start telemetry, not a command-permission signal.
+    "remote_start_remaining_seconds": ("Remote Start Remaining (Seconds)", "s", None, "mdi:timer-outline", "remote_start_remaining_seconds", None),
+    "remote_start_remaining_minutes": ("Remote Start Remaining (Minutes, Approx.)", "min", None, "mdi:timer-outline", "remote_start_remaining_minutes", None),
+    "remote_start_until": ("Remote Start Scheduled End", None, SensorDeviceClass.TIMESTAMP, "mdi:timer-outline", "remote_start_until", None),
+    "remote_start_readiness": ("Remote Start Readiness", None, None, "mdi:engine", "remote_start_readiness", None),
+    "remote_start_reason": ("Remote Start Readiness Reason", None, None, "mdi:engine", "remote_start_reason", None),
+
 
     # GSM
     "gsm_level": ("GSM Signal", "%", None, "mdi:signal", "gsm_level", SensorStateClass.MEASUREMENT),
@@ -71,6 +78,7 @@ BINARY_SENSOR_TYPES = {
     # Engine & Systems
     "engine_running": ("Engine Running", BinarySensorDeviceClass.RUNNING, "engine_running"),
     "remote_start": ("Remote Start", None, "remote_start"),
+    "program_neutral": ("Program Neutral", None, "program_neutral"),
     "siren": ("Siren", None, "siren"),
     "ignition": ("Ignition", BinarySensorDeviceClass.RUNNING, "ignition_switch"),
     "parking_brake": ("Parking Brake", BinarySensorDeviceClass.PROBLEM, "parking_brake"),

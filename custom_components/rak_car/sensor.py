@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, SENSOR_TYPES, SIM2_SENSOR_TYPES
-from .state_model import number_value, gsm_percent, second_sim_present, optional_value
+from .state_model import number_value, gsm_percent, second_sim_present, optional_value, remote_start_whole
 from .optional_telemetry import OPTIONAL_TELEMETRY
 from .coordinator import RakCarDataUpdateCoordinator
 from .entity_discovery import provider_supports_field, register_device_entities
@@ -187,6 +187,10 @@ class RakCarSensor(CoordinatorEntity, SensorEntity):
         """Return the state of the sensor."""
         device_state = self.coordinator.devices.get(self._device_id, {})
         value = get_nested_value(device_state, self._state_key)
+        if self._state_key == "remote_start_remaining_seconds":
+            return remote_start_whole(value, 86400)
+        if self._state_key == "remote_start_remaining_minutes":
+            return remote_start_whole(value, 1440)
         if self._sensor_key in OPTIONAL_TELEMETRY:
             return optional_value(value, OPTIONAL_TELEMETRY[self._sensor_key][2])
         if self._state_key == "gsm_level":
