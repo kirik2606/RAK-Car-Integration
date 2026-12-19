@@ -275,9 +275,7 @@ class ExternalClient:
         except CloudError as exc:
             self.command_unknown += 1
             if exc.retry_after:
-                self._provider_not_before = max(self._provider_not_before, monotonic() + exc.retry_after)
-                self._guard_refresh_not_before = max(self._guard_refresh_not_before, self._provider_not_before)
-                self._guard_refresh_pending.clear()
+                self._respect_provider_cooldown(exc.retry_after)
             elif dispatched and self._running:
                 self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
         except (TimeoutError, aiohttp.ClientError, OSError):
@@ -292,6 +290,11 @@ class ExternalClient:
 
     async def _send(self, source, command):
         raise NotImplementedError
+
+    def _respect_provider_cooldown(self, seconds):
+        self._provider_not_before = max(self._provider_not_before, monotonic() + seconds)
+        self._guard_refresh_not_before = max(self._guard_refresh_not_before, self._provider_not_before)
+        self._guard_refresh_pending.clear()
 
     def _lost(self):
         self._guard_refresh_pending.clear()
@@ -453,11 +456,14 @@ class ExternalClient:
             self.devices_ready.set()
             delay = self.interval
             while self._running:
-                await asyncio.sleep(delay)
+                await asyncio.sleep(max(delay, self._provider_not_before - monotonic()))
                 if not self._running:
                     break
                 try:
                     async with self._io_lock:
+                        if monotonic() < self._provider_not_before:
+                            delay = 0  # While waiting, another read/command received a cooldown.
+                            continue
                         async with asyncio.timeout(90):
                             records = await self.refresh()
                     self.publish(records, fresh=getattr(self, "fresh_paths", None))
@@ -888,9 +894,10 @@ class ZontClient(ExternalClient):
             except (InvalidCredentials, TokenRejected, AccessDenied):
                 raise
             except CloudError as exc:
+                # History is optional: keep the successful core read, but
+                # honor Retry-After for future polling, reconciliation and commands.
                 if exc.retry_after:
-                    raise
-                # A model may not support ztc_state; core states still work.
+                    self._respect_provider_cooldown(exc.retry_after)
             else:
                 by_id = {str(item.get("device_id")): item for item in history["responses"]
                          if isinstance(item, dict)}
@@ -1008,26 +1015,49 @@ class PandoraClient(ExternalClient):
             return None
         return float(value)
 
+    _OBSERVATION_FIELDS = {"guard": "bit_state", "central_lock": "bit_state",
+                           "remote_start": "bit_state", "engine_running": "bit_state",
+                           "remote_start_remaining_minutes": "engine_remains",
+                           "rpm": "engine_rpm", "speed": "speed", "accum_voltage": "voltage",
+                           "inside_temp": "interior_temperature", "outside_temp": "exterior_temperature",
+                           "engine_temp": "engine_temperature", "route": "mileage", "fuel_percent": "fuel",
+                           "geo.lat": "latitude", "geo.lon": "longitude",
+                           "driver_door": "bit_state", "front_pass_door": "bit_state",
+                           "rear_left_door": "bit_state", "rear_right_door": "bit_state",
+                           "hood": "bit_state", "trunk": "bit_state", "alarm": "bit_state",
+                           "ignition_switch": "bit_state"}
+
     def _publish_one(self, key, record, *, fresh=None):
         state = getattr(record[3], "state", None)
-        # Upstream CurrentState.last_updated tracks each property independently.
-        mapping = {"guard": "bit_state", "central_lock": "bit_state",
-                   "remote_start": "bit_state", "engine_running": "bit_state",
-                   "remote_start_remaining_minutes": "engine_remains",
-                   "rpm": "engine_rpm", "speed": "speed", "accum_voltage": "voltage",
-                   "inside_temp": "interior_temperature", "outside_temp": "exterior_temperature",
-                   "engine_temp": "engine_temperature", "route": "mileage", "fuel_percent": "fuel",
-                   "geo.lat": "latitude", "geo.lon": "longitude",
-                   "driver_door": "bit_state", "front_pass_door": "bit_state",
-                   "rear_left_door": "bit_state", "rear_right_door": "bit_state",
-                   "hood": "bit_state", "trunk": "bit_state", "alarm": "bit_state",
-                   "ignition_switch": "bit_state"}
-        measured = {}
+        normalized = leaves(record[1])
         last = getattr(state, "last_updated", {}) or {}
-        for path, attr in mapping.items():
+        previous_measurements = self.field_measured_at.get(key, {})
+        previous_values = leaves(self.device_states.get(key, {}))
+        measured = {}
+        now = time()
+        for path, attr in self._OBSERVATION_FIELDS.items():
+            if path not in normalized:
+                continue
+            if fresh is not None and path not in fresh:
+                # SDK records are merged snapshots. A push for a different
+                # field must not replace the clock of a cached measurement.
+                if path in previous_measurements and previous_values.get(path) == normalized[path]:
+                    measured[path] = previous_measurements[path]
+                continue
             value = last.get(attr)
-            if path in leaves(record[1]) and type(value) in (int, float) and 0 < value < 4102444800:
-                measured[path] = datetime.fromtimestamp(value, timezone.utc)
+            stamp = (datetime.fromtimestamp(value, timezone.utc)
+                     if type(value) in (int, float) and 0 < value < 4102444800 and value <= now + 30
+                     else None)
+            old = previous_measurements.get(path)
+            if old is not None and (stamp is None or stamp <= old) and previous_values.get(path) == normalized[path]:
+                measured[path] = old
+            elif stamp is not None:
+                measured[path] = stamp
+        if fresh is not None:
+            # A same-value replay must not renew this field's receipt. An
+            # actual change is still picked up by ExternalClient._publish_one.
+            fresh = {path for path in fresh if path in measured and
+                     (path not in previous_measurements or measured[path] > previous_measurements[path])}
         previous = self.device_states.get(key, {})
         timer = self._TIMER_FIELD
         remote = record[1].get("remote_start")
@@ -1208,17 +1238,10 @@ class PandoraClient(ExternalClient):
         if item is None:
             return
         key, record = item
-        # The library merges deltas with cached state. Only newly changed
-        # normalized values are observed here, never refresh all cached fields.
+        # The SDK publishes an accumulated snapshot plus the exact fields
+        # reported by this push. Include every supported telemetry field.
         self._ready = True
-        # A bit-state observation also observes the derived central lock.
-        fresh = {"guard", "central_lock", "remote_start", "engine_running", "driver_door",
-                 "front_pass_door", "rear_left_door", "rear_right_door", "hood", "trunk",
-                 "alarm", "ignition_switch"} if changes and "bit_state" in changes else set()
-        if changes and "engine_rpm" in changes:
-            fresh.add("rpm")
-        if changes and "engine_remains" in changes:
-            fresh.add("remote_start_remaining_minutes")
+        fresh = {path for path, attr in self._OBSERVATION_FIELDS.items() if attr in (changes or {})}
         self._publish_one(key, record, fresh=fresh)
         if "guard" in fresh or "rpm" in fresh:
             self._guard_refresh_event.set()

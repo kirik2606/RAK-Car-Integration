@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from datetime import timedelta
 from time import monotonic
 
 from homeassistant.core import HomeAssistant, callback
@@ -154,12 +155,16 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
 
     def _recompute_stale(self):
-        threshold = monotonic() - getattr(self.client, "max_observation_age", MAX_OBSERVATION_AGE)
+        max_age = getattr(self.client, "max_observation_age", MAX_OBSERVATION_AGE)
+        threshold = monotonic() - max_age
+        measured_threshold = dt_util.utcnow() - timedelta(seconds=max_age)
+        expired_measurements = {(device, key) for device, fields in self.measured.items()
+                                for key, stamp in fields.items() if stamp <= measured_threshold}
         # Tecel connection_state describes an active vehicle session, not
         # the age of individual observations. Keep the original receipt time
         # and the age expiry; never upgrade it to verified physical data.
         independent = getattr(self.client, "command_session_independent", False) is True
-        self._stale = {
+        self._stale = expired_measurements | {
             (device, key)
             for device, fields in self.observed_monotonic.items()
             for key, received in fields.items()
@@ -186,10 +191,6 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         quality = ("stale" if (device_id, key) in self._stale else
                    "unverified" if observed is not None else "unknown")
         measured = self.measured.get(device_id, {}).get(key)
-        if measured is not None and (dt_util.utcnow() - measured).total_seconds() > getattr(
-            self.client, "max_observation_age", MAX_OBSERVATION_AGE
-        ):
-            quality = "stale"
         attributes = {"field_observed_at": observed.isoformat() if observed else None,
                       "vehicle_measured_at": measured.isoformat() if measured else None,
                       "quality": quality, "last_known": quality == "stale"}
