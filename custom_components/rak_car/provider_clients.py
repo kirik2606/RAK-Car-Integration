@@ -203,7 +203,7 @@ class ExternalClient:
             return False
         state = self.device_states.get(device_id, {})
         if command == "AutolaunchExtend":
-            return self._extension_ready(device_id, state)
+            return self._gateway_extension_ready(device_id, state)
         if self.provider == "zont" and command in ("HeaterOn", "HeaterOff"):
             return zont_heater_allowed(state, command)
         return True
@@ -223,8 +223,62 @@ class ExternalClient:
                    0 <= now - observations[field] <= self.max_observation_age
                    for field in fields)
 
-    async def send_command(self, device_id, command, timeout=9.0):
+    def _gateway_extension_ready(self, device_id, state):
+        """Check provider-backed time before an Android Extend may reuse START."""
+        if not self._extension_ready(device_id, state) or state.get("engine_running") is False:
+            return False
+
+        def receipt_age(path):
+            observed = self.field_observed_monotonic.get(device_id, {}).get(path)
+            age = monotonic() - observed if observed is not None else -1
+            return age if 0 <= age <= self.max_observation_age else None
+
+        def measurement_age(path):
+            stamp = self.field_measured_at.get(device_id, {}).get(path)
+            if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+                return None
+            age = time() - stamp.timestamp()
+            return max(0, age) if -30 <= age <= self.max_observation_age else None
+
+        if self.provider == "starline":
+            path = "remote_start_remaining_seconds"
+            seconds, age = state.get(path), receipt_age(path)
+            return type(seconds) is int and 0 < seconds <= 86400 and age is not None and seconds - age > 20
+
+        if self.provider == "pandora":
+            path = "remote_start_remaining_minutes"
+            minutes, received, measured = state.get(path), receipt_age(path), measurement_age(path)
+            if (type(minutes) is not int or not 1 <= minutes <= 1440
+                    or received is None or measured is None
+                    or any(measurement_age(field) is None for field in ("remote_start", "engine_running"))):
+                return False
+            # Whole-minute display is not a guarantee of another full minute.
+            return (minutes - 1) * 60 - max(received, measured) > 10
+
+        if self.provider == "zont":
+            path = "remote_start_until"
+            deadline = state.get(path)
+            # ZONT uses a dedicated delay command, not START. Its provider
+            # window is enforced by _extension_ready and the payload builder.
+            return (receipt_age(path) is not None and isinstance(deadline, datetime)
+                    and deadline.utcoffset() is not None
+                    and deadline.timestamp() == state.get("remote_until")
+                    and deadline.timestamp() > time())
+        return False
+
+    async def send_gateway_extension(self, device_id, authorize):
+        """For the already authorized, exact bound gateway action only."""
+        if not callable(authorize):
+            return False
+        return await self.send_command(device_id, "AutolaunchExtend", _gateway_authorize=authorize)
+
+    async def send_command(self, device_id, command, timeout=9.0, *, _gateway_authorize=None):
         if command not in COMMANDS or not self.command_available(device_id, command):
+            return False
+        if _gateway_authorize is not None and (
+            command != "AutolaunchExtend"
+            or not self._gateway_extension_ready(device_id, self.device_states.get(device_id, {}))
+        ):
             return False
         self.pending.add(device_id)
         dispatched = False
@@ -239,17 +293,31 @@ class ExternalClient:
                     return False
                 if monotonic() < self._provider_not_before:
                     return False
-                # Entity stays available independent of engine state; prevent a reused START
-                # command from knowingly starting a stopped engine under the extension label.
-                if command == "AutolaunchExtend" and not self._extension_ready(device_id, record[1]):
-                    return False
+                def gateway_still_allowed():
+                    return (_gateway_authorize() is True
+                            and self._gateway_extension_ready(device_id, self.device_states.get(device_id, {})))
+
+                # Keep the native HA button's original state gate separate.
+                if command == "AutolaunchExtend":
+                    if _gateway_authorize is not None:
+                        if not gateway_still_allowed():
+                            return False
+                    elif not self._extension_ready(device_id, record[1]):
+                        return False
                 if self.provider == "zont" and command in ("HeaterOn", "HeaterOff") and not zont_heater_allowed(record[1], command):
                     return False
                 self.command_attempts += 1
                 dispatched = True
                 sent_at = monotonic()
                 async with asyncio.timeout(timeout):
-                    accepted = await self._send(record[3], command)
+                    if _gateway_authorize is None:
+                        accepted = await self._send(record[3], command)
+                    else:
+                        accepted = await self._send_gateway_extension_wire(record[3], gateway_still_allowed)
+                if _gateway_authorize is not None and accepted is None:
+                    # Post-renew admission failed before any vehicle command.
+                    self.command_attempts -= 1
+                    return False
                 if self._running:
                     self._schedule_guard_refresh(record[3].device_id if self.provider == "pandora" else record[3], command, sent_at=sent_at)
                 if accepted:
@@ -290,6 +358,10 @@ class ExternalClient:
 
     async def _send(self, source, command):
         raise NotImplementedError
+
+    async def _send_gateway_extension_wire(self, source, still_allowed):
+        # The default send has no awaited preflight before the device request.
+        return await self._send(source, "AutolaunchExtend")
 
     def _respect_provider_cooldown(self, seconds):
         self._provider_not_before = max(self._provider_not_before, monotonic() + seconds)
@@ -762,8 +834,9 @@ class StarlineClient(ExternalClient):
         self._star_activity.clear()
         super()._lost()
 
-    async def send_command(self, device_id, command, timeout=20.0):
-        return await super().send_command(device_id, command, timeout=timeout)
+    async def send_command(self, device_id, command, timeout=20.0, *, _gateway_authorize=None):
+        return await super().send_command(device_id, command, timeout=timeout,
+                                          _gateway_authorize=_gateway_authorize)
 
     @staticmethod
     def _async_command_id(response, source, payload, expected=None):
@@ -778,11 +851,16 @@ class StarlineClient(ExternalClient):
             raise CloudError("StarLine command identity mismatch")
         return command_id
 
-    async def _send(self, source, command):
+    async def _send_gateway_extension_wire(self, source, still_allowed):
+        return await self._send(source, "AutolaunchExtend", _still_allowed=still_allowed)
+
+    async def _send(self, source, command, *, _still_allowed=None):
         payload = self._star_controls.get(source, {}).get(command)
         if payload is None or not starline_activity_fresh(self._star_activity.get(source, {}), time()):
             return False
         await self._renew()
+        if _still_allowed is not None and _still_allowed() is not True:
+            return None  # The locked gateway check declined; no device write occurred.
         if not starline_activity_fresh(self._star_activity.get(source, {}), time()):
             return False
         payload = {"type": payload["type"], "value": payload[payload["type"]]}

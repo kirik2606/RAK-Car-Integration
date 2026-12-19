@@ -400,7 +400,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                                     {"AutolaunchExtend"}, "12")
         client.publish({key: record})
         self.assertTrue(client.command_available(key, "AutolaunchExtend"))
-        self.assertTrue(client.additional_command_ready(key, "AutolaunchExtend"))
+        self.assertFalse(client.additional_command_ready(key, "AutolaunchExtend"))
         client.field_observed_monotonic[key]["remote_start"] = monotonic() - client.max_observation_age - 1
         self.assertTrue(client.command_available(key, "AutolaunchExtend"))
         self.assertFalse(client.additional_command_ready(key, "AutolaunchExtend"))
