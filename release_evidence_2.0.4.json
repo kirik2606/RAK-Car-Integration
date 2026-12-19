@@ -1,0 +1,15 @@
+{
+  "version": "2.0.4",
+  "baseline": "e8112638366e263b94d090bd50e6943cc98bc688",
+  "owner_release_approval": {
+    "status": "approved",
+    "basis": "Owner explicitly approved stable promotion after full CI without owner manual verification."
+  },
+  "owner_validation": {
+    "status": "not_retested",
+    "basis": "No physical vehicle or owner manual test was performed; full isolated CI is required."
+  },
+  "ci": {
+    "status": "required_before_publish"
+  }
+}
