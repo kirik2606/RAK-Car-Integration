@@ -1,8 +1,10 @@
 """One finite read-only refresh shared by phone, HA and provider polling."""
 import asyncio
 from datetime import datetime, timezone
+import sys
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import test_client as tecel
 import test_providers as fixtures
@@ -74,7 +76,8 @@ class AccountRefresh(unittest.IsolatedAsyncioTestCase):
         earlier = datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc)
         later = datetime(2026, 12, 19, 10, 1, tzinfo=timezone.utc)
         client.field_measured_at[key] = {"accum_voltage": earlier}
-        client.field_observed_monotonic[key]["accum_voltage"] = 123
+        original_receipt = clients.monotonic() - 3
+        client.field_observed_monotonic[key]["accum_voltage"] = original_receipt
         async def read():
             client.field_measured_at[key] = {"accum_voltage": later}
             return {key: record}
@@ -82,7 +85,46 @@ class AccountRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await client.async_request_vehicle_refresh(key, lambda: True), "accepted")
         await client._manual_telemetry_task
         self.assertEqual(client.field_measured_at[key]["accum_voltage"], later)
-        self.assertGreater(client.field_observed_monotonic[key]["accum_voltage"], 123)
+        self.assertGreater(client.field_observed_monotonic[key]["accum_voltage"], original_receipt)
+
+    async def test_revoked_scope_stops_remaining_account_requests_and_preserves_receipt(self):
+        client, key, _, _ = self.make_client()
+        client.data.update({"client_email": "synthetic", "token": "synthetic"})
+        allowed = True
+        async def first_read(*_args, **_kwargs):
+            nonlocal allowed
+            allowed = False
+            return {"ok": True, "devices": []}, {}
+        client.http = SimpleNamespace(request=AsyncMock(side_effect=first_read))
+        before = client.field_observed_monotonic[key]["accum_voltage"]
+        self.assertEqual(await client.async_request_vehicle_refresh(key, lambda: allowed), "accepted")
+        await client._manual_telemetry_task
+        client.http.request.assert_awaited_once()
+        self.assertIn("widget/v3/devices", client.http.request.call_args.args[1])
+        self.assertEqual(client.device_states[key]["accum_voltage"], 12.4)
+        self.assertEqual(client.field_observed_monotonic[key]["accum_voltage"], before)
+
+    async def test_starline_revoked_during_renewal_never_reads_vehicle_data(self):
+        client = clients.StarlineClient(None, {"provider": "starline", "_account": "42",
+                                              "starline_session": {"slnet": "synthetic"}}, lambda *_: None)
+        key, record = client.record("12", "Synthetic", "Test",
+            {"connection_state": "Connected", "accum_voltage": 12.4}, set(), "12")
+        client.publish({key: record})
+        client._running = True
+        allowed = True
+        async def renew():
+            nonlocal allowed
+            allowed = False
+        client._renew = AsyncMock(side_effect=renew)
+        client.http = SimpleNamespace(request=AsyncMock(return_value=({}, {})))
+        starline = ModuleType("starline")
+        starline.StarlineDevice = object
+        with patch.dict(sys.modules, {"starline": starline}):
+            self.assertEqual(await client.async_request_vehicle_refresh(key, lambda: allowed), "accepted")
+            await client._manual_telemetry_task
+        client._renew.assert_awaited_once()
+        client.http.request.assert_not_awaited()
+        self.assertEqual(client.device_states[key]["accum_voltage"], 12.4)
 
     async def test_revocation_after_admission_never_calls_provider(self):
         client, key, _, _ = self.make_client()

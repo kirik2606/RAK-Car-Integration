@@ -41,6 +41,10 @@ def leaves(snapshot, prefix=""):
     return result
 
 
+class _VehicleReadScopeExpired(Exception):
+    """A later I/O step no longer has the requester's original read grant."""
+
+
 class ExternalClient:
     """Common catalog, observation and command lifecycle for an account."""
 
@@ -87,6 +91,7 @@ class ExternalClient:
         self._telemetry_not_before = 0.0
         self._provider_polling = False
         self._manual_telemetry_task = None
+        self._manual_telemetry_authorize = None
         self.stage = "authentication"
         self.websocket = None  # legacy reconnect service never touches another provider
         self.command_attempts = 0
@@ -149,15 +154,27 @@ class ExternalClient:
                         or authorize() is not True):
                     return
                 before = {key: dict(fields) for key, fields in self.field_measured_at.items()}
+                self._manual_telemetry_authorize = lambda: (
+                    self.vehicle_refresh_supported(device_id) and authorize() is True
+                )
+                published = False
                 try:
                     async with asyncio.timeout(90):
                         records = await self.refresh()
-                    # Reuse the ordinary authorized account batch; the owning
-                    # HA entry publishes only its original per-car identities.
-                    if self._running:
-                        self.publish(records, fresh=self._manual_telemetry_fresh(records, before))
+                    self._require_manual_telemetry_scope()
+                    # The normal authorized account batch still publishes to
+                    # its original per-car HA identities, never to the caller.
+                    self.publish(records, fresh=self._manual_telemetry_fresh(records, before))
+                    published = True
                 finally:
+                    self._manual_telemetry_authorize = None
+                    if not published and self.provider in {"starline", "zont"}:
+                        # These pollers hold this lock for all telemetry. Do
+                        # not disturb independently received Pandora push data.
+                        self.field_measured_at = before
                     self._telemetry_not_before = monotonic() + self.interval
+        except _VehicleReadScopeExpired:
+            pass  # An already submitted HTTP request cannot be unsent.
         except (InvalidCredentials, TokenRejected):
             self._running = False
             self._lost()
@@ -172,6 +189,13 @@ class ExternalClient:
             _LOGGER.debug("Manual cloud read unavailable (%s)", type(exc).__name__)
         finally:
             self._manual_telemetry_task = None
+
+    def _require_manual_telemetry_scope(self):
+        # Never inhibit scheduled or other legitimately independent I/O.
+        authorize = self._manual_telemetry_authorize
+        if (authorize is not None and asyncio.current_task() is self._manual_telemetry_task
+                and authorize() is not True):
+            raise _VehicleReadScopeExpired
 
     def _manual_telemetry_fresh(self, records, before):
         # A changed value is handled by normal publication. A replay of the
@@ -671,6 +695,7 @@ class StarlineClient(ExternalClient):
         await self._renew()
 
     async def _renew(self):
+        self._require_manual_telemetry_scope()
         session = self.data["starline_session"]
         if time() + self.interval < session["expires"]:
             return
@@ -681,6 +706,7 @@ class StarlineClient(ExternalClient):
         self.save(dict(self.data))
 
     async def _request(self, method, path, **kwargs):
+        self._require_manual_telemetry_scope()
         result, _ = await self.http.request(
             method, STAR_API + path,
             headers={"Cookie": "slnet=" + self.data["starline_session"]["slnet"]},
@@ -981,6 +1007,7 @@ class ZontClient(ExternalClient):
         self.data["_account"] = self.data["email"].strip().casefold()
 
     async def _request(self, method, path, **kwargs):
+        self._require_manual_telemetry_scope()
         try:
             result, _ = await self.http.request(
                 method, ZONT_API + path,
@@ -1376,6 +1403,7 @@ class PandoraClient(ExternalClient):
     async def refresh(self):
         from pandora_cas.errors import AuthenticationError
 
+        self._require_manual_telemetry_scope()
         try:
             changed, _ = await self.account.async_request_updates(timestamp=-1)
         except AuthenticationError:
