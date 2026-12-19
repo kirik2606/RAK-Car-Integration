@@ -77,6 +77,43 @@ class RemoteStartProjection(unittest.TestCase):
         state.bit_state = 12  # manual engine run is not an autostart session
         self.assertNotIn("remote_start_remaining_minutes", model.pandora_state(device, flags))
 
+    def test_pandora_http_strips_ineligible_counter_but_preserves_data(self):
+        unstamped = {"state": 1700000000, "engine_remains": 7,
+                     "can": {"engine_remains": 8, "odometer": 33},
+                     "heater": {"engine_remains": 9}}
+        clean = clients.pandora_timed_data(unstamped)
+        self.assertNotIn("engine_remains", clean)
+        self.assertEqual(clean["can"], {"odometer": 33})
+        self.assertEqual(clean["heater"], {})
+        self.assertEqual(unstamped["can"]["engine_remains"], 8)
+        valid = {**unstamped, "state_utc": 1700000000}
+        self.assertEqual(clients.pandora_timed_data(valid), valid)
+
+    def test_pandora_never_attaches_prior_session_timer_to_restart(self):
+        recorded = []
+        client = clients.PandoraClient(None, {"provider": "pandora", "_account": "42"},
+                                        lambda *args: recorded.append(args))
+        def put(status, bits_at, minutes=None, mins_at=None):
+            data = {"connection_state": "Connected", "remote_start": status}
+            if minutes is not None:
+                data["remote_start_remaining_minutes"] = minutes
+            state = SimpleNamespace(last_updated={"bit_state": bits_at, "engine_remains": mins_at})
+            device = SimpleNamespace(state=state)
+            key, record = client.record("17", "Test", "Synthetic", data, set(), device)
+            client._publish_one(key, record)
+            return key
+        put(False, 1000)
+        key = put(True, 1040, 7, 1010)
+        self.assertNotIn("remote_start_remaining_minutes", client.device_states[key])
+        self.assertNotIn("remote_start_remaining_minutes", client.field_measured_at[key])
+        put(True, 1050, 7, 1010)
+        self.assertNotIn("remote_start_remaining_minutes", client.device_states[key])
+        put(True, 1050, 6, 1055)
+        first = client.field_observed_monotonic[key]["remote_start_remaining_minutes"]
+        put(True, 1050, 6, 1055)
+        self.assertEqual(client.field_observed_monotonic[key]["remote_start_remaining_minutes"], first)
+        self.assertEqual(client.field_measured_at[key]["remote_start_remaining_minutes"].timestamp(), 1055)
+
     def test_pandora_ws_never_turns_legacy_clock_into_verified_timer_time(self):
         data = {"type": "state", "data": {"state": 1700000000, "engine_remains": 8}}
         self.assertNotIn("engine_remains", clients.pandora_v5_frame(data)["data"])

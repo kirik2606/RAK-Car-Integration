@@ -16,7 +16,10 @@ COMMANDS = frozenset({"GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff",
 def num(value):
     if type(value) not in (int, float):
         return None
-    return value if isfinite(value) else None
+    try:
+        return value if isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 def put(out, key, value):
@@ -185,7 +188,7 @@ def starline_activity_fresh(raw, now, max_age=660):
 
 def starline_state(device):
     out = {}
-    car = device.car_state or {}
+    car = device.car_state if isinstance(device.car_state, dict) else {}
     for key, attr in {"accum_voltage": "battery_level", "inside_temp": "temp_inner",
                       "engine_temp": "temp_engine"}.items():
         put(out, key, num(getattr(device, attr, None)))

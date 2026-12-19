@@ -935,17 +935,33 @@ class ZontClient(ExternalClient):
         return False
 
 
+def pandora_timed_data(data, *, allow_timer=True):
+    """Do not let undated HTTP/WS deltas amend a previously dated countdown."""
+    if not isinstance(data, dict):
+        return data
+    stamp = data.get("state_utc")
+    if allow_timer and type(stamp) in (int, float) and 0 < stamp <= min(time() + 30, 4102444800):
+        return data
+    clean = {key: value for key, value in data.items() if key != "engine_remains"}
+    for extra in ("can", "heater"):
+        if isinstance(clean.get(extra), dict) and "engine_remains" in clean[extra]:
+            clean[extra] = {key: value for key, value in clean[extra].items() if key != "engine_remains"}
+    return clean
+
+
 def pandora_v5_frame(frame):
     """Adapt observed v5 wire fields to the community library state model."""
     if not isinstance(frame, dict):
         return None
     data = frame.get("data")
-    if frame.get("type") not in ("state", "initial-state") or not isinstance(data, dict):
+    if not isinstance(data, dict):
         return frame
-    data = dict(data)
-    genuine_utc = data.get("state_utc")
-    if type(genuine_utc) not in (int, float) or not 0 < genuine_utc < 4102444800:
-        data.pop("engine_remains", None)  # legacy fallback is not the timer's sample time
+    kind = frame.get("type")
+    if kind == "point":
+        return {**frame, "data": pandora_timed_data(data, allow_timer=False)}
+    if kind not in ("state", "initial-state"):
+        return frame
+    data = dict(pandora_timed_data(data))
     if "state_utc" not in data and type(data.get("state")) is int and 0 < data["state"] < 4102444800:
         data["state_utc"] = data["state"]
     if type(data.get("online_mode")) is int:
@@ -958,6 +974,15 @@ class PandoraClient(ExternalClient):
 
     max_observation_age = 180
     guard_refresh_delay = 1
+    _TIMER_FIELD = "remote_start_remaining_minutes"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._session_min_timer_at = {}
+
+    def _lost(self):
+        self._session_min_timer_at.clear()
+        super()._lost()
 
     def _schedule_guard_refresh(self, source_id, command, *, sent_at=None):
         super()._schedule_guard_refresh(source_id, command, sent_at=sent_at)
@@ -1003,6 +1028,25 @@ class PandoraClient(ExternalClient):
             value = last.get(attr)
             if path in leaves(record[1]) and type(value) in (int, float) and 0 < value < 4102444800:
                 measured[path] = datetime.fromtimestamp(value, timezone.utc)
+        previous = self.device_states.get(key, {})
+        timer = self._TIMER_FIELD
+        remote = record[1].get("remote_start")
+        if remote is False:
+            self._session_min_timer_at.pop(key, None)
+        elif remote is True and previous.get("remote_start") is False:
+            self._session_min_timer_at[key] = measured.get("remote_start") or datetime.now(timezone.utc)
+        floor = self._session_min_timer_at.get(key)
+        stamp = measured.get(timer)
+        last_stamp = self.field_measured_at.get(key, {}).get(timer)
+        if timer in record[1]:
+            if stamp is None or (floor is not None and stamp < floor):
+                info, fields, commands, source = record
+                record = (info, {name: value for name, value in fields.items() if name != timer},
+                          commands, source)
+                measured.pop(timer, None)
+            elif (last_stamp is not None and stamp <= last_stamp
+                    and previous.get(timer) == record[1][timer]):
+                fresh = (set(leaves(record[1])) if fresh is None else fresh) - {timer}
         self.field_measured_at[key] = measured
         super()._publish_one(key, record, fresh=fresh)
 
@@ -1074,6 +1118,9 @@ class PandoraClient(ExternalClient):
 
         owner = self
         class PandoraV5Account(PandoraOnlineAccount):
+            def _process_http_state(self, device, data_stats=None, data_time=None):
+                return super()._process_http_state(device, pandora_timed_data(data_stats), data_time)
+
             async def _iterate_websockets(self, effective_read_timeout=None):
                 # Reuse the library's message dispatch and device state merge, not its v4 URL.
                 from urllib.parse import urlencode

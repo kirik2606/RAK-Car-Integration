@@ -4,9 +4,10 @@ from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 from time import perf_counter, monotonic
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import tempfile
 
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, Context
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
@@ -137,7 +138,12 @@ async def run():
         assert "synthetic" not in repr(diag).lower()
         assert diag["physical_confirmation_available"] is False
         # No field shape/size or unit is guessed for unconfirmed cars.
-        opt_entry = SimpleNamespace(options={CONF_TECEL_REMOTE_START_MINUTES_VERIFIED: ["1"]})
+        opt_entry = ConfigEntry(
+            data={}, options={CONF_TECEL_REMOTE_START_MINUTES_VERIFIED: ["1"]},
+            discovery_keys=MappingProxyType({}), domain="rak_car", minor_version=1,
+            source="user", subentries_data=None, title="Synthetic calibration",
+            unique_id=None, version=1,
+        )
         calibrated = RakCarDataUpdateCoordinator(hass, client, opt_entry)
         src = "autolaunch_remaining_time"
         dst = "remote_start_remaining_minutes"
