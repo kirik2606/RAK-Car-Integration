@@ -588,7 +588,7 @@ class ExternalClient:
         if (guard not in ("SafeGuardOn", "SafeGuardOff")
                 or self.field_observed_monotonic.get(key, {}).get("guard") != before[key]
                 or key not in self.records):
-            return
+            return False
         info, old, commands, source = self.records[key]
         snapshot = dict(old)
         snapshot["guard"] = guard
@@ -600,6 +600,7 @@ class ExternalClient:
         if snapshot.get("central_lock_source") == "derived_from_guard":
             fresh.add("central_lock")
         self._publish_one(key, (info, snapshot, commands, source), fresh=fresh)
+        return True
 
     def _apply_command_read(self, key, values, fields, before, pending, *, clear=(), fresh_paths=None):
         field = pending.get("field")
@@ -697,6 +698,7 @@ class StarlineClient(ExternalClient):
         self._star_control_catalog = {}
         self._star_control_catalog_until = {}
         self._star_activity = {}
+        self._star_guard_activity = {}
 
     async def _authenticate(self):
         session = self.data["starline_session"]
@@ -774,6 +776,7 @@ class StarlineClient(ExternalClient):
                       if isinstance(raw, dict) and str(raw.get("device_id", "")).isdigit()
                       and isinstance(raw.get("functions"), list) and "obd_params" in raw["functions"]]
         fresh_obd = fresh_timer = None
+        optional_deferred = False
         if candidates and monotonic() >= self._next_obd:
             raw = candidates[self._obd_index % len(candidates)]
             self._obd_index += 1
@@ -806,8 +809,9 @@ class StarlineClient(ExternalClient):
                 raise
             except CloudError as exc:
                 if exc.retry_after:
-                    raise
-                # Unsupported OBD on a model does not hide core telemetry.
+                    self._respect_provider_cooldown(exc.retry_after)
+                    optional_deferred = True
+                # Missing OBD never invalidates the completed user_info read.
                 self._obd.pop(raw_id, None)
                 self._obd_v3.pop(raw_id, None)
                 self._star_timers.pop(raw_id, None)
@@ -854,9 +858,18 @@ class StarlineClient(ExternalClient):
                 state.update(values)
             command_source = raw
             functions = raw.get("functions")
-            if is_owned and isinstance(functions, list) and "state" in functions:
-                controls = await self._controls_for(raw_id, raw.get("controls"))
-                command_source = {**raw, "controls": controls}
+            if not optional_deferred and is_owned and isinstance(functions, list) and "state" in functions:
+                try:
+                    controls = await self._controls_for(raw_id, raw.get("controls"))
+                except (InvalidCredentials, TokenRejected, AccessDenied):
+                    raise
+                except CloudError as exc:
+                    if not exc.retry_after:
+                        raise
+                    self._respect_provider_cooldown(exc.retry_after)
+                    optional_deferred = True
+                else:
+                    command_source = {**raw, "controls": controls}
             commands = starline_command_payloads(command_source, is_owned)
             payloads[raw_id] = commands
             activity[raw_id] = old_activity if regressed else source_activity
@@ -885,9 +898,17 @@ class StarlineClient(ExternalClient):
             self._star_timers.pop(raw_id, None)
         for raw_id in self._star_timer_history.keys() - activity.keys():
             self._star_timer_history.pop(raw_id, None)
+        if optional_deferred:
+            # Partial catalog: publish telemetry only for this batch. Restore
+            # commands only on a successful later read, never on a timer.
+            records = {key: (info, state, frozenset(), source)
+                       for key, (info, state, _commands, source) in records.items()}
+            payloads = {}
         self.field_measured_at = measured
         self._star_controls = payloads
         self._star_activity = activity
+        self._star_guard_activity = {key: stamp for key, stamp in self._star_guard_activity.items()
+                                     if key in activity}
         self.fresh_paths = fresh_paths
         return records
 
@@ -922,8 +943,16 @@ class StarlineClient(ExternalClient):
                 continue
             if targets[key].get("field", "guard") == "guard":
                 arm = starline_boolean(car.get("arm"))
-                if arm is not None:
-                    self._apply_guard_read(key, "SafeGuardOn" if arm else "SafeGuardOff", before)
+                if arm is None or stamp is None:
+                    continue
+                guard = "SafeGuardOn" if arm else "SafeGuardOff"
+                latest = max(old_stamp or 0, self._star_guard_activity.get(raw_id, 0))
+                # An identical cached account packet is not a new guard
+                # observation. Do not update the clocks of any other fields.
+                if stamp < latest or (stamp == latest and self.device_states[key].get("guard") == guard):
+                    continue
+                if self._apply_guard_read(key, guard, before):
+                    self._star_guard_activity[raw_id] = stamp
             else:
                 values = starline_status(car)
                 for field in ("trunk", "hood"):
@@ -948,6 +977,7 @@ class StarlineClient(ExternalClient):
         self._star_timer_history.clear()
         self._star_controls.clear()
         self._star_activity.clear()
+        self._star_guard_activity.clear()
         super()._lost()
 
     async def send_command(self, device_id, command, timeout=20.0, *, _gateway_authorize=None):
