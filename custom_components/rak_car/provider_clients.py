@@ -23,7 +23,7 @@ from .provider_model import (
     COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state,
     starline_activity, starline_activity_fresh, starline_boolean, starline_command_payloads,
     starline_new_timer_sample, starline_obd_v3, starline_state, starline_status,
-    starline_timer_sample, with_lock_fallback, zont_command, zont_heater_allowed, zont_state,
+    starline_timer_sample, with_lock_fallback, zont_command, zont_heater_allowed, zont_start_blocked, zont_state,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -219,8 +219,16 @@ class ExternalClient:
 
     def _publish_one(self, key, record, *, fresh=None):
         info, snapshot, commands, source = record
-        previous = leaves(self.device_states.get(key, {}))
+        previous_snapshot = self.device_states.get(key, {})
+        previous = leaves(previous_snapshot)
         current = leaves(snapshot)
+        if self.provider == "zont":
+            # A reported transition intentionally has an unknown binary value.
+            # Preserve the shared phase/binary receipt without preserving other nulls.
+            if previous_snapshot.get("remote_start_phase") == "starting":
+                previous["remote_start"] = None
+            if snapshot.get("remote_start_phase") == "starting":
+                current["remote_start"] = None
         now, wall = monotonic(), datetime.now(timezone.utc)
         observed = self.field_observed_at.setdefault(key, {})
         received = self.field_observed_monotonic.setdefault(key, {})
@@ -393,8 +401,11 @@ class ExternalClient:
                             return False
                     elif not self._extension_ready(device_id, record[1]):
                         return False
-                if self.provider == "zont" and command in ("HeaterOn", "HeaterOff") and not zont_heater_allowed(record[1], command):
-                    return False
+                if self.provider == "zont":
+                    if zont_start_blocked(record[1], command):
+                        return False
+                    if command in ("HeaterOn", "HeaterOff") and not zont_heater_allowed(record[1], command):
+                        return False
                 self.command_attempts += 1
                 dispatched = True
                 sent_at = monotonic()
@@ -997,8 +1008,12 @@ class ZontClient(ExternalClient):
 
     def command_availability_reason(self, device_id, command):
         reason = super().command_availability_reason(device_id, command)
-        if reason == "available" and command == "AutolaunchCombined":
-            state = self.device_states.get(device_id, {})
+        if reason != "available":
+            return reason
+        state = self.device_states.get(device_id, {})
+        if zont_start_blocked(state, command):
+            return "remote_start_not_available"
+        if command == "AutolaunchCombined":
             if state.get("zont_autostart_idle") is not True or state.get("zont_combined_supported") is not True:
                 return "combined_unavailable"
         return reason
@@ -1108,11 +1123,14 @@ class ZontClient(ExternalClient):
                     self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
             else:
                 values = zont_state(raw, None)
-                fields = {"engine_running", "remote_start", "ignition_switch", "remote_until",
-                          "remote_start_until", "trunk", "hood", "zont_heater_session", "siren", "zont_autostart_idle"}
-                auto = (raw.get("io") or {}).get("auto-ignition")
-                clear = {"remote_start", "remote_until", "remote_start_until"} if isinstance(auto, dict) else set()
-                self._apply_command_read(key, values, fields, before, targets[key], clear=clear)
+                fields = {"engine_running", "ignition_switch", "trunk", "hood",
+                          "zont_heater_session", "siren"}
+                autostart_fields = {"remote_start", "remote_start_phase", "remote_until",
+                                    "remote_start_until", "remote_start_readiness",
+                                    "remote_start_reason", "zont_autostart_idle"}
+                clear = autostart_fields if "auto-ignition" in (raw.get("io") or {}) else set()
+                self._apply_command_read(key, values, fields | autostart_fields,
+                                         before, targets[key], clear=clear)
 
     async def _send(self, source, command):
         if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff", "AutolaunchCombined", "SirenOn", "SirenOff"):

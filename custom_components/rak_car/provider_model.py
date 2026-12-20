@@ -278,8 +278,13 @@ def zont_state(device, online):
     firmware = zont_firmware(device)
     if firmware is not None:
         out["zont_firmware_build"] = firmware
-    if isinstance(auto, dict) and auto.get("available") is True:
+    if isinstance(auto, dict):
         config = auto.get("configuration")
+        if auto.get("available") is False:
+            out.update(remote_start_readiness="blocked", remote_start_reason="provider_disabled")
+        elif isinstance(config, dict) and config.get("engine") is False:
+            out.update(remote_start_readiness="blocked", remote_start_reason="engine_start_not_configured")
+    if isinstance(auto, dict) and auto.get("available") is True:
         if isinstance(config, dict) and config.get("engine") is True and config.get("webasto") is True and firmware is not None and firmware >= 241:
             out["zont_combined_supported"] = True
         if isinstance(auto.get("state"), str) and type(out.get("engine_running")) is bool:
@@ -292,7 +297,12 @@ def zont_state(device, online):
             out["remote_start"] = mode["engine"]
         elif phase in ("webasto", "webasto-confirmed") and isinstance(mode, dict) and mode.get("engine") is False:
             out["remote_start"] = False
-        # Pending/enabling/unknown phase is not proof of an inactive session.
+        if type(out.get("remote_start")) is bool:
+            out["remote_start_phase"] = "on" if out["remote_start"] else "off"
+        elif (phase in ("enabling", "webasto", "webasto-confirmed")
+              and isinstance(mode, dict) and mode.get("engine") is True):
+            out["remote_start_phase"] = "starting"
+            out["remote_start"] = None  # The canonical boolean is not off.
         until = auto.get("until")
         if out.get("remote_start") is True and type(until) is int and 0 < until < 4102444800:
             out["remote_until"] = until  # existing ZONT delay command representation
@@ -376,6 +386,13 @@ def extension_allowed(state, provider, now):
         until = num(state.get("remote_until"))
         return state.get("zont_firmware_build", -1) >= 236 and until is not None and 0 < until - int(now) < 300
     return True
+
+
+def zont_start_blocked(state, command):
+    # Narrow the prior command policy only for explicit provider evidence.
+    return command in ("AutolaunchOn", "AutolaunchCombined") and (
+        state.get("remote_start_readiness") == "blocked"
+        or state.get("remote_start_phase") in ("starting", "on"))
 
 
 def zont_heater_allowed(state, command):

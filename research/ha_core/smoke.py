@@ -23,6 +23,8 @@ from homeassistant.exceptions import HomeAssistantError
 from unittest.mock import AsyncMock
 from custom_components.rak_car.config_flow import ConfigFlow
 from custom_components.rak_car.client import RakCarClient
+from custom_components.rak_car.provider_clients import ZontClient
+from custom_components.rak_car.provider_model import zont_state
 from custom_components.rak_car.http_transport import CloudHTTP
 from custom_components.rak_car.diagnostics import async_get_config_entry_diagnostics
 from websockets.asyncio.client import connect
@@ -256,6 +258,25 @@ async def run():
         phase_co.handle_disconnect()
         assert not mode.available and not session.available
         print("PASS: verified Tecel timer display only, field clocks and all three remote start phases")
+        zont_client = ZontClient(hass, {"provider": "zont", "_account": "synthetic"},
+                                 lambda device, snapshot: zont_co.handle_device_update(device, snapshot))
+        zont_co = RakCarDataUpdateCoordinator(hass, zont_client)
+        raw = {"io": {"engine-state": False, "auto-ignition": {
+            "available": True, "state": "enabling", "current_mode": {"engine": True},
+        }}}
+        zont_id, row = zont_client.record("42", "Synthetic", "ZTC-500", zont_state(raw, True),
+                                          {"AutolaunchOn"}, "42")
+        zont_client.publish({zont_id: row})
+        zont_mode = RakCarSensor(zont_co, zont_id, "Synthetic", "ZTC-500", phase_id,
+                                 "Remote Start Phase", None, None, "mdi:engine", phase_id, None)
+        zont_session = RakCarBinarySensor(zont_co, zont_id, "Synthetic", "ZTC-500", "remote_start",
+                                         "Remote Start", None, "remote_start")
+        assert zont_mode.native_value == "starting" and zont_session.available and zont_session.is_on is None
+        assert zont_mode.extra_state_attributes["field_observed_at"] == zont_session.extra_state_attributes["field_observed_at"]
+        assert not zont_client.command_available(zont_id, "AutolaunchOn")
+        assert "remote_start_readiness" not in zont_co.devices[zont_id]
+        zont_co.handle_disconnect()
+        print("PASS: ZONT engine-target transition, synchronized observations and guarded Start")
         assert hasattr(connect, "process_redirect")
         print("PASS: real HA imports, coordinator transitions, units, unknown, tracker, disconnect, diagnostics")
 

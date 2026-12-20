@@ -9,9 +9,11 @@ EXTERNAL_ONLY = frozenset({
 
 
 def provider_supports_field(coordinator, device_id, path):
+    client = coordinator.client
+    check = getattr(client, "supports_field", None)
     if path == "remote_start_phase":
-        return getattr(coordinator.client, "tecel_autostart_phase_supported", False) is True
-    check = getattr(coordinator.client, "supports_field", None)
+        return (getattr(client, "tecel_autostart_phase_supported", False) is True
+                or getattr(client, "provider", None) == "zont" and callable(check) and check(device_id, path))
     if check is None:
         if path == "remote_start_remaining_minutes":
             return coordinator.tecel_minutes_verified(device_id)

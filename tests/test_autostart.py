@@ -58,9 +58,40 @@ class RemoteStartProjection(unittest.TestCase):
                              model.zont_state({"io": {"auto-ignition": {**base, **patch_}}}, True))
         gone = model.zont_state({"io": {"auto-ignition": {"state": "enabling", "available": True,
                                                         "current_mode": {"engine": True}}}}, True)
-        self.assertNotIn("remote_start", gone)
+        self.assertIsNone(gone.get("remote_start"))
+        self.assertEqual(gone.get("remote_start_phase"), "starting")
         self.assertNotIn("remote_start_readiness", model.zont_state(
             {"io": {"auto-ignition": base}}, True))
+
+    def test_zont_phase_requires_positive_engine_target_for_starting(self):
+        def row(code, target=None, **extra):
+            return model.zont_state({"io": {"auto-ignition": {
+                "available": True, "state": code, "current_mode": {"engine": target},
+                "until": 1700000600, **extra}}}, True)
+
+        for code in ("enabling", "webasto", "webasto-confirmed"):
+            starting = row(code, True)
+            self.assertEqual(starting.get("remote_start_phase"), "starting")
+            self.assertIsNone(starting.get("remote_start"))
+            self.assertNotIn("remote_start_until", starting)
+            self.assertNotIn("remote_start_phase", row(code))
+        self.assertEqual(row("enabled", True).get("remote_start_phase"), "on")
+        self.assertEqual(row("disabled").get("remote_start_phase"), "off")
+        self.assertEqual(row("webasto", False).get("remote_start_phase"), "off")
+        self.assertNotIn("remote_start_phase", row("enabling", False))
+        self.assertNotIn("remote_start_phase", row("enabling", True, available="true"))
+
+    def test_zont_block_is_only_from_explicit_provider_evidence(self):
+        def row(auto):
+            return model.zont_state({"io": {"engine-state": False, "auto-ignition": auto}}, True)
+
+        self.assertEqual(row({"available": False}).get("remote_start_reason"), "provider_disabled")
+        self.assertEqual(row({"configuration": {"engine": False}}).get("remote_start_reason"),
+                         "engine_start_not_configured")
+        self.assertEqual(row({"available": False}).get("remote_start_readiness"), "blocked")
+        for missing in ({}, {"available": True}, {"available": 0}, {"configuration": {"engine": "false"}}):
+            self.assertNotIn("remote_start_readiness", row(missing))
+            self.assertNotIn("remote_start_reason", row(missing))
 
     def test_pandora_timer_needs_genuine_field_time(self):
         flags = SimpleNamespace(AUTOSTART_ACTIVE=16, ENGINE_RUNNING=4, IGNITION=8,
@@ -179,6 +210,43 @@ class PostCommandObservation(unittest.IsolatedAsyncioTestCase):
         self.assertIs(client.device_states[key]["remote_start"], False)
         self.assertIs(client.device_states[key]["engine_running"], True)
         self.assertNotIn("remote_start_remaining_seconds", client.device_states[key])
+
+    async def test_zont_starting_blocks_both_start_routes_and_keeps_shared_receipt(self):
+        from time import monotonic
+        client = clients.ZontClient(None, {"provider": "zont", "_account": "test"},
+                                    lambda *args: None)
+        def row(phase, **options):
+            return {"id": "17", "firmware_version": [0, 241],
+                    "io": {"engine-state": False, "auto-ignition": {
+                "state": phase, "available": True, "current_mode": {"engine": True},
+                "configuration": {"engine": True, "webasto": True}, **options}}}
+        key, record = client.record("17", "Test", "Synthetic", model.zont_state(row("disabled"), True),
+                                    {"AutolaunchOn", "AutolaunchCombined"}, "17")
+        client.publish({key: record})
+        self.assertTrue(client.command_available(key, "AutolaunchOn"))
+        self.assertTrue(client.command_available(key, "AutolaunchCombined"))
+
+        targets = {key: {"deadline": monotonic()+10, "field": None}}
+        client._request = AsyncMock(return_value={"devices": [row("enabling")]})
+        await client._read_guard_state(targets, {})
+        self.assertFalse(client.command_available(key, "AutolaunchOn"))
+        client._send = AsyncMock()
+        self.assertFalse(await client.send_command(key, "AutolaunchOn"))
+        self.assertFalse(await client.send_command(key, "AutolaunchCombined"))
+        client._send.assert_not_awaited()
+        observed = client.field_observed_at[key]
+        self.assertIsNotNone(observed.get("remote_start"))
+        self.assertEqual(observed.get("remote_start"), observed.get("remote_start_phase"))
+        self.assertIsNone(client.device_states[key].get("remote_start"))
+
+        client._request.return_value = {"devices": [row("disabled", configuration={"engine": False})]}
+        await client._read_guard_state(targets, {})
+        self.assertEqual(client.device_states[key].get("remote_start_reason"), "engine_start_not_configured")
+        self.assertFalse(client.command_available(key, "AutolaunchOn"))
+        client._request.return_value = {"devices": [row("disabled")]}
+        await client._read_guard_state(targets, {})
+        self.assertNotIn("remote_start_readiness", client.device_states[key])
+        self.assertTrue(client.command_available(key, "AutolaunchOn"))
 
     async def test_zont_existing_post_command_read_carries_true_deadline(self):
         from time import monotonic
