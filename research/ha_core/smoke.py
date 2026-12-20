@@ -258,8 +258,11 @@ async def run():
         phase_co.handle_disconnect()
         assert not mode.available and not session.available
         print("PASS: verified Tecel timer display only, field clocks and all three remote start phases")
-        zont_client = ZontClient(hass, {"provider": "zont", "_account": "synthetic"},
-                                 lambda device, snapshot: zont_co.handle_device_update(device, snapshot))
+        # The exact-runtime Docker test deliberately does not start HA networking.
+        # Only the injected HTTP session is fake; the provider projection and entities are real.
+        with patch("custom_components.rak_car.provider_clients.async_get_clientsession", return_value=object()):
+            zont_client = ZontClient(hass, {"provider": "zont", "_account": "synthetic"},
+                                     lambda device, snapshot: zont_co.handle_device_update(device, snapshot))
         zont_co = RakCarDataUpdateCoordinator(hass, zont_client)
         raw = {"io": {"engine-state": False, "auto-ignition": {
             "available": True, "state": "enabling", "current_mode": {"engine": True},
