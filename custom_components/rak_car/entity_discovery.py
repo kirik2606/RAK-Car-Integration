@@ -9,6 +9,8 @@ EXTERNAL_ONLY = frozenset({
 
 
 def provider_supports_field(coordinator, device_id, path):
+    if path == "remote_start_phase":
+        return getattr(coordinator.client, "tecel_autostart_phase_supported", False) is True
     check = getattr(coordinator.client, "supports_field", None)
     if check is None:
         if path == "remote_start_remaining_minutes":

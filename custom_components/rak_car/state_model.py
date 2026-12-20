@@ -1,5 +1,7 @@
 """Conservative helpers for state projection without HA dependencies."""
 from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
 from math import isfinite
 
 
@@ -54,6 +56,74 @@ def tecel_engine_observation(state, observed):
     ):
         return "rpm", rpm > 0
     return "engine_running", explicit
+
+
+TECEL_PHASE_AGE = 120
+_TECEL_PHASES = {
+    "EnabledNormalStop": "off",
+    "EnabledStarting": "starting",
+    "EnabledStarted": "on",
+}
+
+
+def tecel_exchange(value):
+    """Use a packet clock only to veto/order observations, never as measurement time."""
+    if type(value) is not str or len(value) > 64:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+        return stamp if stamp.tzinfo is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+@dataclass
+class TecelAutostartObservation:
+    """One exact vehicle and live Tecel subscription. A raw state alone is not permission."""
+
+    phase: str | None = None
+    exchange: datetime | None = None
+    received: float = 0.0
+    active_since: float = 0.0
+
+    def observe(self, raw, exchange, now, received):
+        if not self.ordered(exchange, now):
+            return False
+        candidate = _TECEL_PHASES.get(raw) if type(raw) is str else None
+        if self.received and candidate == self.phase and (
+                exchange is None or self.exchange is not None and exchange <= self.exchange):
+            return False  # An unstamped replay cannot renew the validity window.
+        if candidate in ("starting", "on"):
+            if self.phase not in ("starting", "on") or received-self.received >= TECEL_PHASE_AGE:
+                self.active_since = received
+        else:
+            self.active_since = 0.0
+        self.phase, self.received = candidate, received
+        if exchange is not None:
+            self.exchange = exchange
+        return True
+
+    def ordered(self, exchange, now):
+        if exchange is None:
+            return True
+        return (-30 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE
+                and (self.exchange is None or self.exchange <= exchange))
+
+
+def tecel_stopped_for_start(state, received, now):
+    """Require independent recent stopped-engine evidence, not ignition-on or a session ACK."""
+    explicit = binary_value("engine_running", state.get("engine_running"))
+    rpm = number_value(state.get("rpm"), minimum=0)
+    engine_at, rpm_at = (received.get(key, 0) for key in ("engine_running", "rpm"))
+    known_engine = explicit if 0 < engine_at <= now and now-engine_at < TECEL_PHASE_AGE else None
+    known_rpm = rpm > 0 if rpm is not None and 0 < rpm_at <= now and now-rpm_at < TECEL_PHASE_AGE else None
+    if known_engine is None:
+        return known_rpm is False
+    if known_rpm is None or known_engine == known_rpm:
+        return known_engine is False
+    if engine_at == rpm_at:
+        return False
+    return (known_engine if engine_at > rpm_at else known_rpm) is False
 
 
 def binary_value(key, value):

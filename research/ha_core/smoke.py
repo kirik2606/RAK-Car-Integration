@@ -227,7 +227,35 @@ async def run():
         calibrated.handle_device_update(1, {"connection_state": "Connected", "remote_start": True})
         assert launch.is_on is True
         calibrated.handle_disconnect()
-        print("PASS: verified Tecel timer display only, field clocks and boolean remote start")
+        # Real event -> coordinator -> actual HA entities, not fabricated wire state.
+        phase_client = RakCarClient("synthetic@example.invalid", "synthetic",
+                                    lambda device, snapshot: phase_co.handle_device_update(device, snapshot))
+        phase_co = RakCarDataUpdateCoordinator(hass, phase_client, opt_entry)
+        phase_client.devices = [{"device_id": 1}]
+        phase_client._session_discovered = phase_client.watch_confirmed = True
+        phase_id = "remote_start_phase"
+        mode = RakCarSensor(phase_co, 1, "Synthetic", "Test", phase_id, "Remote Start Phase",
+                            None, None, "mdi:engine", phase_id, None)
+        session = RakCarBinarySensor(phase_co, 1, "Synthetic", "Test", "remote_start",
+                                     "Remote Start", None, "remote_start")
+        minutes = RakCarSensor(phase_co, 1, "Synthetic", "Test", dst, "Timer", "min",
+                               None, None, dst, None)
+        assert mode.unique_id == "rak_car_1_remote_start_phase"
+        for raw, phase, active in (
+                ("EnabledNormalStop", "off", False), ("EnabledStarting", "starting", None),
+                ("EnabledStarted", "on", True)):
+            update = {"autolaunch": raw}
+            if active is True:
+                update[src] = 20
+            phase_client.handle_event_object([{"device_id": 1, "device_state": update}])
+            assert mode.available and mode.native_value == phase
+            assert session.available and session.is_on is active
+            assert mode.extra_state_attributes["field_observed_at"] == session.extra_state_attributes["field_observed_at"]
+            assert mode.extra_state_attributes["vehicle_measured_at"] is None
+            assert minutes.native_value == (20 if active is True else None)
+        phase_co.handle_disconnect()
+        assert not mode.available and not session.available
+        print("PASS: verified Tecel timer display only, field clocks and all three remote start phases")
         assert hasattr(connect, "process_redirect")
         print("PASS: real HA imports, coordinator transitions, units, unknown, tracker, disconnect, diagnostics")
 

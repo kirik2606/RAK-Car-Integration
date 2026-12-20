@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected, AccessDenied
 
 from .protocol import RecordParser, ProtocolError
-from .state_model import merge_state, tecel_engine_running
+from .state_model import (TECEL_PHASE_AGE, TecelAutostartObservation, merge_state,
+                          tecel_engine_running, tecel_exchange, tecel_stopped_for_start)
 from .schema_evidence import SchemaEvidence
 from .capabilities import COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status
 from .command_result import completion_outcome
@@ -62,6 +63,8 @@ class RakCarClient:
         self.watch_invocation_id = None
         self.watch_confirmed = False
         self.field_observed_at = {}
+        self._tecel_autostart = {}
+        self._tecel_timer_observed = {}
         self.received_events = 0
         self.command_attempts = 0
         self.command_completed = 0
@@ -385,6 +388,7 @@ class RakCarClient:
             self._manual_watch_task = None
 
     command_session_independent = True
+    tecel_autostart_phase_supported = True
 
     def command_availability_reason(self, device_id, command, *, manual=False):
         if not self.allow_commands:
@@ -407,7 +411,43 @@ class RakCarClient:
         # New actions require affirmative model/account capability evidence.
         if command in EXTRA_TARGETS and reason != "allowed":
             return "extra_capability_unconfirmed"
+        if reason in {"allowed", "server_authorization_required"}:
+            unavailable = self._tecel_autostart_guard(device_id, command)
+            if unavailable is not None:
+                return unavailable
         return reason
+
+    def _tecel_autostart_guard(self, device_id, command):
+        if command not in ("AutolaunchOn", "AutolaunchOff"):
+            return None
+        observation = self._tecel_autostart.get(device_id)
+        now = time.monotonic()
+        observed = self.field_observed_monotonic.get(device_id, {})
+        phase_at = observed.get("remote_start_phase", 0)
+        if command == "AutolaunchOff":
+            # Never offer to stop a manually running engine or a stale session.
+            return (None if observation is not None and observation.phase == "on"
+                    and 0 < phase_at <= now and now-phase_at < TECEL_PHASE_AGE
+                    else "remote_start_unconfirmed")
+        if observation is not None and observation.phase != "off":
+            return "remote_start_not_inactive"
+        # On a sleeping vehicle the subscription still works. If no phase is
+        # supported/reported, or its last accepted phase was explicitly off,
+        # keep the independent engine-off path, not a phase-age power-on gate.
+        state = self.device_states.get(device_id, {})
+        return None if tecel_stopped_for_start(state, observed, now) else "engine_off_unconfirmed"
+
+    def tecel_timer_current(self, device_id):
+        """Keep old raw readings, never display their minutes as a new verified session."""
+        observation = self._tecel_autostart.get(device_id)
+        if observation is None:
+            return True  # Preserve explicit per-vehicle raw minute calibration.
+        sample = self._tecel_timer_observed.get(device_id, 0)
+        now = time.monotonic()
+        return (observation.phase == "on" and observation.active_since > 0
+                and sample >= observation.active_since
+                and 0 <= now-observation.received < TECEL_PHASE_AGE
+                and 0 <= now-sample < TECEL_PHASE_AGE)
 
     def supports_command(self, device_id, command):
         if command in PRIMARY_COMMANDS:
@@ -611,6 +651,27 @@ class RakCarClient:
             patch = {**patch, "engine_running": tecel_engine_running(patch["ignition_switch"])}
         now = datetime.now(timezone.utc)
         received = time.monotonic()
+        # Only exact owner-verified Tecel values may populate the normalized
+        # wire fields. These keys are never accepted directly from an event.
+        patch = {key: value for key, value in patch.items()
+                 if key not in {"remote_start", "remote_start_phase"}}
+        exchange = tecel_exchange(patch.get("last_device_exchange_time"))
+        phase = self._tecel_autostart.get(device_id)
+        if "autolaunch" in patch:
+            phase = self._tecel_autostart.setdefault(device_id, TecelAutostartObservation())
+            if phase.observe(patch["autolaunch"], exchange, now, received):
+                # Matching receipt times are part of the additive HA contract.
+                patch["remote_start_phase"] = phase.phase
+                patch["remote_start"] = {"off": False, "on": True}.get(phase.phase)
+        if "autolaunch_remaining_time" in patch:
+            if phase is None or phase.ordered(exchange, now):
+                if ("autolaunch_remaining_time" not in previous
+                        or previous["autolaunch_remaining_time"] != patch["autolaunch_remaining_time"]
+                        or device_id not in self._tecel_timer_observed):
+                    self._tecel_timer_observed[device_id] = received
+            else:
+                # The raw value can still diagnose the source but must not be relabelled as current.
+                self._tecel_timer_observed.pop(device_id, None)
         # A reasserted subscription can replay an identical snapshot. Tecel
         # does not expose a trusted per-field clock for these EventObject fields;
         # do not change last-known clocks merely because a cache replay arrived.
@@ -630,7 +691,8 @@ class RakCarClient:
                     monotonic[path] = received
                     learned = True
             else:
-                if manual_replay and key in observed and key in previous and previous[key] == value:
+                if (manual_replay and key not in {"remote_start", "remote_start_phase"}
+                        and key in observed and key in previous and previous[key] == value):
                     continue
                 for old in list(observed):
                     if old.startswith(key + "."):
@@ -795,6 +857,8 @@ class RakCarClient:
         self.device_states = {}
         self.field_observed_at = {}
         self.field_observed_monotonic = {}
+        self._tecel_autostart.clear()
+        self._tecel_timer_observed.clear()
         self._cleanup_pending_invocations()
         websocket, self.websocket = self.websocket, None
         self.connection_id = None

@@ -38,6 +38,7 @@ SENSOR_TYPES = {
     "remote_start_remaining_seconds": ("Remote Start Remaining (Seconds)", "s", None, "mdi:timer-outline", "remote_start_remaining_seconds", None),
     "remote_start_remaining_minutes": ("Remote Start Remaining (Minutes, Approx.)", "min", None, "mdi:timer-outline", "remote_start_remaining_minutes", None),
     "remote_start_until": ("Remote Start Scheduled End", None, SensorDeviceClass.TIMESTAMP, "mdi:timer-outline", "remote_start_until", None),
+    "remote_start_phase": ("Remote Start Phase", None, None, "mdi:engine", "remote_start_phase", None),
     "remote_start_readiness": ("Remote Start Readiness", None, None, "mdi:engine", "remote_start_readiness", None),
     "remote_start_reason": ("Remote Start Readiness Reason", None, None, "mdi:engine", "remote_start_reason", None),
 

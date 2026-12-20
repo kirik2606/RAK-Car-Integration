@@ -130,7 +130,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         if self.tecel_minutes_verified(device_id):
             raw_key, key = "autolaunch_remaining_time", "remote_start_remaining_minutes"
             remaining = remote_start_whole(state.get(raw_key), 1440)
-            if remaining is not None and raw_key in observed and raw_key in received:
+            current_timer = getattr(self.client, "tecel_timer_current", lambda _device: True)
+            if (remaining is not None and raw_key in observed and raw_key in received
+                    and current_timer(device_id)):
                 state[key] = remaining
                 # A cached copy or repeated timer reading is not a new sample.
                 if (previous is not None and previous.get(key) == remaining
