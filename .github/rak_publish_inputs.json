@@ -1,0 +1,52 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.8",
+  "prior_sha": "38ec6f9f24266bcaa590b3df373e56e5bb42d497",
+  "tag": "v2.0.9",
+  "title": "RAK Car Integration 2.0.9",
+  "branch": "audit/stable-2.0.9-20261221",
+  "head_sha": "b2564b6db9db27ebd58b0ca6320597f817478064",
+  "draft_id": 490900312,
+  "asset": "rak_car.zip",
+  "asset_sha256": "232259579169900421a67a899cd2e25eb83e6dbb8739363b97df253c03ee7dd6",
+  "assets": [
+    {
+      "id": 914803593,
+      "name": "rak_car.zip",
+      "size": 128212,
+      "sha256": "232259579169900421a67a899cd2e25eb83e6dbb8739363b97df253c03ee7dd6"
+    },
+    {
+      "id": 914803655,
+      "name": "rak_car.zip.sha256",
+      "size": 78,
+      "sha256": "66aa585df3511a8a75fa7705f064583c31e86d8379992c67f1ec5e1a1ac82dda"
+    }
+  ],
+  "gates": [
+    {
+      "id": 50759848592,
+      "workflow_id": 462225061,
+      "sha": "b2564b6db9db27ebd58b0ca6320597f817478064",
+      "branch": "audit/stable-2.0.9-20261221",
+      "jobs": [
+        "core",
+        "dependencies",
+        "validation",
+        "package"
+      ]
+    },
+    {
+      "id": 50760311950,
+      "workflow_id": 462227333,
+      "sha": "1e23e271577bfec48f33aa46cd4dc1611cf0f697",
+      "branch": "audit/draft-2.0.9-20261221",
+      "jobs": [
+        "preflight",
+        "stage-private-draft"
+      ]
+    }
+  ],
+  "launcher_branch": "audit/go-stable-2.0.9-20261221",
+  "release_gate": "EXACT-STABLE-v2.0.9-490900312"
+}
