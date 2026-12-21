@@ -2,13 +2,21 @@
 import asyncio
 import time
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from test_client import Client, FakeSocket
+from test_client import Client, FakeSocket, client_module
 
 
 class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # Simulate a recently booted runner. Age observations by advancing only
+        # the client's clock; do not make real receipt timestamps negative or
+        # replace the asyncio loop's monotonic clock.
+        self.monotonic_now = 20.0
+        self.enterContext(patch.object(client_module, "time", SimpleNamespace(
+            monotonic=lambda: self.monotonic_now, time=time.time)))
         self.events = []
         self.client = Client("test@example.invalid", "synthetic",
                              lambda d, s: self.events.append((d, s)), allow_commands=True)
@@ -21,6 +29,7 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
         await self.client._disconnect()
 
     def patch(self, device=42, **patch):
+        self.monotonic_now += 0.001  # Distinct received order for consecutive provider frames.
         self.client.handle_event_object([{"device_id": device, "device_state": patch}])
 
     def phase(self, device=42):
@@ -63,7 +72,7 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
         self.client.devices[0]["permissions"] = {"Control": False}
         self.assertFalse(self.client.manual_command_available(42, "AutolaunchOff"))
         self.client.devices[0].pop("permissions")
-        self.client.field_observed_monotonic[42]["remote_start_phase"] = time.monotonic()-121
+        self.monotonic_now += 121.0
         self.assertFalse(self.client.manual_command_available(42, "AutolaunchOff"))
 
     def test_older_provider_clock_and_unstamped_repeat_do_not_renew_phase(self):
@@ -109,9 +118,8 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
     def retained_off(self, device=42):
         self.patch(device, ignition_switch="EngineOffNoKey", rpm=0,
                    autolaunch="EnabledNormalStop", autolaunch_ready="On",
-                   connection_state="Disconnected",last_device_exchange_time=datetime.now(timezone.utc).isoformat())
-        for path in self.client.field_observed_monotonic[device]:
-            self.client.field_observed_monotonic[device][path] -= 540.0
+                   connection_state="Disconnected", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+        self.monotonic_now += 540.0
 
     async def test_retained_native_button_one_shot_not_repeat_after_identical_replay(self):
         self.retained_off()
@@ -154,9 +162,7 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
         for part in ({"autolaunch": "EnabledNormalStop"}, {"ignition_switch": "EngineOffNoKey"},
                      {"rpm": 0, "autolaunch_ready": "On"}):
             self.patch(**part)
-        clocks = self.client.field_observed_monotonic[42]
-        for field in clocks:
-            clocks[field] -= 540.0
+        self.monotonic_now += 540.0
         self.assertFalse(self.client.retained_manual_start_ready(42))
         self.retained_off()
         # The coherent stamped packet supplies valid distinct authority.
@@ -179,6 +185,7 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
     def test_retained_native_button_uses_explicit_readiness_capability_and_vetoes(self):
         client = self.client
         self.retained_off()
+        self.assertTrue(client.retained_manual_start_ready(42))
         old = client.device_states[42].copy()
         for change in ({"autolaunch_ready": "Off"}, {"autolaunch_ready": None},
                        {"engine_running": None}, {"engine_running": True}, {"rpm": 600},
