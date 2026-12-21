@@ -61,6 +61,7 @@ async def async_get_config_entry_diagnostics(hass, entry):
         readings.append({"current_readings": values, "connection_observation": connection, "sim": sim, "optional_telemetry": optional,
                          "provider_control_permission": control if type(control) is bool else None,
                          "manual_start_eligibility": client.retained_start_diagnostic(device_id),
+                         "manual_tecel_start_eligibility": client.manual_tecel_start_reason(device_id),
                          "manual_commands": {cmd: client.command_availability_reason(device_id, cmd, manual=True)
                                              for cmd in sorted(COMMANDS)},
                          "commands": {cmd: client.command_availability_reason(device_id, cmd)

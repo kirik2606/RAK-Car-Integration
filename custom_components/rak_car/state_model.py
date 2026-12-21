@@ -133,6 +133,32 @@ class TecelRetainedAttempt:
     phase_on_at: datetime | None = None
     physical_on_at: datetime | None = None
     fresh_off_at: float = 0
+    provider_first: bool = False
+
+
+def tecel_manual_start_veto_updates(patch):
+    """Recognized contrary evidence only. Missing/malformed fields change nothing."""
+    facts = {}
+    phase = patch.get("remote_start_phase")
+    if phase in ("on", "starting", "off"):
+        facts["phase"] = "remote_start_not_inactive" if phase != "off" else None
+    if type(patch.get("engine_running")) is bool:
+        facts["engine"] = "engine_running" if patch["engine_running"] else None
+    for field in ("rpm", "speed"):
+        value = number_value(patch.get(field), minimum=0)
+        if value is not None:
+            facts[field] = ("engine_running" if field == "rpm" else "vehicle_moving") if value > 0 else None
+    hood = binary_value("hood", patch.get("hood"))
+    if hood is not None:
+        facts["hood"] = "hood_open" if hood else None
+    if type(patch.get("program_neutral")) is bool:
+        facts["neutral"] = None if patch["program_neutral"] else "program_neutral_not_set"
+    readiness = patch.get("autolaunch_ready")
+    if readiness in ("On", "Off") or type(readiness) is bool:
+        facts["readiness"] = "remote_start_not_ready" if readiness == "Off" or readiness is False else None
+    if patch.get("autolaunch_not_ready_code") == "NotReady":
+        facts["readiness"] = "remote_start_not_ready"
+    return facts
 
 
 def tecel_retained_stopped_for_start(state, received, now):

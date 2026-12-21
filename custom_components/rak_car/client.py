@@ -17,7 +17,8 @@ from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenReje
 from .protocol import RecordParser, ProtocolError
 from .state_model import (TECEL_PHASE_AGE, TecelAutostartObservation, merge_state,
                           tecel_engine_running, tecel_exchange, tecel_stopped_for_start,
-                          tecel_retained_stopped_for_start, TecelRetainedAttempt, TecelRetainedGroup, number_value)
+                          tecel_retained_stopped_for_start, tecel_manual_start_veto_updates,
+                          TecelRetainedAttempt, TecelRetainedGroup, number_value)
 from .schema_evidence import SchemaEvidence
 from .capabilities import (COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status,
                            retained_primary_start_policy, retained_start_event_veto)
@@ -74,6 +75,12 @@ class RakCarClient:
         self._retained_start_baseline = {}
         self._retained_start_groups = {}
         self._retained_start_veto = {}
+        # Explicit telemetry vetoes live beyond repaint/receipt expiry and
+        # reconnects within this same provider account binding.
+        self._manual_start_safety = {}
+        self._manual_start_watermark = {}
+        self._manual_start_generation = {}
+        self._manual_start_retry_at = {}
         self.received_events = 0
         self.command_attempts = 0
         self.command_completed = 0
@@ -432,6 +439,42 @@ class RakCarClient:
                 return unavailable
         return reason
 
+    def manual_tecel_start_reason(self, device_id):
+        if not self.vehicle_refresh_supported(device_id) or not self.allow_commands:
+            return "manual_start_cloud_unavailable"
+        if device_id in self._busy_devices:
+            return "busy"
+        device = next(d for d in self.devices if d["device_id"] == device_id)
+        permissions = device.get("permissions")
+        if isinstance(permissions, dict) and "Control" in permissions and permissions["Control"] is not True:
+            return "control_denied"
+        restriction = self._retained_start_veto.get(device_id)
+        if restriction:
+            return restriction
+        if not retained_primary_start_policy(
+                device, capability_status(device.get("possible_commands"), "AutolaunchOn")):
+            return "retained_capability_unconfirmed"
+        if device_id in self._retained_start_attempts:
+            return "retained_start_already_attempted"
+        if time.monotonic() < self._manual_start_retry_at.get(device_id, 0):
+            return "manual_start_cooldown"
+        facts = self._manual_start_safety.get(device_id, {})
+        return next(iter(facts.values()), "manual_start_provider_authorized")
+
+    def manual_tecel_start_generation(self, device_id):
+        """For an explicit human action only; return a local, device-bound generation."""
+        if self.manual_tecel_start_reason(device_id) != "manual_start_provider_authorized":
+            self._manual_start_generation.pop(device_id, None)
+            return None
+        return self._manual_start_generation.setdefault(device_id, str(uuid4()))
+
+    async def send_manual_tecel_start(self, device_id, generation, gateway_authorized=None):
+        """One confirmed Start. Missing telemetry is not a permission grant or denial."""
+        if not isinstance(generation, str) or not generation:
+            return False
+        return await self.send_command(device_id, "AutolaunchOn", manual_tecel_generation=generation,
+                                       gateway_authorized=gateway_authorized)
+
     def retained_start_diagnostic(self, device_id):
         """Stable reason only. No raw fields, proof IDs, credentials or command dispatch."""
         reason = self.command_availability_reason(device_id, "AutolaunchOn", retained_start=True)
@@ -493,6 +536,8 @@ class RakCarClient:
             return (None if observation is not None and observation.phase == "on"
                     and 0 < phase_at <= now and now-phase_at < TECEL_PHASE_AGE
                     else "remote_start_unconfirmed")
+        if time.monotonic() < self._manual_start_retry_at.get(device_id, 0):
+            return "manual_start_cooldown"
         attempt = self._retained_start_attempts.get(device_id)
         if attempt is not None and not 0 < attempt.fresh_off_at <= now < attempt.fresh_off_at + TECEL_PHASE_AGE:
             return "retained_start_already_attempted"
@@ -624,23 +669,40 @@ class RakCarClient:
                 if self._command_refresh_targets and current():
                     self._command_refresh_task = asyncio.create_task(self._refresh_after_command(socket))
 
-    async def send_command(self, device_id, command, timeout=9.0, *, manual=False, retained_start=False, proof_generation=None):
+    async def send_command(self, device_id, command, timeout=9.0, *, manual=False, retained_start=False,
+                           proof_generation=None, manual_tecel_generation=None, gateway_authorized=None):
         """One bounded attempt; completion is not physical confirmation."""
-        if retained_start and (command != "AutolaunchOn" or not isinstance(proof_generation, str)
-                               or self.retained_manual_start_proof(device_id) != proof_generation):
-            return False
-        reason = self.command_availability_reason(device_id, command, manual=manual, retained_start=retained_start)
-        permitted = (reason == "allowed_retained_start" if retained_start
-                     else reason in {"allowed", "server_authorization_required"})
+        provider_first = manual_tecel_generation is not None
+        if provider_first:
+            if command != "AutolaunchOn" or retained_start:
+                return False
+            if gateway_authorized is not None and (
+                    not callable(gateway_authorized) or gateway_authorized() is not True):
+                return False
+            if self.manual_tecel_start_generation(device_id) != manual_tecel_generation:
+                return False
+            reason = "manual_start_provider_authorized"
+            permitted = True
+        else:
+            if retained_start and (command != "AutolaunchOn" or not isinstance(proof_generation, str)
+                                   or self.retained_manual_start_proof(device_id) != proof_generation):
+                return False
+            reason = self.command_availability_reason(device_id, command, manual=manual, retained_start=retained_start)
+            permitted = (reason == "allowed_retained_start" if retained_start
+                         else reason in {"allowed", "server_authorization_required"})
         if not permitted:
             self.event_log.add("command_not_sent", command=command, reason=reason)
             _LOGGER.info("Vehicle command not sent: %s (%s)", command if command in COMMANDS else "unsupported", reason)
             return False
         self._busy_devices.add(device_id)
-        if reason == "allowed_retained_start":
-            self._retained_start_attempts[device_id] = TecelRetainedAttempt(datetime.now(timezone.utc))
+        attempt = None
+        if provider_first or reason == "allowed_retained_start":
+            attempt = TecelRetainedAttempt(datetime.now(timezone.utc), provider_first=provider_first)
+            self._retained_start_attempts[device_id] = attempt
+            self._manual_start_generation.pop(device_id, None)
             self._retained_start_baseline.pop(device_id, None)
-            self._retained_start_groups[device_id].cancel()
+            if device_id in self._retained_start_groups:
+                self._retained_start_groups[device_id].cancel()
         self.command_attempts += 1
         started = time.monotonic()
         completed = False
@@ -675,6 +737,9 @@ class RakCarClient:
             if not future.done():
                 future.cancel()
             self._busy_devices.discard(device_id)
+            if provider_first and result.get("typed_rejection") and self._retained_start_attempts.get(device_id) is attempt:
+                self._retained_start_attempts.pop(device_id, None)
+                self._manual_start_retry_at[device_id] = time.monotonic() + 10
             if dispatched and not rejected:
                 self._schedule_command_refresh(device_id, command, started)
             if completed:
@@ -708,6 +773,7 @@ class RakCarClient:
             if veto and (self._retained_start_veto.get(device_id) != "control_denied"):
                 self._retained_start_veto[device_id] = veto
                 self._retained_start_baseline.pop(device_id, None)
+                self._manual_start_generation.pop(device_id, None)
         self.last_event_time = time.monotonic()
         previous = self.device_states.get(device_id, {})
         observed = self.field_observed_at.setdefault(device_id, {})
@@ -789,6 +855,7 @@ class RakCarClient:
                 monotonic[key] = received
                 learned = True
         snapshot = merge_state(previous, patch)
+        self._observe_manual_start_safety(device_id, patch, exchange, now, received)
         self._observe_retained_attempt(device_id, patch, snapshot, exchange, now, received)
         if snapshot.get("sim_2_is_plugged") is False or snapshot.get("is_dual_sim") is False:
             for key in ("sim_2_vendor", "balance_sim2", "gsm_level_sim2"):
@@ -806,6 +873,26 @@ class RakCarClient:
             self.event_log.add("vehicle_connection_changed", stage="receive")
         if self.watch_confirmed and (not manual_replay or learned or snapshot != previous):
             self._state_callback(device_id, snapshot)
+
+    def _manual_start_replay_window(self, received):
+        return received < max(self._initial_watch_not_before, self._manual_watch_replay_until,
+                              self._command_watch_replay_until)
+
+    def _observe_manual_start_safety(self, device_id, patch, exchange, now, received):
+        prior = self._manual_start_watermark.get(device_id)
+        if "last_device_exchange_time" in patch and (
+                exchange is None or exchange > now or (prior is not None and exchange < prior)):
+            return
+        if exchange is not None:
+            self._manual_start_watermark[device_id] = exchange
+        facts = self._manual_start_safety.setdefault(device_id, {})
+        may_clear = not self._manual_start_replay_window(received) and (exchange is None or prior != exchange)
+        for key, veto in tecel_manual_start_veto_updates(patch).items():
+            if veto:
+                facts[key] = veto
+                self._manual_start_generation.pop(device_id, None)
+            elif may_clear:
+                facts.pop(key, None)
 
     def _observe_retained_baseline(self, device_id, patch, exchange, now, received):
         baseline = self._retained_start_baseline.get(device_id)
@@ -828,6 +915,9 @@ class RakCarClient:
         if attempt is None or exchange is None or not attempt.at < exchange <= now:
             return
         if not -30 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE:
+            return
+        if attempt.provider_first and (self._manual_start_replay_window(received)
+                                       or exchange < self._manual_start_watermark.get(device_id, exchange)):
             return
         phase = patch.get("remote_start_phase")
         rpm = number_value(patch.get("rpm"), minimum=0)
@@ -909,6 +999,7 @@ class RakCarClient:
             self._retained_start_baseline.clear()
             self._retained_start_groups.clear()
             self._retained_start_veto.clear()
+            self._manual_start_generation.clear()
         self.devices = devices
         self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
         _LOGGER.info("Tecel: device discovery succeeded (%d devices)", len(devices))
@@ -997,6 +1088,7 @@ class RakCarClient:
         self._retained_start_baseline.clear()
         self._retained_start_groups.clear()
         self._retained_start_veto.clear()
+        self._manual_start_generation.clear()
         for attempt in self._retained_start_attempts.values():
             attempt.phase_on_at = attempt.physical_on_at = None
             attempt.fresh_off_at = 0

@@ -67,6 +67,39 @@ async def run():
                 await button.async_press()
             assert send.await_count == 3
             send.assert_awaited_with(1, "GuardOn")
+        # Exact native button, provider-first Start only for a direct HA user.
+        manual = RakCarClient("manual@example.invalid", "synthetic", lambda *_: None, allow_commands=True)
+        manual.devices = [{"device_id": 42, "permissions": {"Control": True}, "possible_commands": {
+            "autolaunchOnSettings": True, "autolaunchOffSettings": True}}]
+        manual._session_discovered = manual.watch_confirmed = True
+        manual.websocket = SimpleNamespace(send=AsyncMock(), close=AsyncMock())
+        manual.handle_event_object([{"device_id": 42, "device_state": {
+            "connection_state": "ConnectFailed", "ignition_switch": "EngineOffNoKey", "connected": True}}])
+        manual.field_observed_monotonic[42]["engine_running"] -= 300
+        manual_coordinator = RakCarDataUpdateCoordinator(hass, manual)
+        manual_button = RakCarButton(manual_coordinator, 42, "Synthetic", "Test", "autolaunch_on",
+                                     "Start", "AutolaunchOn", "mdi:engine")
+        assert manual_button.available
+        assert not manual.command_available(42, "AutolaunchOn")
+        for context in (Context(), Context(user_id="synthetic", parent_id="automation")):
+            manual_button.async_set_context(context)
+            try:
+                await manual_button.async_press()
+            except HomeAssistantError:
+                pass
+            else:
+                raise AssertionError("Automation inherited the native manual lane")
+        manual.websocket.send.assert_not_awaited()
+        manual_button.async_set_context(Context(user_id="synthetic"))
+        press = asyncio.create_task(manual_button.async_press())
+        await asyncio.sleep(0)
+        manual.websocket.send.assert_awaited_once()
+        frame = json.loads(manual.websocket.send.call_args.args[0].rstrip("\x1e"))
+        assert frame["target"] == "AutolaunchOn" and frame["arguments"] == [{"device_id": 42}]
+        await manual._handle_record({"type": 3, "invocationId": frame["invocationId"], "result": True})
+        await press
+        await manual._disconnect()
+        print("PASS: native HA Tecel Start, authentic direct user only, no preread on ConnectFailed")
         # The real native HA button uses the same exact, read-only coordinator
         # admission as the gateway. Accepted does not write or age HA state.
         coordinator.handle_catalog([{"device_id": 1, "name": "Synthetic"}])

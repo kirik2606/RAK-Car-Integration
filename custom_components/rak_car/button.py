@@ -134,15 +134,23 @@ class RakCarButton(CoordinatorEntity, ButtonEntity):
     async def async_press(self) -> None:
         """A successful return only indicates a cloud completion."""
         client = self.coordinator.client
-        if client.command_available(self._device_id, self._command):
+        context = getattr(self, "_context", None)
+        user_id = getattr(context, "user_id", None)
+        explicit_user = isinstance(user_id, str) and bool(user_id) and context.parent_id is None
+        prepare_start = getattr(client, "manual_tecel_start_generation", None)
+        send_start = getattr(client, "send_manual_tecel_start", None)
+        if self._command == "AutolaunchOn" and explicit_user and callable(prepare_start) and callable(send_start):
+            generation = prepare_start(self._device_id)
+            if not isinstance(generation, str) or not generation:
+                raise HomeAssistantError("Command unavailable")
+            sent = await send_start(self._device_id, generation)
+        elif client.command_available(self._device_id, self._command):
             sent = await client.send_command(self._device_id, self._command)
         else:
-            context = getattr(self, "_context", None)
-            user_id = getattr(context, "user_id", None)
             send_retained = getattr(client, "send_retained_manual_start", None)
             retained = getattr(client, "retained_manual_start_proof", None)
-            if (self._command != "AutolaunchOn" or not isinstance(user_id, str) or not user_id
-                    or context.parent_id is not None or not callable(retained) or not callable(send_retained)):
+            if (self._command != "AutolaunchOn" or not explicit_user or not callable(retained)
+                    or not callable(send_retained)):
                 raise HomeAssistantError("Command unavailable")
             proof_generation = retained(self._device_id)
             if not isinstance(proof_generation, str) or not proof_generation:
@@ -154,7 +162,9 @@ class RakCarButton(CoordinatorEntity, ButtonEntity):
     @property
     def available(self) -> bool:
         client = self.coordinator.client
+        prepare_start = getattr(client, "manual_tecel_start_generation", None)
+        if self._command == "AutolaunchOn" and callable(prepare_start):
+            return prepare_start(self._device_id) is not None
         retained = getattr(client, "retained_manual_start_ready", None)
         return (client.command_available(self._device_id, self._command)
                 or self._command == "AutolaunchOn" and callable(retained) and retained(self._device_id) is True)
-
