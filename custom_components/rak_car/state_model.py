@@ -126,6 +126,40 @@ def tecel_stopped_for_start(state, received, now):
     return (known_engine if engine_at > rpm_at else known_rpm) is False
 
 
+@dataclass
+class TecelRetainedAttempt:
+    """One retained dispatch; a subsequent stamped cycle may release it."""
+    at: datetime
+    phase_on_at: datetime | None = None
+    physical_on_at: datetime | None = None
+    fresh_off_at: float = 0
+
+
+def tecel_retained_stopped_for_start(state, received, now):
+    """Last-known stopped evidence, not a fresh measurement or readiness grant."""
+    explicit = binary_value("engine_running", state.get("engine_running"))
+    rpm = number_value(state.get("rpm"), minimum=0)
+    has_engine = "engine_running" in state or "engine_running" in received
+    has_rpm = "rpm" in state or "rpm" in received
+    if not (has_engine or has_rpm):
+        return False
+    if has_engine and (explicit is not False or not 0 < received.get("engine_running", 0) <= now):
+        return False  # A present unknown or contradiction is not an omitted field.
+    if has_rpm and (rpm != 0 or not 0 < received.get("rpm", 0) <= now):
+        return False
+    if "ignition_switch" in state and tecel_engine_running(state["ignition_switch"]) is not False:
+        return False
+    if "hood" in state and binary_value("hood", state["hood"]) is not False:
+        return False
+    if "program_neutral" in state and state["program_neutral"] is not True:
+        return False
+    if "connection_state" in state and state["connection_state"] not in ("Connected", "Disconnected"):
+        return False
+    if "speed" in state and number_value(state["speed"], minimum=0) != 0:
+        return False
+    return optional_value(state.get("autolaunch_not_ready_code"), "text") is None
+
+
 def binary_value(key, value):
     if key in {"engine_running", "doors", "siren", "remote_start", "program_neutral"}:
         return value if type(value) is bool else None

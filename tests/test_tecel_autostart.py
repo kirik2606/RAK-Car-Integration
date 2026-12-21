@@ -1,4 +1,5 @@
 """Tecel remote-start phase, through the actual provider event and dispatch path."""
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 import unittest
@@ -104,6 +105,102 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.client.manual_command_available(42, "AutolaunchOn"))
         self.patch(autolaunch="OtherMode")
         self.assertFalse(self.client.manual_command_available(42, "AutolaunchOn"))
+
+    def retained_off(self, device=42):
+        self.patch(device, ignition_switch="EngineOffNoKey", rpm=0,
+                   autolaunch="EnabledNormalStop", autolaunch_ready="On",
+                   connection_state="Disconnected",last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+        for path in self.client.field_observed_monotonic[device]:
+            self.client.field_observed_monotonic[device][path] -= 540.0
+
+    async def test_retained_native_button_one_shot_not_repeat_after_identical_replay(self):
+        self.retained_off()
+        client = self.client
+        self.assertFalse(client.command_available(42, "AutolaunchOn"))
+        self.assertFalse(client.manual_command_available(42, "AutolaunchOn"))
+        self.assertTrue(client.retained_manual_start_ready(42))
+        self.assertFalse(client.command_available(42, "AutolaunchOff"))
+        generation = client.retained_manual_start_proof(42)
+        attempt = asyncio.create_task(client.send_retained_manual_start(42, generation))
+        await asyncio.sleep(0)
+        data = self.socket.sent[0]
+        self.assertEqual((data["target"], data["arguments"]), ("AutolaunchOn", [{"device_id": 42}]))
+        await client._handle_record({"type": 3, "invocationId": data["invocationId"], "result": False})
+        self.assertFalse(await attempt)
+        # Repeated values (even with new local timestamps) cannot revive the choice.
+        self.patch(ignition_switch="EngineOffNoKey", rpm=0, autolaunch="EnabledNormalStop", autolaunch_ready="On")
+        self.assertFalse(client.command_available(42, "AutolaunchOn"))
+        self.assertFalse(await client.send_manual_command(42, "AutolaunchOn"))
+        self.assertEqual(len(self.socket.sent), 1)
+        await client._disconnect()
+        client.websocket = FakeSocket()
+        client._session_discovered = client.watch_confirmed = True
+        self.retained_off()
+        self.assertFalse(client.command_available(42, "AutolaunchOn"))
+        self.assertEqual(client.websocket.sent, [])
+        # New, provider-stamped physical transition in this same binding.
+        self.patch(ignition_switch="EngineStarted", rpm=900)
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.patch(ignition_switch="EngineOffNoKey", rpm=0, autolaunch="EnabledNormalStop", last_device_exchange_time=stamp)
+        self.assertTrue(client.command_available(42, "AutolaunchOn"))
+        await client._disconnect()
+        client.websocket = FakeSocket()
+        client._session_discovered = client.watch_confirmed = True
+        self.patch(ignition_switch="EngineOffNoKey", rpm=0, autolaunch="EnabledNormalStop", autolaunch_ready="On")
+        self.assertFalse(client.command_available(42, "AutolaunchOn"))
+        self.assertEqual(client.websocket.sent, [])
+
+    def test_cold_partial_frames_cannot_establish_retained_start(self):
+        for part in ({"autolaunch": "EnabledNormalStop"}, {"ignition_switch": "EngineOffNoKey"},
+                     {"rpm": 0, "autolaunch_ready": "On"}):
+            self.patch(**part)
+        clocks = self.client.field_observed_monotonic[42]
+        for field in clocks:
+            clocks[field] -= 540.0
+        self.assertFalse(self.client.retained_manual_start_ready(42))
+        self.retained_off()
+        # The coherent stamped packet supplies valid distinct authority.
+        self.assertTrue(self.client.retained_manual_start_ready(42))
+
+    async def test_retained_generation_cannot_be_substituted_after_veto(self):
+        self.retained_off()
+        client = self.client
+        original = client.retained_manual_start_proof(42)
+        self.assertIsNotNone(original)
+        self.patch(autolaunch_ready="Off")
+        self.assertIsNone(client.retained_manual_start_proof(42))
+        self.retained_off()
+        renewed = client.retained_manual_start_proof(42)
+        self.assertIsNotNone(renewed)
+        self.assertNotEqual(original, renewed)
+        self.assertFalse(await client.send_retained_manual_start(42, original))
+        self.assertEqual(self.socket.sent, [])
+
+    def test_retained_native_button_uses_explicit_readiness_capability_and_vetoes(self):
+        client = self.client
+        self.retained_off()
+        old = client.device_states[42].copy()
+        for change in ({"autolaunch_ready": "Off"}, {"autolaunch_ready": None},
+                       {"engine_running": None}, {"engine_running": True}, {"rpm": 600},
+                       {"hood": "Open"}, {"hood": None}, {"program_neutral": False}, {"program_neutral": None},
+                       {"connection_state": "ConnectFailed"}, {"connection_state": "WaitingForConnect"},
+                       {"speed": "Unknown"}, {"autolaunch_not_ready_code": "NotReady"},
+                       {"ignition_switch": "EngineOn"}, {"speed": 17},
+                       {"autolaunch": "EnabledStarting"}, {"remote_start": True}):
+            with self.subTest(change=change):
+                client.device_states[42] = {**old, **change}
+                self.assertFalse(client.retained_manual_start_ready(42))
+        client.device_states[42] = old
+        original = client.devices[0]["possible_commands"]
+        client.devices[0]["possible_commands"] = {"unrecognized": "object"}
+        self.assertFalse(client.retained_manual_start_ready(42))
+        client.devices[0]["possible_commands"] = original
+        client.devices[0]["permissions"] = {"Control": False}
+        self.assertFalse(client.retained_manual_start_ready(42))
+        client.devices[0].pop("permissions")
+        client.watch_confirmed = False
+        self.assertFalse(client.retained_manual_start_ready(42))
+        self.assertEqual(self.socket.sent, [])
 
     def test_timer_from_previous_session_stays_raw_and_is_not_current(self):
         self.patch(autolaunch="EnabledStarted", autolaunch_remaining_time=20)

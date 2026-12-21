@@ -133,12 +133,28 @@ class RakCarButton(CoordinatorEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         """A successful return only indicates a cloud completion."""
-        if not self.available:
-            raise HomeAssistantError("Command unavailable")
-        if not await self.coordinator.client.send_command(self._device_id, self._command):
+        client = self.coordinator.client
+        if client.command_available(self._device_id, self._command):
+            sent = await client.send_command(self._device_id, self._command)
+        else:
+            context = getattr(self, "_context", None)
+            user_id = getattr(context, "user_id", None)
+            send_retained = getattr(client, "send_retained_manual_start", None)
+            retained = getattr(client, "retained_manual_start_proof", None)
+            if (self._command != "AutolaunchOn" or not isinstance(user_id, str) or not user_id
+                    or context.parent_id is not None or not callable(retained) or not callable(send_retained)):
+                raise HomeAssistantError("Command unavailable")
+            proof_generation = retained(self._device_id)
+            if not isinstance(proof_generation, str) or not proof_generation:
+                raise HomeAssistantError("Command unavailable")
+            sent = await send_retained(self._device_id, proof_generation)
+        if not sent:
             raise HomeAssistantError("Cloud command outcome unavailable; do not retry automatically")
 
     @property
     def available(self) -> bool:
-        return self.coordinator.client.command_available(self._device_id, self._command)
+        client = self.coordinator.client
+        retained = getattr(client, "retained_manual_start_ready", None)
+        return (client.command_available(self._device_id, self._command)
+                or self._command == "AutolaunchOn" and callable(retained) and retained(self._device_id) is True)
 

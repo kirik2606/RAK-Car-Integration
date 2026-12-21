@@ -10,12 +10,14 @@ import hashlib
 import base64
 import random
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected, AccessDenied
 
 from .protocol import RecordParser, ProtocolError
 from .state_model import (TECEL_PHASE_AGE, TecelAutostartObservation, merge_state,
-                          tecel_engine_running, tecel_exchange, tecel_stopped_for_start)
+                          tecel_engine_running, tecel_exchange, tecel_stopped_for_start,
+                          tecel_retained_stopped_for_start, TecelRetainedAttempt, number_value)
 from .schema_evidence import SchemaEvidence
 from .capabilities import COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status
 from .command_result import completion_outcome
@@ -65,6 +67,10 @@ class RakCarClient:
         self.field_observed_at = {}
         self._tecel_autostart = {}
         self._tecel_timer_observed = {}
+        # Consumed retained Start is not rearmed by the watch ACK or a cached
+        # replay on this or a later socket in the same running integration.
+        self._retained_start_attempts = {}
+        self._retained_start_baseline = {}
         self.received_events = 0
         self.command_attempts = 0
         self.command_completed = 0
@@ -390,7 +396,7 @@ class RakCarClient:
     command_session_independent = True
     tecel_autostart_phase_supported = True
 
-    def command_availability_reason(self, device_id, command, *, manual=False):
+    def command_availability_reason(self, device_id, command, *, manual=False, retained_start=False):
         if not self.allow_commands:
             return "disabled"
         if command not in COMMANDS:
@@ -413,9 +419,47 @@ class RakCarClient:
             return "extra_capability_unconfirmed"
         if reason in {"allowed", "server_authorization_required"}:
             unavailable = self._tecel_autostart_guard(device_id, command)
+            if (retained_start and unavailable == "engine_off_unconfirmed"
+                    and reason == "allowed" and self._tecel_retained_start(device_id)):
+                return "allowed_retained_start"
             if unavailable is not None:
                 return unavailable
         return reason
+
+    def retained_manual_start_ready(self, device_id):
+        """Exact Gateway opt-in; never an assertion of physical execution."""
+        return (self.command_availability_reason(device_id, "AutolaunchOn", retained_start=True)
+                == "allowed_retained_start")
+
+    def retained_manual_start_proof(self, device_id):
+        return self._retained_start_baseline[device_id][1] if self.retained_manual_start_ready(device_id) else None
+
+    async def send_retained_manual_start(self, device_id, proof_generation):
+        """One exact retained Start; neither command nor proof may be replaced."""
+        return await self.send_command(device_id, "AutolaunchOn",
+                                       retained_start=True, proof_generation=proof_generation)
+
+    def _tecel_retained_start(self, device_id):
+        if device_id in self._retained_start_attempts or device_id not in self._retained_start_baseline:
+            return False
+        return self._tecel_retained_off_fields(device_id)
+
+    def _tecel_retained_off_fields(self, device_id):
+        state = self.device_states.get(device_id, {})
+        observed = self.field_observed_monotonic.get(device_id, {})
+        phase = self._tecel_autostart.get(device_id)
+        now = time.monotonic()
+        # A registered, explicitly permitted command may ask the alarm to
+        # start. Require a coherent retained OFF state and positive readiness.
+        phase_at = observed.get("remote_start_phase", 0)
+        if (phase is None or phase.phase != "off"
+                or state.get("autolaunch") != "EnabledNormalStop"
+                or state.get("remote_start_phase") != "off" or state.get("remote_start") is not False
+                or not 0 < phase_at <= now or observed.get("remote_start") != phase_at
+                or state.get("autolaunch_ready") != "On"
+                or not 0 < observed.get("autolaunch_ready", 0) <= now):
+            return False
+        return tecel_retained_stopped_for_start(state, observed, now)
 
     def _tecel_autostart_guard(self, device_id, command):
         if command not in ("AutolaunchOn", "AutolaunchOff"):
@@ -429,12 +473,18 @@ class RakCarClient:
             return (None if observation is not None and observation.phase == "on"
                     and 0 < phase_at <= now and now-phase_at < TECEL_PHASE_AGE
                     else "remote_start_unconfirmed")
+        attempt = self._retained_start_attempts.get(device_id)
+        if attempt is not None and not 0 < attempt.fresh_off_at <= now < attempt.fresh_off_at + TECEL_PHASE_AGE:
+            return "retained_start_already_attempted"
         if observation is not None and observation.phase != "off":
             return "remote_start_not_inactive"
+        state = self.device_states.get(device_id, {})
+        readiness = state.get("autolaunch_ready")
+        if readiness is False or readiness == "Off":
+            return "remote_start_not_ready"
         # On a sleeping vehicle the subscription still works. If no phase is
         # supported/reported, or its last accepted phase was explicitly off,
         # keep the independent engine-off path, not a phase-age power-on gate.
-        state = self.device_states.get(device_id, {})
         return None if tecel_stopped_for_start(state, observed, now) else "engine_off_unconfirmed"
 
     def tecel_timer_current(self, device_id):
@@ -553,14 +603,21 @@ class RakCarClient:
                 if self._command_refresh_targets and current():
                     self._command_refresh_task = asyncio.create_task(self._refresh_after_command(socket))
 
-    async def send_command(self, device_id, command, timeout=9.0, *, manual=False):
+    async def send_command(self, device_id, command, timeout=9.0, *, manual=False, retained_start=False, proof_generation=None):
         """One bounded attempt; completion is not physical confirmation."""
-        reason = self.command_availability_reason(device_id, command, manual=manual)
-        if reason not in {"allowed", "server_authorization_required"}:
+        if retained_start and (command != "AutolaunchOn" or not isinstance(proof_generation, str)
+                               or self.retained_manual_start_proof(device_id) != proof_generation):
+            return False
+        reason = self.command_availability_reason(device_id, command, manual=manual, retained_start=retained_start)
+        permitted = (reason == "allowed_retained_start" if retained_start
+                     else reason in {"allowed", "server_authorization_required"})
+        if not permitted:
             self.event_log.add("command_not_sent", command=command, reason=reason)
             _LOGGER.info("Vehicle command not sent: %s (%s)", command if command in COMMANDS else "unsupported", reason)
             return False
         self._busy_devices.add(device_id)
+        if reason == "allowed_retained_start":
+            self._retained_start_attempts[device_id] = TecelRetainedAttempt(datetime.now(timezone.utc))
         self.command_attempts += 1
         started = time.monotonic()
         completed = False
@@ -702,6 +759,7 @@ class RakCarClient:
                 monotonic[key] = received
                 learned = True
         snapshot = merge_state(previous, patch)
+        self._observe_retained_attempt(device_id, patch, snapshot, exchange, now, received)
         if snapshot.get("sim_2_is_plugged") is False or snapshot.get("is_dual_sim") is False:
             for key in ("sim_2_vendor", "balance_sim2", "gsm_level_sim2"):
                 snapshot.pop(key, None)
@@ -710,6 +768,7 @@ class RakCarClient:
                     observed.pop(path, None)
                     monotonic.pop(path, None)
         self.device_states[device_id] = snapshot
+        self._observe_retained_baseline(device_id, patch, exchange, now, received)
         self.received_events += 1
         if self.received_events == 1:
             self.event_log.add("first_telemetry", stage="receive")
@@ -717,6 +776,46 @@ class RakCarClient:
             self.event_log.add("vehicle_connection_changed", stage="receive")
         if self.watch_confirmed and (not manual_replay or learned or snapshot != previous):
             self._state_callback(device_id, snapshot)
+
+    def _observe_retained_baseline(self, device_id, patch, exchange, now, received):
+        baseline = self._retained_start_baseline.get(device_id)
+        regressed = baseline is not None and exchange is not None and exchange < baseline[0]
+        if baseline is not None and (regressed or not self._tecel_retained_off_fields(device_id)):
+            self._retained_start_baseline.pop(device_id, None)
+            baseline = None
+        if (exchange is None or not 0 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE
+                or regressed
+                or patch.get("remote_start_phase") != "off"
+                or patch.get("autolaunch_ready") != "On"):
+            return
+        frame_times = {field: received for field in ("engine_running", "rpm") if field in patch}
+        if (tecel_retained_stopped_for_start(patch, frame_times, received)
+                and self._tecel_retained_off_fields(device_id)):
+            self._retained_start_baseline[device_id] = (exchange, baseline[1] if baseline is not None else str(uuid4()))
+
+    def _observe_retained_attempt(self, device_id, patch, state, exchange, now, received):
+        attempt = self._retained_start_attempts.get(device_id)
+        if attempt is None or exchange is None or not attempt.at < exchange <= now:
+            return
+        if not -30 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE:
+            return
+        phase = patch.get("remote_start_phase")
+        rpm = number_value(patch.get("rpm"), minimum=0)
+        physical_on = patch.get("engine_running") is True or rpm is not None and rpm > 0
+        physical_off = not physical_on and (patch.get("engine_running") is False or rpm == 0)
+        if phase == "on":
+            attempt.phase_on_at = max(attempt.phase_on_at or exchange, exchange)
+        if physical_on:
+            attempt.physical_on_at = max(attempt.physical_on_at or exchange, exchange)
+        if ((phase == "off" and attempt.phase_on_at is not None and attempt.phase_on_at < exchange)
+                or (physical_off and attempt.physical_on_at is not None and attempt.physical_on_at < exchange
+                    and state.get("remote_start") is False)):
+            self._retained_start_attempts.pop(device_id, None)
+        elif phase == "off" and physical_off:
+            # Positive post-attempt stamped evidence can restore the ordinary
+            # recent-only lane, but identical post-attempt OFF does not rearm
+            # the retained lane. ACKs and receipt-only replays don't qualify.
+            attempt.fresh_off_at = received
 
     async def _handle_record(self, data):
         kind = data.get("type")
@@ -775,6 +874,9 @@ class RakCarClient:
                 or len({d["device_id"] for d in devices}) != len(devices)):
             raise ProtocolError("Invalid device discovery response")
         # A successful empty list is distinct from a malformed response.
+        if self._session_discovered:
+            # Rediscovery may change rights or the subscribed catalog.
+            self._retained_start_baseline.clear()
         self.devices = devices
         self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
         _LOGGER.info("Tecel: device discovery succeeded (%d devices)", len(devices))
@@ -859,6 +961,10 @@ class RakCarClient:
         self.field_observed_monotonic = {}
         self._tecel_autostart.clear()
         self._tecel_timer_observed.clear()
+        self._retained_start_baseline.clear()
+        for attempt in self._retained_start_attempts.values():
+            attempt.phase_on_at = attempt.physical_on_at = None
+            attempt.fresh_off_at = 0
         self._cleanup_pending_invocations()
         websocket, self.websocket = self.websocket, None
         self.connection_id = None
