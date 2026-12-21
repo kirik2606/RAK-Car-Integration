@@ -147,6 +147,11 @@ def tecel_retained_stopped_for_start(state, received, now):
         return False  # A present unknown or contradiction is not an omitted field.
     if has_rpm and (rpm != 0 or not 0 < received.get("rpm", 0) <= now):
         return False
+    return tecel_retained_interlocks_ok(state)
+
+
+def tecel_retained_interlocks_ok(state):
+    """Check optional provider vetoes without inventing omitted engine evidence."""
     if "ignition_switch" in state and tecel_engine_running(state["ignition_switch"]) is not False:
         return False
     if "hood" in state and binary_value("hood", state["hood"]) is not False:
@@ -158,6 +163,61 @@ def tecel_retained_stopped_for_start(state, received, now):
     if "speed" in state and number_value(state["speed"], minimum=0) != 0:
         return False
     return optional_value(state.get("autolaunch_not_ready_code"), "text") is None
+
+
+# Only consecutive complementary events from one provider exchange may establish
+# the manual receipt. This is not a telemetry freshness window.
+TECEL_SPLIT_WINDOW = 5.0
+
+
+@dataclass
+class TecelRetainedGroup:
+    watermark: datetime | None = None
+    opened: float | None = None
+    fields: frozenset = frozenset()
+
+    def cancel(self):
+        self.opened = None
+        self.fields = frozenset()
+
+    def collect(self, patch, exchange, now, clock, *, replay=False):
+        stamped = "last_device_exchange_time" in patch
+        usable = exchange is not None and 0 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE
+        previous = self.watermark
+        if usable and (previous is None or exchange > previous):
+            self.watermark = exchange
+            self.cancel()
+        regressed = exchange is not None and previous is not None and exchange < previous
+        if (replay or regressed or (stamped and not usable)
+                or not tecel_retained_interlocks_ok(patch)
+                or ("autolaunch" in patch and patch["autolaunch"] != "EnabledNormalStop")
+                or ("autolaunch_ready" in patch and patch["autolaunch_ready"] != "On")
+                or ("engine_running" in patch and patch["engine_running"] is not False)
+                or ("rpm" in patch and number_value(patch["rpm"], minimum=0) != 0)):
+            self.cancel()
+            return False
+        if self.opened is not None and not 0 <= clock-self.opened < TECEL_SPLIT_WINDOW:
+            self.cancel()
+        fields = set()
+        # Only the existing ordered native-phase parser may attest OFF. Never
+        # borrow an earlier phase merely because an unrelated frame was read.
+        if patch.get("remote_start_phase") == "off" and patch.get("remote_start") is False:
+            fields.add("off")
+        if patch.get("autolaunch_ready") == "On":
+            fields.add("ready")
+        if patch.get("engine_running") is False or number_value(patch.get("rpm"), minimum=0) == 0:
+            fields.add("stopped")
+        if not fields:
+            return False
+        if self.opened is None:
+            if not usable or previous is not None and exchange <= previous:
+                return False
+            self.opened = clock
+        self.fields = self.fields.union(fields)
+        if self.fields != {"off", "ready", "stopped"}:
+            return False
+        self.cancel()
+        return True
 
 
 def binary_value(key, value):

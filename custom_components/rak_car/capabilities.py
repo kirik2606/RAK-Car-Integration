@@ -68,3 +68,32 @@ def capability_status(value, command):
             return "allowed"
         return "server_authorization_required"
     return "server_authorization_required" if value is not None else "capabilities_absent"
+
+
+def retained_primary_start_policy(device, reason):
+    """Fixed manual Start only. Settings are schema, never an action permission."""
+    if reason == "allowed":
+        return True
+    permissions, caps = device.get("permissions"), device.get("possible_commands")
+    return (reason == "server_authorization_required"
+            and isinstance(permissions, dict) and permissions.get("Control") is True
+            and isinstance(caps, dict)
+            and all(type(caps.get(k)) is bool for k in ("autolaunchOnSettings", "autolaunchOffSettings"))
+            and "autolaunchOn" not in caps and "AutolaunchOn" not in caps)
+
+
+def retained_start_event_veto(record):
+    """Negative evidence only: telemetry never grants command rights."""
+    rights = record.get("permissions")
+    if isinstance(rights, dict) and "Control" in rights and rights["Control"] is not True:
+        return "control_denied" if rights["Control"] is False else "retained_control_unconfirmed"
+    if "possible_commands" not in record:
+        return None
+    caps = record["possible_commands"]
+    reason = capability_status(caps, "AutolaunchOn")
+    if reason in {"denied", "not_listed"}:
+        return "provider_action_denied"
+    if caps is None or (isinstance(caps, dict) and reason != "allowed"
+                        and ("AutolaunchOn" in caps or "autolaunchOn" in caps)):
+        return "retained_capability_unconfirmed"
+    return None

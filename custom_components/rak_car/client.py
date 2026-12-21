@@ -17,9 +17,10 @@ from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenReje
 from .protocol import RecordParser, ProtocolError
 from .state_model import (TECEL_PHASE_AGE, TecelAutostartObservation, merge_state,
                           tecel_engine_running, tecel_exchange, tecel_stopped_for_start,
-                          tecel_retained_stopped_for_start, TecelRetainedAttempt, number_value)
+                          tecel_retained_stopped_for_start, TecelRetainedAttempt, TecelRetainedGroup, number_value)
 from .schema_evidence import SchemaEvidence
-from .capabilities import COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status
+from .capabilities import (COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status,
+                           retained_primary_start_policy, retained_start_event_veto)
 from .command_result import completion_outcome
 from .event_log import EventLog
 
@@ -71,6 +72,8 @@ class RakCarClient:
         # replay on this or a later socket in the same running integration.
         self._retained_start_attempts = {}
         self._retained_start_baseline = {}
+        self._retained_start_groups = {}
+        self._retained_start_veto = {}
         self.received_events = 0
         self.command_attempts = 0
         self.command_completed = 0
@@ -123,6 +126,7 @@ class RakCarClient:
         self._manual_watch_task = None
         self._manual_watch_invocation = None
         self._manual_watch_replay_until = 0.0
+        self._command_watch_replay_until = 0.0
         self._initial_watch_not_before = 0.0
 
         # Track GetDevices invocation id to detect its response
@@ -413,17 +417,33 @@ class RakCarClient:
         permissions = device.get("permissions")
         if isinstance(permissions, dict) and permissions.get("Control") is False:
             return "control_denied"
+        if retained_start and command == "AutolaunchOn" and device_id in self._retained_start_veto:
+            return self._retained_start_veto[device_id]
         reason = capability_status(device.get("possible_commands"), command)
         # New actions require affirmative model/account capability evidence.
         if command in EXTRA_TARGETS and reason != "allowed":
             return "extra_capability_unconfirmed"
         if reason in {"allowed", "server_authorization_required"}:
             unavailable = self._tecel_autostart_guard(device_id, command)
-            if (retained_start and unavailable == "engine_off_unconfirmed"
-                    and reason == "allowed" and self._tecel_retained_start(device_id)):
+            if (retained_start and command == "AutolaunchOn" and unavailable == "engine_off_unconfirmed"
+                    and retained_primary_start_policy(device, reason) and self._tecel_retained_start(device_id)):
                 return "allowed_retained_start"
             if unavailable is not None:
                 return unavailable
+        return reason
+
+    def retained_start_diagnostic(self, device_id):
+        """Stable reason only. No raw fields, proof IDs, credentials or command dispatch."""
+        reason = self.command_availability_reason(device_id, "AutolaunchOn", retained_start=True)
+        if reason == "engine_off_unconfirmed":
+            # 'connected' and the exchange clock also appear during ConnectFailed.
+            # Neither constitutes a recovery report from the vehicle.
+            if self.device_states.get(device_id, {}).get("connection_state") == "ConnectFailed":
+                return "provider_connection_failed"
+            device = next((d for d in self.devices if d["device_id"] == device_id), None)
+            if device and not retained_primary_start_policy(
+                    device, capability_status(device.get("possible_commands"), "AutolaunchOn")):
+                return "retained_capability_unconfirmed"
         return reason
 
     def retained_manual_start_ready(self, device_id):
@@ -565,6 +585,7 @@ class RakCarClient:
             self.invocation_counter += 1
             invocation = str(self.invocation_counter)
             self._command_refresh_invocation = invocation
+            self._command_watch_replay_until = time.monotonic() + 10
             args = {"device_ids": [d["device_id"] for d in self.devices]}
             if economy:
                 args["keep_offline"] = True
@@ -618,6 +639,8 @@ class RakCarClient:
         self._busy_devices.add(device_id)
         if reason == "allowed_retained_start":
             self._retained_start_attempts[device_id] = TecelRetainedAttempt(datetime.now(timezone.utc))
+            self._retained_start_baseline.pop(device_id, None)
+            self._retained_start_groups[device_id].cancel()
         self.command_attempts += 1
         started = time.monotonic()
         completed = False
@@ -678,6 +701,13 @@ class RakCarClient:
                 or not isinstance(patch, dict) or not patch
                 or device_id not in {d["device_id"] for d in self.devices}):
             return
+        # EventObject cannot promote rights. A newer explicit restriction may
+        # only revoke this retained lane until authenticated rediscovery.
+        for record in (event, patch):
+            veto = retained_start_event_veto(record)
+            if veto and (self._retained_start_veto.get(device_id) != "control_denied"):
+                self._retained_start_veto[device_id] = veto
+                self._retained_start_baseline.pop(device_id, None)
         self.last_event_time = time.monotonic()
         previous = self.device_states.get(device_id, {})
         observed = self.field_observed_at.setdefault(device_id, {})
@@ -779,19 +809,19 @@ class RakCarClient:
 
     def _observe_retained_baseline(self, device_id, patch, exchange, now, received):
         baseline = self._retained_start_baseline.get(device_id)
-        regressed = baseline is not None and exchange is not None and exchange < baseline[0]
+        group = self._retained_start_groups.setdefault(device_id, TecelRetainedGroup())
+        regressed = group.watermark is not None and exchange is not None and exchange < group.watermark
         if baseline is not None and (regressed or not self._tecel_retained_off_fields(device_id)):
             self._retained_start_baseline.pop(device_id, None)
             baseline = None
-        if (exchange is None or not 0 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE
-                or regressed
-                or patch.get("remote_start_phase") != "off"
-                or patch.get("autolaunch_ready") != "On"):
-            return
-        frame_times = {field: received for field in ("engine_running", "rpm") if field in patch}
-        if (tecel_retained_stopped_for_start(patch, frame_times, received)
-                and self._tecel_retained_off_fields(device_id)):
-            self._retained_start_baseline[device_id] = (exchange, baseline[1] if baseline is not None else str(uuid4()))
+        if group.collect(patch, exchange, now, received, replay=(
+                received < max(self._manual_watch_replay_until, self._command_watch_replay_until)
+                or self._manual_watch_invocation is not None or self._command_refresh_invocation is not None
+                or self.access_denied or self.websocket is None
+                or not (self.watch_confirmed or self.watch_invocation_id is not None)
+                or device_id in self._retained_start_attempts or device_id in self._retained_start_veto)):
+            if self._tecel_retained_off_fields(device_id):
+                self._retained_start_baseline[device_id] = (group.watermark, baseline[1] if baseline else str(uuid4()))
 
     def _observe_retained_attempt(self, device_id, patch, state, exchange, now, received):
         attempt = self._retained_start_attempts.get(device_id)
@@ -877,6 +907,8 @@ class RakCarClient:
         if self._session_discovered:
             # Rediscovery may change rights or the subscribed catalog.
             self._retained_start_baseline.clear()
+            self._retained_start_groups.clear()
+            self._retained_start_veto.clear()
         self.devices = devices
         self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
         _LOGGER.info("Tecel: device discovery succeeded (%d devices)", len(devices))
@@ -945,6 +977,7 @@ class RakCarClient:
             await asyncio.gather(manual, return_exceptions=True)
         self._manual_watch_invocation = None
         self._manual_watch_replay_until = 0.0
+        self._command_watch_replay_until = 0.0
         task, self._command_refresh_task = self._command_refresh_task, None
         self._command_refresh_targets.clear()
         if task is not None:
@@ -962,6 +995,8 @@ class RakCarClient:
         self._tecel_autostart.clear()
         self._tecel_timer_observed.clear()
         self._retained_start_baseline.clear()
+        self._retained_start_groups.clear()
+        self._retained_start_veto.clear()
         for attempt in self._retained_start_attempts.values():
             attempt.phase_on_at = attempt.physical_on_at = None
             attempt.fresh_off_at = 0
