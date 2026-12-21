@@ -1,0 +1,71 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.7",
+  "tag": "v2.0.8",
+  "version": "2.0.8",
+  "title": "RAK Car Integration 2.0.8",
+  "branch": "audit/stable-2.0.8-20261221",
+  "head_sha": "38ec6f9f24266bcaa590b3df373e56e5bb42d497",
+  "expected_parents": [
+    "b0b3c041fbc7a9cb3d18fdc5a2c35f4125a10aae",
+    "ca178dfe6a0fecafc199b354ea4c1e2eee653389"
+  ],
+  "run_id": 50741175457,
+  "workflow_file": "validate-stable-2.0.8.yml",
+  "required_jobs": [
+    "core",
+    "dependencies",
+    "validation",
+    "package"
+  ],
+  "artifact_id": 17411629414,
+  "artifact_name": "rak-car-2.0.8-validated-package",
+  "outer_zip_sha256": "d37cff570d5f2f71cecaceaf48d62757bc9ba07001c9b29ec0bcb79b85f852c8",
+  "asset": "rak_car.zip",
+  "asset_size": 125178,
+  "asset_sha256": "c8f39b9acf7dc86afe6e68e618b158aeb8b9429097e3774f66eb7f6b25c5dc06",
+  "manifest_in_asset": "manifest.json",
+  "notes_at_candidate": "docs/RELEASE_2.0.8.md",
+  "draft_id": 490824364,
+  "prior_sha": "410d41a2618b6f725a0e8c7732fc108dc8cadfb1",
+  "gates": [
+    {
+      "id": 50741175457,
+      "workflow_id": 462113861,
+      "sha": "38ec6f9f24266bcaa590b3df373e56e5bb42d497",
+      "branch": "audit/stable-2.0.8-20261221",
+      "jobs": [
+        "core",
+        "dependencies",
+        "validation",
+        "package"
+      ]
+    },
+    {
+      "id": 50748538650,
+      "workflow_id": 462158408,
+      "sha": "1cf842eb7bf15e3a589fab26528402ee5e9b7c20",
+      "branch": "audit/draft-2.0.8-20261221",
+      "jobs": [
+        "preflight",
+        "stage-private-draft"
+      ]
+    }
+  ],
+  "assets": [
+    {
+      "id": 914511524,
+      "name": "rak_car.zip",
+      "size": 125178,
+      "sha256": "c8f39b9acf7dc86afe6e68e618b158aeb8b9429097e3774f66eb7f6b25c5dc06"
+    },
+    {
+      "id": 914511586,
+      "name": "rak_car.zip.sha256",
+      "size": 78,
+      "sha256": "3314ae0cc46858e7a795e642219373833e6cccade4741b9cfc8af94fd6bde6e6"
+    }
+  ],
+  "launcher_branch": "audit/go-stable-2.0.8-20261221",
+  "release_gate": "EXACT-STABLE-v2.0.8-490824364"
+}
