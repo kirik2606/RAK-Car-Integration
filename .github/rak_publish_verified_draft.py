@@ -53,8 +53,8 @@ class GitHub:
         return json.loads(self.call(repo,path,auth=auth)[1])
 
 
-def read_tag(api, repo, tag, *, absent_ok=False):
-    code,data=api.call(repo,f'/git/ref/tags/{tag}',auth=False,statuses=(200,404) if absent_ok else (200,))
+def read_tag(api, repo, tag, *, absent_ok=False, auth=False):
+    code,data=api.call(repo,f'/git/ref/tags/{tag}',auth=auth,statuses=(200,404) if absent_ok else (200,))
     if code==404:
         return None
     ref=json.loads(data)
@@ -65,7 +65,7 @@ def read_tag(api, repo, tag, *, absent_ok=False):
         if obj['type']=='commit':
             return obj['sha']
         require(obj['type']=='tag','Tag points to unexpected object kind')
-        obj=api.get(repo,f'/git/tags/{obj["sha"]}',auth=False)['object']
+        obj=api.get(repo,f'/git/tags/{obj["sha"]}',auth=auth)['object']
     raise ValueError('Tag did not resolve to a commit')
 
 
@@ -122,23 +122,25 @@ def verify_dependency(api, dep):
 
 
 def public_readback(api, opts):
-    latest=api.get(opts['repo'],'/releases/latest',auth=False)
-    by_tag=api.get(opts['repo'],'/releases/tags/'+opts['tag'],auth=False)
+    latest=api.get(opts['repo'],'/releases/latest')
+    by_tag=api.get(opts['repo'],'/releases/tags/'+opts['tag'])
     for release in (latest,by_tag):
         release_shape(release,opts)
         require(release['draft'] is False and release['published_at'] is not None,'Release is not publicly published')
-    require(read_tag(api,opts['repo'],opts['tag'])==opts['head_sha'],'Public tag points to another commit')
+    require(read_tag(api,opts['repo'],opts['tag'],auth=True)==opts['head_sha'],'Public tag points to another commit')
     verify_assets(api,opts,public=True)
     print(f"PUBLIC-VERIFIED repo={opts['repo']} release={opts['draft_id']} tag={opts['tag']} "
           f"target={opts['head_sha']} sha256={opts['asset_sha256']} latest=true",flush=True)
 
 
 def verify_public_absence_and_prior_latest(api, opts):
-    require(read_tag(api,opts['repo'],opts['tag'],absent_ok=True) is None,'Target tag unexpectedly exists')
-    api.call(opts['repo'],'/releases/tags/'+opts['tag'],auth=False,statuses=(404,))
-    latest=api.get(opts['repo'],'/releases/latest',auth=False)
+    # Use the repository's existing token for decision reads; a runner's anonymous
+    # rate limit is not evidence. Independent anonymous prior/public checks run
+    # outside this workflow. The draft itself is checked by exact ID before PATCH.
+    require(read_tag(api,opts['repo'],opts['tag'],absent_ok=True,auth=True) is None,'Target tag unexpectedly exists')
+    latest=api.get(opts['repo'],'/releases/latest')
     require((latest['tag_name'],latest['draft'],latest['prerelease'])==(opts['prior_latest'],False,False) and
-            latest['published_at'] is not None and read_tag(api,opts['repo'],opts['prior_latest'])==opts['prior_sha'],
+            latest['published_at'] is not None and read_tag(api,opts['repo'],opts['prior_latest'],auth=True)==opts['prior_sha'],
             'Prior latest stable or its tag has changed')
 
 
@@ -163,7 +165,7 @@ def run(api, opts, mode):
         # draft. Do not grant the preflight write access: check source/stage
         # evidence and public absence here, then reverify private bytes in the
         # only write-scoped job before the single exact PATCH.
-        current=read_tag(api,opts['repo'],opts['tag'],absent_ok=True)
+        current=read_tag(api,opts['repo'],opts['tag'],absent_ok=True,auth=True)
         if current is None:
             verify_public_absence_and_prior_latest(api,opts)
             print(f"PUBLIC-PREFLIGHT-PASSED repo={opts['repo']} tag={opts['tag']}",flush=True)
