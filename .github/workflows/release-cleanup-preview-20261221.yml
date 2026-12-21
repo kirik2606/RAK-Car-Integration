@@ -1,0 +1,126 @@
+name: Validate release cleanup without deletion
+on:
+  push:
+    branches: [maintenance/release-archive-20261221]
+    paths: [.github/workflows/release-cleanup-preview-20261221.yml]
+permissions:
+  contents: write
+concurrency:
+  group: release-archive-20261221
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/maintenance/release-archive-20261221' && github.repository == 'kirik2606/RAK-Car-Integration'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: kirik2606/RAK-Car-Integration
+    steps:
+      - name: Check exact live release objects, Git tags, and verified backup
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          APPLY=False
+          EXPECTED_REPO="kirik2606/RAK-Car-Integration"
+          KEEP=["v1.0.0","v1.1.0","v2.0.0","v2.0.1","v2.0.1-rc.20","v2.0.3","v2.0.7","v2.0.8"]
+          BACKUP_ID=490865787
+          BACKUP_ASSETS=[[914671877,4669440,"sha256:ce00b71e49849f643b817561ac1b416bf682751d5889aca62de70c3c838256bd"],[914671996,117,"sha256:9f089f1d7f5fc77bfc6402d219b3affc222ee794d284be1d9f52f0bd0be7135c"]]
+          LATEST_TAG="v2.0.8"
+          LATEST_ID=490824364
+          LATEST_SHA="38ec6f9f24266bcaa590b3df373e56e5bb42d497"
+          TO_REMOVE=[489959593,489096215,488719168,488444309,487937468,486870017,486850059,486811563,486780852,486685019,486569103,486548340,486511055,486282824,485411666,485406947,485398477,485380460,485355422,485346216,485270787,485250219,485424141,484578190,479522013,479340245,479246445,479234791,479019796,478730881,478600161]
+          SNAPSHOT={
+          490824364: ["v2.0.8", False, [[914511524,125178,"sha256:c8f39b9acf7dc86afe6e68e618b158aeb8b9429097e3774f66eb7f6b25c5dc06"],[914511586,78,"sha256:3314ae0cc46858e7a795e642219373833e6cccade4741b9cfc8af94fd6bde6e6"]]],
+          490224805: ["v2.0.7", False, [[911671477,123139,"sha256:0b4f60e4600a28e430c532a65a1a58f80a16b3a2083ce2a4a7e9a0546878f868"],[911671473,78,"sha256:45c31a54f9140d552f08b1d64b5d40d76afa96c39cca1045bbc217c751045984"]]],
+          489959593: ["v2.0.6", False, [[910359633,122813,"sha256:391e8d1a910eddcd071efecee19f9d1fa6b7f4d76a262d596af0bb078323aefe"],[910359639,78,"sha256:3472da4d06dad183ed41172f4bedf4fde93538104c6a4a4138d9e4350e993ff2"]]],
+          489096215: ["v2.0.5", False, [[906031403,120541,"sha256:89694b7d8519a0b946fa31e21db5844710d996929eec039de3ba8a7eedf50d0f"],[906031404,78,"sha256:cd234665ba564db46a56cbee7f900b7417a2a7d94efee90f50aa65fdaa6a5d7c"]]],
+          488719168: ["v2.0.4", False, [[904125676,112453,"sha256:543363bd74e5c4b505918f79a3e5419965c6e100ef143a5202cf5f558fb57bc5"],[904125679,78,"sha256:21da5288dcb0ba558c50e873d9575999baa993d68fca22e16665cfd345a9a516"]]],
+          488444309: ["v2.0.4-rc.1", True, [[902900685,112456,"sha256:1263ad69c6844fae7c10ff38838de606103703cc5d92f79fbafa77acd7824b93"],[902900689,78,"sha256:2f4f051a86d80cd7058b91ac581cf66df118abce538e04d3811fac9f7570cd20"]]],
+          487984326: ["v2.0.3", False, [[901378633,111990,"sha256:6c28e8e5dcbe34d9024926aaae4a0dd580c2e1a95782fcff6040467050f887f6"],[901378634,78,"sha256:df180b6f78b1334514d9999bab11d46007684fc6f0b402cdf32bf335994fbf31"]]],
+          487937468: ["v2.0.2", False, [[901240596,111715,"sha256:bb9c7770e4290c9eec4b875c10ab5b46c19afdd2d0c2d3d8f2eb4b647aca1adf"],[901240597,78,"sha256:0bfbe91e89eda33220134f0c70e23743b55a803e65e06a08fc90184a3db5f0a8"]]],
+          487554167: ["v2.0.1", False, [[899990786,111435,"sha256:ad9d6cfaf363e023b2436188c7d8316e563c54eae0680254e08586657d426b10"],[899990784,78,"sha256:37cea9114ed13cfa5cb9cf3711d58ea6b3ad23bc19f25ca0e4a33fe06260fb54"]]],
+          487023136: ["v2.0.1-rc.20", True, [[897820487,111269,"sha256:6ea70a571875fb97930b0658efcc9699b8717ea16ecf75fbfbef21db134adad7"],[897820491,78,"sha256:0acb3f43601f86c5936ffd497777fd3a4fb9b53f65c38d8901f7a2e4dd8a133b"]]],
+          486870017: ["v2.0.1-rc.19", True, [[897308536,110654,"sha256:8a0b1fad2844138b663b55d73518b6b2a03d283c4a19316fb39bb29adf9b1112"],[897308537,78,"sha256:139904160e4f7a8e05498596398371c59885ce3cb8bd52b13025e8fe3e150c13"]]],
+          486850059: ["v2.0.1-rc.18", True, [[897240669,109896,"sha256:03fb46faec5319fc3423520407861dbab6dddb9f568a64006f1bc979507db317"],[897240670,78,"sha256:d0981cb9dc7b83d6ba43e77896145310efde5633488921e8fdcfaec1051f4688"]]],
+          486811563: ["v2.0.1-rc.17", True, [[897119941,109427,"sha256:6f6a372fcf231676221fc559d59b0e67dc35f1bf450ae32bd9103744485d2f0b"],[897119940,78,"sha256:2222f2dcabbe2a8f8b9ca0f46839e50d6d08ebc158af450b68825a0d221ad24e"]]],
+          486780852: ["v2.0.1-rc.16", True, [[897023773,108808,"sha256:45ba75fcdffe2dda84a3a26d50ed17206823780a73c016d05ef9f70a62140a7c"],[897023772,78,"sha256:115d41cfe6d01c7a1ca33168082ad74ad62585ee1030fdb97f295db38f772ca7"]]],
+          486685019: ["v2.0.1-rc.15", True, [[896739538,107990,"sha256:b06db0c12d27d168c4433f9743028374d795c5a437f197e111faec89ca55b611"],[896739539,78,"sha256:29daaa6ee9748a5bc841e78c395d95e94e1ce1237a169421823ff107d0abdbbf"]]],
+          486569103: ["v2.0.1-rc.14", True, [[896390663,106860,"sha256:3152e49c000311eec2ebe9145712ef9c3baaf714bf2fa926448e54af709c9b7b"],[896390668,78,"sha256:f910e1bff149756b23ac049ab268e69d30ba89f1950f887505a005288bdff1c8"]]],
+          486548340: ["v2.0.1-rc.13", True, [[896334802,106390,"sha256:151fb37352846a24ae1f96f7020b6b3122d8aa0799abf23f76062f36b0a7c380"],[896334803,78,"sha256:19baf335ad9bab668e3fab9339761ee8e13c233756123797c3e33f3819ee7a2b"]]],
+          486511055: ["v2.0.1-rc.12", True, [[896229539,105868,"sha256:83ed791f125c9c0ba05009c20af090c2c57bd24943b4c62b3dee4b63eae3b743"],[896229536,78,"sha256:39d1e4af5e2f670f5722c340a3d859851186df70847b492278272ebdda1db6d0"]]],
+          486282824: ["v2.0.1-rc.11", True, [[895573855,105081,"sha256:6d22378c81bca66e51302a2ba840d9d7dbecad54e0343aadbca191a97c512381"],[895573856,78,"sha256:ab2e4eef2e10a0c78dfcdbccbd6cc6d54c8af2aeb96b051cc01e903cf95dbb3f"]]],
+          485411666: ["v2.0.1-rc.9", True, [[892291021,103163,"sha256:11b7b3b759330674490193b9d7c7a9c7d99464a311cb4724bfdf23ed2d60b6be"],[892291020,78,"sha256:07b58f7a811b15d7e18f1ae91fc35ac875ffd2aa96837fe6baa518e03b49446b"]]],
+          485406947: ["v2.0.1-rc.8", True, [[892275011,103338,"sha256:ff47093412f2e6d1ac3fdf2e7d2e2372e204c542d76ad7e198cf40a772730ef7"],[892275012,78,"sha256:2dd1ab48e32f9810aa9b0c6f31306548737ba43c1f6240535285543aeaf6e028"]]],
+          485398477: ["v2.0.1-rc.7", True, [[892248901,103341,"sha256:26de3ad11becd8c5db751bf947814098b4185f3b7fc41f1b7fccc1200760d6cc"],[892248904,78,"sha256:fab5c3b04f8f85831ee2f1098c24c886a684c5b3febcf3752ef9c4b817cb3eb4"]]],
+          485380460: ["v2.0.1-rc.6", True, [[892186592,102759,"sha256:2d980f7813aa6642e474c45f836eebf1f9850527cbb189bee71876e59b081019"],[892186591,78,"sha256:80664fcd47f073b9d56ccf2de94145f4cbe053e1465362e9cb79fbba0e9a4c31"]]],
+          485355422: ["v2.0.1-rc.5", True, [[892110837,102670,"sha256:c5634ed360233cd384eb0d6a566c70c0b017cb7c565b32ad7006a230f9d34cb8"],[892110838,78,"sha256:929b02761d419a24fa245f54c1537bed4385b7ec062244e1632922e5e8447569"]]],
+          485346216: ["v2.0.1-rc.4", True, [[892082012,102675,"sha256:9a6174077f11bd64e9ab5075a4d3703d6e7262303f0c7c1f4b91c2af561df86b"],[892082015,78,"sha256:276a9cab1bb37ef4b333bfeed19b5dbd4ca2413cc39fe52f8f0729f3129e6e81"]]],
+          485270787: ["v2.0.1-rc.3", True, [[891856417,101917,"sha256:f7d2c589be0faad7985ca84945b8ff104c1f6447271c2b3929df740fb626888e"],[891856421,78,"sha256:6e24400ab8c89caf842fac682a8ac69838cbe79bf0ae52d65bbbb42b058f016e"]]],
+          485250219: ["v2.0.1-rc.2", True, [[891788795,101909,"sha256:5da676d4d953f8cc5ac47515bb9358892bba2c956ef3a92ee5e4939d5891157c"],[891788798,78,"sha256:5e81e9f28d371ac55e1a87fbd907efab7791e7a527ef228f21fbf12969428f25"]]],
+          485424141: ["v2.0.1-rc.10", True, [[892337253,103295,"sha256:85d1e802bde43c1c05eb5aaf190a809487b79d7ba5e65ba28a27888ebfda5cfa"],[892337262,78,"sha256:d80f15266d8eb83c66f5d384aed8b64994cb77c1df235584dd0d87ea99143456"]]],
+          484578190: ["v2.0.1-rc.1", True, [[889800116,101356,"sha256:41b460bff9d331726ca36198ddd35debb94befdb90f86e5b7102f3b076bd0f41"],[889800117,78,"sha256:4e19ff53dfde1bacee5ef41a722557717c98e9bb1d871be5aeb6cd4145c94ba8"]]],
+          479734327: ["v2.0.0", False, [[871330859,100652,"sha256:910a5b4d73c3ebd66d37b41a7ad26b9a2ec0034a6c393c10bedeadffcf711691"],[871330857,78,"sha256:fff7aa32d67bacbee88c5688202cb677512525992b58b98d114f6ba31651b2fa"]]],
+          479522013: ["v2.0.0-rc.7", True, [[870341433,100655,"sha256:d4d879ebc9c6a2281b29f3406e2354401074b45da03897fa2df75f0d49ea1555"],[870341428,78,"sha256:fd43c41386abea778584ca3a1f26a1b88a9dd2274b54a98a1c9f78a267a465e1"]]],
+          479340245: ["v2.0.0-rc.6", True, [[869447112,100325,"sha256:b5d2a97a90d8d71732bb52709e7f11e6d7b5ee3565443eaae10b011d1e05873b"],[869447111,78,"sha256:e72dfbba1ae3a81d33a4ef710120c467c38814e4ee2423875e730adca5f3e4d1"]]],
+          479246445: ["v2.0.0-rc.5", True, [[869042421,100328,"sha256:fd869fb2400c5f3893d165e91cd109de7b0fbadfd5c35d6071e2c4d317321041"],[869042422,78,"sha256:15b8bd85b1944946af99bb7417cae58cd313dd26112e918950050f164955bad9"]]],
+          479234791: ["v2.0.0-rc.4", True, [[868983273,99556,"sha256:0b5451ccae779627fda7900d8c35238cf7ca606c8a8d5b5193acfcab71914987"],[868983275,78,"sha256:950129e4da6d76dc0dd5ee38a56f176fa48e5fc38c5c0b3493a0bdfba1e15398"]]],
+          479019796: ["v2.0.0-rc.3", True, [[867910619,99513,"sha256:efe9b00438e38ef73d2035d83847daa2dd14b70afb73b2390d097b41fe5bb813"],[867910620,78,"sha256:475a2f26784ec9731ab2973c7ff0a3049188ca1d8e7910c4a8760032e1d78d1f"]]],
+          478730881: ["v2.0.0-rc.2", True, [[866873185,99269,"sha256:a05c9cc6bad4a87a779fc781ad9080ad445cf835cbaf43a1ce6908649cba90aa"],[866873183,78,"sha256:7c29405c4a68d85f682485cfb4c4448740c21f267cb2b334adf31bcb13f56582"]]],
+          478600161: ["v2.0.0-rc.1", True, [[866484703,96388,"sha256:35646b1ba2a34a0b354825a73477e040cc3f75d766cb427e7f52a1992c1fb564"],[866484701,78,"sha256:b8e94ab577306e98520fb93bd45374496c7bc1a532ae691351595b0618c5d73c"]]],
+          478345106: ["v1.1.0", False, [[865838704,79991,"sha256:21d1d641731e1df0950f322ec2cecb66f0e58922a9ca0d3aa072b1c9c2cd8900"],[865838708,78,"sha256:d648966313d43dfd04925705bc0e8fd0907fd2819cbcdddb995daec9d727ae19"]]],
+          477794993: ["v1.0.0", False, [[864197493,75806,"sha256:918b6298285ae53975fe9fc9df9a450eca921eeebe7171537111bb350556c176"],[864197494,78,"sha256:00a8da961296a763893b12507880ba13a98b1206dab9010f28cc1105376a6872"]]],
+          }
+          import json, os, re, subprocess, time
+          repo=os.environ["GH_REPO"]
+          assert repo==EXPECTED_REPO
+          def api(endpoint,*args):
+              return json.loads(subprocess.check_output(["gh","api",*args,endpoint]))
+          def catalog():
+              return [r for p in api(f"repos/{repo}/releases?per_page=100","--paginate","--slurp") for r in p if not r["draft"]]
+          def latest():
+              current=api(f"repos/{repo}/releases/latest","-H","Cache-Control: no-cache")
+              assert current["tag_name"]==LATEST_TAG and current["id"]==LATEST_ID and not current["draft"] and not current["prerelease"]
+          def archived():
+              recovery=api(f"repos/{repo}/releases/{BACKUP_ID}")
+              assert recovery["draft"] and recovery["tag_name"]=="release-archive-2026-12-21"
+              assert sorted((a["id"],a["size"],a["digest"]) for a in recovery["assets"])==sorted(tuple(x) for x in BACKUP_ASSETS)
+          def digest_rows(row):
+              return sorted((a["id"],a["size"],a["digest"]) for a in row["assets"])
+          def match(row,expected):
+              tag, prerelease, assets=expected
+              assert row["tag_name"]==tag and row["prerelease"]==prerelease and not row["draft"] and not row["immutable"]
+              assert digest_rows(row)==sorted(tuple(x) for x in assets), f"Release assets changed: {tag}"
+          def ref(tag):
+              return api(f"repos/{repo}/git/ref/tags/{tag}")["object"]["sha"]
+          latest()
+          archived()
+          before={r["id"]:r for r in catalog()}
+          assert set(before)==set(SNAPSHOT), "Public catalog changed; refuse to apply plan"
+          assert {before[i]["tag_name"] for i in before if i not in TO_REMOVE}==set(KEEP)
+          for i,r in before.items():
+              match(r,SNAPSHOT[i])
+              assert re.fullmatch(r"[A-Za-z0-9._-]+",r["tag_name"])
+          assert ref(LATEST_TAG)==LATEST_SHA
+          tags_before={SNAPSHOT[i][0]:ref(SNAPSHOT[i][0]) for i in TO_REMOVE}
+          print(json.dumps({"repository":repo,"mode":"apply" if APPLY else "dry-run","keep":KEEP,"deletions":len(TO_REMOVE),"pre_releases":sum(SNAPSHOT[i][1] for i in TO_REMOVE),"backup":BACKUP_ID}))
+          if APPLY:
+              removed=[]
+              for i in TO_REMOVE:
+                  row=api(f"repos/{repo}/releases/{i}","-H","Cache-Control: no-cache")
+                  match(row,SNAPSHOT[i])
+                  assert row["tag_name"] not in KEEP and row["id"]==i and ref(row["tag_name"])==tags_before[row["tag_name"]]
+                  subprocess.run(["gh","api","-X","DELETE",f"repos/{repo}/releases/{i}"],check=True)
+                  removed.append(i)
+              for t in range(10):
+                  after={r["id"]:r for r in catalog()}
+                  if set(after)==set(before)-set(removed): break
+                  time.sleep(3)
+              assert set(after)==set(before)-set(removed),"Unexpected surviving catalog"
+              for i,r in after.items(): match(r,SNAPSHOT[i])
+              for tag,val in tags_before.items(): assert ref(tag)==val, f"Git tag changed: {tag}"
+              archived()
+              latest()
+              assert ref(LATEST_TAG)==LATEST_SHA
+              print(json.dumps({"verified_deleted":len(removed),"verified_tag_refs":len(tags_before),"verified_remaining":len(after)}))
+          PY
