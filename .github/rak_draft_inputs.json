@@ -1,0 +1,31 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.8",
+  "tag": "v2.0.9",
+  "version": "2.0.9",
+  "title": "RAK Car Integration 2.0.9",
+  "branch": "audit/stable-2.0.9-20261221",
+  "head_sha": "b2564b6db9db27ebd58b0ca6320597f817478064",
+  "expected_parents": [
+    "0305286ef69f9192d22ebc5220bfcc422f92620b"
+  ],
+  "run_id": 50759848592,
+  "workflow_file": "validate-stable-2.0.9.yml",
+  "required_jobs": [
+    "core",
+    "dependencies",
+    "validation",
+    "package"
+  ],
+  "artifact_id": 17419243457,
+  "artifact_name": "rak-car-2.0.9-validated-package",
+  "outer_zip_sha256": "959d6c1df1ba5c3f002c918aa05c9369ba29435cee1734dd8bfd43686518366e",
+  "asset": "rak_car.zip",
+  "asset_size": 128212,
+  "asset_sha256": "232259579169900421a67a899cd2e25eb83e6dbb8739363b97df253c03ee7dd6",
+  "manifest_in_asset": "manifest.json",
+  "notes_at_candidate": "docs/RELEASE_2.0.9.md",
+  "workflow_id": 462225061,
+  "domain": "rak_car",
+  "draft_branch": "audit/draft-2.0.9-20261221"
+}
