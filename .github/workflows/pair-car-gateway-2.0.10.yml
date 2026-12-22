@@ -1,0 +1,75 @@
+name: Verify exact Car 2.0.10 and Gateway pairing (no publication)
+on:
+  push:
+    branches: ['audit/pair-car-gateway-2.0.10-20261221']
+permissions:
+  contents: read
+concurrency:
+  group: rak-car-gateway-pair-2.0.10
+  cancel-in-progress: false
+jobs:
+  car-gateway-pair:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/audit/pair-car-gateway-2.0.10-20261221'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: pair-launcher
+          persist-credentials: false
+      - name: Validate immutable source pins
+        id: pins
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          config = json.loads(Path("pair-launcher/.github/rak_pair_inputs.json").read_text())
+          assert subprocess.check_output(["git","-C","pair-launcher","rev-parse","HEAD"],text=True).strip() == os.environ["GITHUB_SHA"]
+          assert config["ha_core"] == "2026.12.0"
+          assert config["probe"] == "research/release/tecel_timer_contract.py"
+          assert config["car"]["repo"] == "kirik2606/RAK-Car-Integration"
+          assert config["gateway"]["repo"] == "kirik2606/RAK-HA-Integration"
+          assert config["car"]["version"] == "2.0.10"
+          for name, row in ((name, config[name]) for name in ("car","gateway")):
+              assert isinstance(row["sha"],str) and re.fullmatch(r"[a-f0-9]{40}",row["sha"])
+              assert isinstance(row["version"],str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",row["version"])
+              with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+                  print(f"{name}_sha={row['sha']}",file=out)
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: kirik2606/RAK-Car-Integration
+          ref: ${{ steps.pins.outputs.car_sha }}
+          path: car-candidate
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: kirik2606/RAK-HA-Integration
+          ref: ${{ steps.pins.outputs.gateway_sha }}
+          path: gateway-candidate
+          persist-credentials: false
+      - name: Run exact cross-layer regression in HA 2026.12.0 without network
+        run: |
+          set -euo pipefail
+          config_dir="$(mktemp -d)"
+          export config_dir
+          python3 - <<'PY'
+          import json, os, shutil, subprocess
+          from pathlib import Path
+          config = json.loads(Path("pair-launcher/.github/rak_pair_inputs.json").read_text())
+          dest = Path(os.environ["config_dir"])
+          for name, domain in (("car","rak_car"),("gateway","rak_ha")):
+              checkout = name+"-candidate"
+              assert subprocess.check_output(["git","-C",checkout,"rev-parse","HEAD"],text=True).strip() == config[name]["sha"]
+              source = Path(checkout,"custom_components",domain)
+              manifest = json.loads((source/"manifest.json").read_text())
+              assert (manifest["domain"],manifest["version"]) == (domain,config[name]["version"])
+              shutil.copytree(source,dest/"custom_components"/domain)
+          for name in (config["probe"], "research/foundation/test_tecel_phase.py"):
+              target = dest/name
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(Path("gateway-candidate",name),target)
+          (dest/"pair_inputs.json").write_text(json.dumps(config)+"\n")
+          PY
+          docker pull ghcr.io/home-assistant/home-assistant:2026.12.0
+          docker run --rm --network none -v "$config_dir:/config:ro" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/research/release/tecel_timer_contract.py

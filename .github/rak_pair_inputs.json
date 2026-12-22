@@ -1,0 +1,14 @@
+{
+  "car": {
+    "repo": "kirik2606/RAK-Car-Integration",
+    "sha": "bfb95fcab4c15057c2a80ad135caf6342864458e",
+    "version": "2.0.10"
+  },
+  "gateway": {
+    "repo": "kirik2606/RAK-HA-Integration",
+    "sha": "47a168a234b66f5c53ade6bd2bdeeaf923672383",
+    "version": "2.0.13"
+  },
+  "ha_core": "2026.12.0",
+  "probe": "research/release/tecel_timer_contract.py"
+}
