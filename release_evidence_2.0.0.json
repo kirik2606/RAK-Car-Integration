@@ -1,0 +1,15 @@
+{
+  "version": "2.0.0",
+  "baseline": "d0687d9a28c03c2f236099f38c39cdf147973008",
+  "owner_release_approval": {
+    "status": "approved",
+    "basis": "Владелец запросил стабильные выпуски и подтвердил проверку предварительных версий."
+  },
+  "owner_validation": {
+    "status": "owner_reported_pass",
+    "basis": "Общее подтверждение владельца; детализация реальных команд не представлена."
+  },
+  "ci": {
+    "status": "required_before_publish"
+  }
+}

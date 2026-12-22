@@ -5,9 +5,64 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      configured_release:
+        type: boolean
+        default: false
+    secrets:
+      ZONT_CLIENT_EMAIL:
+        required: false
 permissions:
   contents: read
 jobs:
+  candidate-core:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.20-tecel-pandora' && github.event_name == 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/core.yml
+  candidate-validation:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.20-tecel-pandora' && github.event_name == 'push'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate.yml
+  publish-candidate:
+    name: Publish immutable Tecel actions prerelease
+    needs: [package, candidate-core, candidate-validation]
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/dev/2.0.1-rc.20-tecel-pandora' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rak-car-lab-package
+          path: ${{ runner.temp }}/rak-candidate
+      - name: Verify the tested package and immutable version
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.1-rc.20"
+          PY
+          cd "$RUNNER_TEMP/rak-candidate"
+          sha256sum --check rak_car.zip.sha256
+          python -m zipfile -t rak_car.zip
+      - name: Publish immutable GitHub prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/dev/2.0.1-rc.20-tecel-pandora" --jq .object.sha)" = "$GITHUB_SHA"
+          if gh release view v2.0.1-rc.20 >/dev/null 2>&1; then
+            echo '::error::v2.0.1-rc.20 already exists. Publish corrections as a new RC version; do not overwrite assets.'
+            exit 1
+          fi
+          gh release create v2.0.1-rc.20 "$RUNNER_TEMP/rak-candidate/rak_car.zip" "$RUNNER_TEMP/rak-candidate/rak_car.zip.sha256" --title 'RAK Car Integration v2.0.1-rc.20' --notes-file docs/RELEASE_2.0.1-rc.20.md --target "$GITHUB_SHA" --prerelease --latest=false
+
   package:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -18,8 +73,14 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: '3.13'
+      - name: Generate distribution configuration (trusted release only)
+        if: inputs.configured_release == true && github.repository == 'kirik2606/RAK-Car-Integration' && (github.ref == 'refs/heads/release/2.0.0-rc.7' || github.ref == 'refs/heads/release/2.0.0' || github.ref == 'refs/heads/release/2.0.1') && github.event_name != 'pull_request'
+        env:
+          ZONT_CLIENT_EMAIL: ${{ secrets.ZONT_CLIENT_EMAIL }}
+        run: python scripts/generate_provider_config.py custom_components/rak_car/rak_provider_config.json
       - name: Build candidate archive
         run: |
+          if [[ "${{ inputs.configured_release }}" == true ]]; then test -s custom_components/rak_car/rak_provider_config.json; fi
           python scripts/build_package.py --output "$RUNNER_TEMP/rak_car.zip"
           cd "$RUNNER_TEMP"
           sha256sum -c rak_car.zip.sha256
@@ -40,6 +101,14 @@ jobs:
           python -m zipfile -e "$RUNNER_TEMP/rak_car.zip" "$config_dir/custom_components/rak_car"
           cp research/ha_core/lifecycle.py "$config_dir/lifecycle.py"
           docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/lifecycle.py
+      - name: Exercise all provider setup flows in real HA (synthetic transport)
+        run: |
+          set -eu
+          config_dir="$(mktemp -d)"
+          mkdir -p "$config_dir/custom_components/rak_car"
+          python -m zipfile -e "$RUNNER_TEMP/rak_car.zip" "$config_dir/custom_components/rak_car"
+          cp research/ha_core/provider_flows.py "$config_dir/provider_flows.py"
+          docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/provider_flows.py
       - name: Upload laboratory package (not a release)
         uses: actions/upload-artifact@v4
         with:

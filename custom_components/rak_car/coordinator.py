@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import logging
 from copy import deepcopy
+from datetime import timedelta
 from time import monotonic
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .const import DOMAIN
+from .const import CONF_TECEL_REMOTE_START_MINUTES_VERIFIED, DOMAIN
+from .state_model import remote_start_whole
 
 _LOGGER = logging.getLogger(__name__)
 # Only explicitly reviewed low-rate display fields may be coalesced.
@@ -29,15 +31,27 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.devices = {}
         self.observed = {}
         self.observed_monotonic = {}
+        self.measured = {}
         self._pending = {}
         self._flushes = {}
         self._age_timer = None
         self._stale = set()
+        self._expired_zont_gps = set()
         self._connection_epoch = {}
         self.published_events = 0
         self.coalesced_events = 0
         self._catalog_listeners = set()
         self._catalog = []
+        self._hidden_devices = set(config_entry.options.get("hidden_devices", [])) if config_entry else set()
+        choices = config_entry.options.get(CONF_TECEL_REMOTE_START_MINUTES_VERIFIED, []) if config_entry else []
+        self._tecel_minutes_vehicles = frozenset(str(item) for item in choices
+                                                 if isinstance(item, (str, int))) if isinstance(choices, list) else frozenset()
+
+    def tecel_minutes_verified(self, device_id):
+        """Native Tecel minutes; preserve optional legacy-adapter calibration."""
+        return (getattr(self.client, "command_session_independent", False) is True
+                and (callable(getattr(self.client, "active_timer_minutes", None))
+                     or str(device_id) in self._tecel_minutes_vehicles))
 
     @callback
     def async_add_catalog_listener(self, listener):
@@ -46,16 +60,63 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
 
     @callback
     def handle_catalog(self, devices):
-        self._catalog = deepcopy(devices)
+        self._catalog = deepcopy([d for d in devices if str(d["device_id"]) not in self._hidden_devices])
         for listener in tuple(self._catalog_listeners):
             listener()
+
+    def device_visible(self, device_id):
+        return str(device_id) not in self._hidden_devices
+
+    @callback
+    def hide_device(self, device_id):
+        key = str(device_id)
+        self._hidden_devices.add(key)
+        self.handle_catalog(self._catalog)
+        for current in list(self.devices):
+            if str(current) == key:
+                timer = self._flushes.pop(current, None)
+                if timer:
+                    timer.cancel()
+                self._pending.pop(current, None)
+                self.devices.pop(current, None)
+                self.observed.pop(current, None)
+                self.observed_monotonic.pop(current, None)
+                self.measured.pop(current, None)
+                self._connection_epoch.pop(current, None)
+        self._recompute_stale()
+        self.async_set_updated_data(self.devices)
 
     @property
     def catalog(self):
         return self._catalog
 
+    def _catalog_has_vehicle(self, device_id):
+        return any(type(info.get("device_id")) is type(device_id)
+                   and info["device_id"] == device_id for info in self.catalog)
+
+    @callback
+    def vehicle_refresh_supported(self, device_id):
+        supported = getattr(self.client, "vehicle_refresh_supported", None)
+        return bool(self._catalog_has_vehicle(device_id) and callable(supported)
+                    and supported(device_id) is True)
+
+    async def async_request_vehicle_refresh(self, device_id, authorize):
+        """One scoped read; never treat admission as a fresh vehicle snapshot."""
+        client = self.client
+        request = getattr(client, "async_request_vehicle_refresh", None)
+        if not callable(request) or not callable(authorize) or not self.vehicle_refresh_supported(device_id):
+            return "unavailable"
+
+        def current_authorization():
+            return (self.client is client and self._catalog_has_vehicle(device_id)
+                    and authorize() is True)
+
+        return await request(device_id, current_authorization)
+
     @callback
     def handle_device_update(self, device_id, snapshot) -> None:
+        if str(device_id) in self._hidden_devices:
+            return
         state = deepcopy(snapshot)
         state["last_update"] = dt_util.utcnow()
         timestamp = state.get("last_device_exchange_time")
@@ -70,7 +131,27 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         previous = self.devices.get(device_id)
         observed = dict(self.client.field_observed_at.get(device_id, {}))
         received = dict(self.client.field_observed_monotonic.get(device_id, {}))
-        self._pending[device_id] = (state, observed, received)
+        measured = dict(getattr(self.client, "field_measured_at", {}).get(device_id, {}))
+        if self.tecel_minutes_verified(device_id):
+            raw_key, key = "autolaunch_remaining_time", "remote_start_remaining_minutes"
+            native = getattr(self.client, "active_timer_sample", None)
+            if callable(native):
+                sample = native(device_id)
+                ref = self.client.active_timer_reference(device_id) if sample else None
+                if sample and ref:
+                    # Use the accepted sample, not the latest raw/Watch replay in the entity catalog.
+                    state[key], observed[key] = sample
+                    received[key] = ref[1]
+            else:
+                remaining = remote_start_whole(state.get(raw_key), 1440)
+                if remaining is not None and raw_key in observed and raw_key in received:
+                    state[key] = remaining
+                    if previous is not None and previous.get(key) == remaining and key in self.observed.get(device_id, {}):
+                        observed[key] = self.observed[device_id][key]
+                        received[key] = self.observed_monotonic[device_id][key]
+                    else:
+                        observed[key], received[key] = observed[raw_key], received[raw_key]
+        self._pending[device_id] = (state, observed, received, measured)
         immediate = previous is None or any(
             previous.get(key) != state.get(key) or (key in previous) != (key in state)
             for key in (previous.keys() | state.keys()) - SLOW_FIELDS - {"last_update"}
@@ -92,13 +173,14 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         pending = self._pending.pop(device_id, None)
         if pending is None:
             return
-        state, observed, received = pending
+        state, observed, received, measured = pending
         previous = self.devices.get(device_id, {})
         if previous.get("connection_state") != state.get("connection_state"):
             self._connection_epoch[device_id] = received.get("connection_state", monotonic())
         self.devices = {**self.devices, device_id: state}
         self.observed = {**self.observed, device_id: observed}
         self.observed_monotonic = {**self.observed_monotonic, device_id: received}
+        self.measured = {**self.measured, device_id: measured}
         self._recompute_stale()
         self.published_events += 1
         self.async_set_updated_data(self.devices)
@@ -106,13 +188,25 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
 
     def _recompute_stale(self):
-        threshold = monotonic() - MAX_OBSERVATION_AGE
-        self._stale = {
+        max_age = getattr(self.client, "max_observation_age", MAX_OBSERVATION_AGE)
+        threshold = monotonic() - max_age
+        measured_threshold = dt_util.utcnow() - timedelta(seconds=max_age)
+        expired_measurements = {(device, key) for device, fields in self.measured.items()
+                                for key, stamp in fields.items() if stamp <= measured_threshold}
+        # A map pin with an expired source fix must disappear at the age tick,
+        # even if the device was already offline and its quality was already stale.
+        if getattr(self.client, "provider", None) == "zont":
+            self._expired_zont_gps = {k for k in expired_measurements if k[1] in ("geo.lat", "geo.lon")}
+        # Tecel connection_state describes an active vehicle session, not
+        # the age of individual observations. Keep the original receipt time
+        # and the age expiry; never upgrade it to verified physical data.
+        independent = getattr(self.client, "command_session_independent", False) is True
+        self._stale = expired_measurements | {
             (device, key)
             for device, fields in self.observed_monotonic.items()
             for key, received in fields.items()
             if received <= threshold or (
-                key != "connection_state" and (
+                not independent and key != "connection_state" and (
                     self.devices.get(device, {}).get("connection_state") != "Connected"
                     or received < self._connection_epoch.get(device, float("-inf"))
                 )
@@ -122,9 +216,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
     @callback
     def _check_age(self):
         self._age_timer = None
-        old = self._stale
+        old = self._stale, self._expired_zont_gps
         self._recompute_stale()
-        if old != self._stale:
+        if old != (self._stale, self._expired_zont_gps):
             self.async_set_updated_data(self.devices)
         if self.devices:
             self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
@@ -133,13 +227,19 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         observed = self.observed.get(device_id, {}).get(key)
         quality = ("stale" if (device_id, key) in self._stale else
                    "unverified" if observed is not None else "unknown")
-        return {"field_observed_at": observed.isoformat() if observed else None,
-                "vehicle_measured_at": None, "quality": quality,
-                "last_known": quality == "stale"}
+        measured = self.measured.get(device_id, {}).get(key)
+        attributes = {"field_observed_at": observed.isoformat() if observed else None,
+                      "vehicle_measured_at": measured.isoformat() if measured else None,
+                      "quality": quality, "last_known": quality == "stale"}
+        if key == "central_lock":
+            source = self.devices.get(device_id, {}).get("central_lock_source", "provider")
+            attributes["state_source"] = source
+            attributes["assumed_state"] = source == "derived_from_guard"
+        return attributes
 
     def field_available(self, device_id, key):
         state = self.devices.get(device_id)
-        if state is None:
+        if state is None or (device_id, key) in self._expired_zont_gps:
             return False
         if key in {"last_update", "last_device_exchange_time", "serial_no"}:
             return True
@@ -158,6 +258,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.devices = {}
         self.observed = {}
         self.observed_monotonic = {}
+        self.measured = {}
         self._stale.clear()
         self._connection_epoch.clear()
         self.async_set_updated_data(self.devices)

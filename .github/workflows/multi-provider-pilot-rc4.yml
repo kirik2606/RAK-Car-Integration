@@ -1,0 +1,81 @@
+name: Publish experimental multi-provider pilot 2.0.0-rc.4
+on:
+  push:
+    branches: ['release/2.0.0-rc.4']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: rak-car-multi-provider-pilot-2.0.0-rc.4
+  cancel-in-progress: false
+jobs:
+  core:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/core.yml
+  package:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package.yml
+  validation:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/validate.yml
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install manifest requirements in exact HA runtime
+        run: |
+          docker pull ghcr.io/home-assistant/home-assistant:2026.12.0
+          docker run --rm -v "$PWD:/candidate:ro" --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /candidate/research/ha_core/provider_dependencies.py
+  marketplace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa
+        with:
+          category: integration
+          comment: 'false'
+  publish:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/2.0.0-rc.4'
+    needs: [core, package, validation, dependencies, marketplace]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rak-car-lab-package
+          path: pilot-assets
+      - name: Publish only the validated candidate as a pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          test "$(gh api "repos/$REPO/branches/release%2F2.0.0-rc.4" --jq .commit.sha)" = "$sha"
+          python -c 'import json; assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.0-rc.4"'
+          (cd pilot-assets && sha256sum -c rak_car.zip.sha256)
+          python -c 'import json,zipfile; z=zipfile.ZipFile("pilot-assets/rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "2.0.0-rc.4"; assert z.testzip() is None'
+          if gh release view v2.0.0-rc.4 --repo "$REPO" >/dev/null 2>&1; then
+            echo "Pilot already published; refusing overwrite"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin refs/tags/v2.0.0-rc.4 >/dev/null; then
+            echo "Tag already exists; refusing reuse"
+            exit 1
+          else
+            test "$?" -eq 2
+          fi
+          gh release create v2.0.0-rc.4 --repo "$REPO" --target "$sha" --prerelease --latest=false --title "RAK Car Integration 2.0.0-rc.4 — owner pilot" --notes-file docs/RELEASE_2.0.0-rc.4.md pilot-assets/rak_car.zip pilot-assets/rak_car.zip.sha256

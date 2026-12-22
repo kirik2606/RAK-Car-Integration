@@ -1,0 +1,3 @@
+# RAK Car Integration 2.0.1-rc.10
+
+Tecel observation age is independent of the short vehicle session enum. Individual observed fields remain unverified until their original receipt age expires (120 seconds); no timestamp is refreshed by a connection transition or by rendering. Provider measurement timestamps, when available, retain their age checks. Transport disconnect still invalidates the current source session. Pandora, StarLine and ZONT retain their own connection/epoch checks. RC9 original buttons and cloud authorization policy unchanged. No new polling or commands. Synthetic CI only; live validation required.

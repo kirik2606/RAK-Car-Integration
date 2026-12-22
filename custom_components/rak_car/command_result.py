@@ -40,6 +40,13 @@ def completion_outcome(result, error):
     accepted = not rejected and (result is True or (
         isinstance(result, dict) and result.get("success") is True
     ))
+    # "success=false" or free-text errors can still mean an unknown delivery
+    # outcome. A repeatable manual action only rearms on a typed negative.
+    typed_rejection = not error and (result is False or (
+        rejected and isinstance(result, dict)
+        and isinstance(result.get("status"), str)
+        and result["status"].lower() in {"denied", "rejected", "forbidden", "not_allowed", "unsupported"}
+    ))
     shape = safe_shape(result)
-    return {"acknowledged": not rejected, "success": accepted, "rejected": rejected,
+    return {"typed_rejection": typed_rejection, "acknowledged": not rejected, "success": accepted, "rejected": rejected,
             "result_type": shape["type"], "response_shape": shape}

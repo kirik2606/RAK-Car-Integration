@@ -1,0 +1,15 @@
+{
+  "version": "2.0.2",
+  "baseline": "7d08787c0935506704a5b4b32f1f15a61003dedf",
+  "owner_release_approval": {
+    "status": "approved",
+    "basis": "Owner explicitly requested the next stable patch releases for Android and the affected source integration."
+  },
+  "owner_validation": {
+    "status": "not_retested",
+    "basis": "Existing documented EngineStarted and EngineOffNoKey trace; new patch not physically tested."
+  },
+  "ci": {
+    "status": "required_before_publish"
+  }
+}

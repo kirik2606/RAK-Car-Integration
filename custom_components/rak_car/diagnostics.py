@@ -7,6 +7,19 @@ from .optional_telemetry import OPTIONAL_TELEMETRY
 async def async_get_config_entry_diagnostics(hass, entry):
     coordinator = hass.data[DOMAIN][entry.entry_id]
     client = coordinator.client
+    if getattr(client, "provider", "prizrak") != "prizrak":
+        return {
+            "provider": client.provider,
+            "discovered_device_count": len(client.devices),
+            "cloud_ready": client._ready,
+            "reconnects": client.reconnect_count,
+            "command_attempts": client.command_attempts,
+            "command_acknowledged_unverified": client.command_acknowledged,
+            "command_unknown": client.command_unknown,
+            "physical_confirmation_available": False,
+            "published_events": coordinator.published_events,
+            "stale_field_count": len(coordinator._stale),
+        }
     # Limited owner-requested readings for troubleshooting, no coordinates or IDs.
     readings = []
     for device in client.devices:
@@ -34,7 +47,23 @@ async def async_get_config_entry_diagnostics(hass, entry):
         optional = {name: {"path": path, "usable": optional_value(nested_value(current, path), kind) is not None,
                            "enabled_default": enabled, "quality": coordinator.field_attributes(device_id, path)["quality"]}
                     for name, (_, path, kind, _, enabled) in OPTIONAL_TELEMETRY.items()}
-        readings.append({"current_readings": values, "sim": sim, "optional_telemetry": optional,
+        # Raw connection observations only; connected is not yet a confirmed
+        # vehicle reachability contract. No identifiers or payload are exported.
+        status = current.get("connection_state")
+        connection = {"connection_state": status if isinstance(status, str) and status in
+                      {"Connected", "Disconnected", "WaitingForConnect", "ConnectFailed"} else None,
+                      "connected": current.get("connected") if type(current.get("connected")) is bool else None}
+        for key in ("connection_state", "connected", "last_device_exchange_time"):
+            observed = client.field_observed_at.get(device_id, {}).get(key)
+            connection[key + "_received_at"] = observed.isoformat() if observed else None
+        permissions = device.get("permissions")
+        control = permissions.get("Control") if isinstance(permissions, dict) else None
+        readings.append({"current_readings": values, "connection_observation": connection, "sim": sim, "optional_telemetry": optional,
+                         "provider_control_permission": control if type(control) is bool else None,
+                         "manual_start_eligibility": client.retained_start_diagnostic(device_id),
+                         "manual_tecel_start_eligibility": client.manual_tecel_start_reason(device_id),
+                         "manual_commands": {cmd: client.command_availability_reason(device_id, cmd, manual=True)
+                                             for cmd in sorted(COMMANDS)},
                          "commands": {cmd: client.command_availability_reason(device_id, cmd)
                                       for cmd in sorted(COMMANDS)}})
     return {

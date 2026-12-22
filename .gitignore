@@ -10,3 +10,6 @@ __pycache__/
 .coverage
 .venv/
 dist/
+
+# Generated distribution identity; never commit actual values
+custom_components/rak_car/rak_provider_config.json
