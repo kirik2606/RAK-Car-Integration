@@ -1,8 +1,5 @@
 name: Publish stable RAK Car Integration
 on:
-  push:
-    branches: [main]
-    paths: ['release_evidence_1.1.0.json', 'custom_components/rak_car/manifest.json', 'docs/RELEASE_1.1.0.md', '.github/workflows/release.yml']
   workflow_dispatch:
     inputs:
       confirm:
@@ -15,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   preflight:
-    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.confirm == 'RELEASE-1.1.0')
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' && inputs.confirm == 'RELEASE-1.1.0')
     runs-on: ubuntu-24.04
     permissions:
       contents: read

@@ -81,6 +81,13 @@ class StateTests(unittest.TestCase):
         self.assertIsNone(state.optional_value("50", "percent"))
         self.assertIsNone(state.optional_value(True, "number"))
 
+    def test_tecel_engine_enum_is_explicit(self):
+        self.assertIs(state.tecel_engine_running("EngineStarted"), True)
+        self.assertIs(state.tecel_engine_running("EngineOffNoKey"), False)
+        self.assertIs(state.tecel_engine_running("EngineOff"), False)
+        for value in (None, "EngineOn", "ACC", "Unknown", True):
+            self.assertIsNone(state.tecel_engine_running(value))
+
     def test_numeric_invalid(self):
         for value in (None, True, "nan", "inf", "Unknown", -1):
             self.assertIsNone(state.number_value(value, 0))

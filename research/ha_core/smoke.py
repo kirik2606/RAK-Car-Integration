@@ -1,22 +1,29 @@
 """HA Core real-runtime smoke test. Network disabled by Docker."""
 import asyncio
+import json
 from datetime import datetime, timezone, timedelta
 from unittest.mock import patch
 from time import perf_counter, monotonic
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import tempfile
 
-from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, Context
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
+from custom_components import rak_car
 from custom_components.rak_car.coordinator import RakCarDataUpdateCoordinator
 from custom_components.rak_car.sensor import RakCarSensor
 from custom_components.rak_car.binary_sensor import RakCarBinarySensor
 from custom_components.rak_car.device_tracker import RakCarDeviceTracker
-from custom_components.rak_car.button import RakCarButton
+from custom_components.rak_car.button import RakCarButton, RakCarRefreshButton
+from homeassistant.exceptions import HomeAssistantError
+from unittest.mock import AsyncMock
 from custom_components.rak_car.config_flow import ConfigFlow
 from custom_components.rak_car.client import RakCarClient
+from custom_components.rak_car.provider_clients import ZontClient
+from custom_components.rak_car.provider_model import zont_state
 from custom_components.rak_car.http_transport import CloudHTTP
 from custom_components.rak_car.diagnostics import async_get_config_entry_diagnostics
 from websockets.asyncio.client import connect
@@ -51,6 +58,78 @@ async def run():
         assert binary.is_on is None
         assert tracker.available and tracker.latitude == 51.0
         assert not button.available
+        with patch.object(client, "command_available", return_value=True), patch.object(
+                client, "send_command", new_callable=AsyncMock, return_value=True) as send:
+            assert button.available
+            for context in (Context(), Context(user_id="synthetic", parent_id="parent"), Context(user_id="synthetic")):
+                button.async_set_context(context)
+                await button.async_press()
+            assert send.await_count == 3
+            send.assert_awaited_with(1, "GuardOn")
+        # Exact native button, provider-first Start only for a direct HA user.
+        manual = RakCarClient("manual@example.invalid", "synthetic", lambda *_: None, allow_commands=True)
+        manual.devices = [{"device_id": 42, "permissions": {"Control": True}, "possible_commands": {
+            "autolaunchOnSettings": True, "autolaunchOffSettings": True}}]
+        manual._session_discovered = manual.watch_confirmed = True
+        manual.websocket = SimpleNamespace(send=AsyncMock(), close=AsyncMock())
+        manual.handle_event_object([{"device_id": 42, "device_state": {
+            "connection_state": "ConnectFailed", "ignition_switch": "EngineOffNoKey", "connected": True}}])
+        manual.field_observed_monotonic[42]["engine_running"] -= 300
+        manual_coordinator = RakCarDataUpdateCoordinator(hass, manual)
+        manual_button = RakCarButton(manual_coordinator, 42, "Synthetic", "Test", "autolaunch_on",
+                                     "Start", "AutolaunchOn", "mdi:engine")
+        assert manual_button.available
+        assert not manual.command_available(42, "AutolaunchOn")
+        for context in (Context(), Context(user_id="synthetic", parent_id="automation")):
+            manual_button.async_set_context(context)
+            try:
+                await manual_button.async_press()
+            except HomeAssistantError:
+                pass
+            else:
+                raise AssertionError("Automation inherited the native manual lane")
+        manual.websocket.send.assert_not_awaited()
+        manual_button.async_set_context(Context(user_id="synthetic"))
+        press = asyncio.create_task(manual_button.async_press())
+        await asyncio.sleep(0)
+        manual.websocket.send.assert_awaited_once()
+        frame = json.loads(manual.websocket.send.call_args.args[0].rstrip("\x1e"))
+        assert frame["target"] == "AutolaunchOn" and frame["arguments"] == [{"device_id": 42}]
+        await manual._handle_record({"type": 3, "invocationId": frame["invocationId"], "result": True})
+        await press
+        await manual._disconnect()
+        print("PASS: native HA Tecel Start, authentic direct user only, no preread on ConnectFailed")
+        # The real native HA button uses the same exact, read-only coordinator
+        # admission as the gateway. Accepted does not write or age HA state.
+        coordinator.handle_catalog([{"device_id": 1, "name": "Synthetic"}])
+        client._session_discovered = client.watch_confirmed = True
+        client.devices = [{"device_id": 1}]
+        client.websocket = SimpleNamespace(send=AsyncMock(), close=AsyncMock())
+        refresh_button = RakCarRefreshButton(coordinator, 1, "Synthetic", "Test")
+        assert refresh_button.translation_key == "refresh_data"
+        assert refresh_button.unique_id == "rak_car_1_refresh_data"
+        assert refresh_button.entity_id == "button.rak_car_1_refresh_data" and refresh_button.available
+        strings = Path(rak_car.__file__).parent
+        translated = json.loads((strings / "translations/ru.json").read_text())
+        assert translated["entity"]["button"]["refresh_data"]["name"] == "Обновить данные"
+        old_receipt = sensor.extra_state_attributes["field_observed_at"]
+        await refresh_button.async_press()
+        assert await coordinator.async_request_vehicle_refresh(1, lambda: True) == "reused"
+        assert await coordinator.async_request_vehicle_refresh(2, lambda: True) == "unavailable"
+        await client._manual_watch_task
+        client.websocket.send.assert_awaited_once()
+        transport = json.loads(client.websocket.send.call_args.args[0].rstrip("\x1e"))
+        assert transport["target"] == "WatchDevice" and transport["arguments"] == [{"device_ids": [1], "keep_offline": True}]
+        assert sensor.extra_state_attributes["field_observed_at"] == old_receipt
+        await client._handle_record({"type": 3, "invocationId": transport["invocationId"], "result": True})
+        try:
+            await refresh_button.async_press()
+        except HomeAssistantError as error:
+            assert error.translation_key == "vehicle_refresh_deferred"
+        else:
+            raise AssertionError("Native button did not report deferred")
+        client._manual_watch_replay_until = 0  # Below: independent fixture events.
+        print("PASS: real HA refresh button, exact target, reuse, deferred, no fabricated freshness")
         # Low-priority updates coalesce without resetting the trailing deadline.
         client.field_observed_at[1]["accum_voltage"] = now
         client.field_observed_monotonic[1]["accum_voltage"] = monotonic()
@@ -63,8 +142,45 @@ async def run():
         await asyncio.sleep(0.85)
         assert coordinator.devices[1]["accum_voltage"] == 12.2
         print("PASS: trailing flush, elapsed ms:", round((perf_counter() - start) * 1000, 1))
+        # A coalesced voltage must carry its own sample time, even while
+        # another car publishes and causes entities to refresh.
+        voltage_state = {**coordinator.devices[1]}
+        old_measurement, new_measurement = now - timedelta(seconds=2), now - timedelta(seconds=1)
+        client.field_measured_at = {1: {"accum_voltage": old_measurement}}
+        coordinator.handle_device_update(1, voltage_state)
+        coordinator._flush(1)
+        client.field_measured_at[1]["accum_voltage"] = new_measurement
+        coordinator.handle_device_update(1, {**voltage_state, "accum_voltage": 12.4})
+        coordinator.handle_device_update(2, {"connection_state": "Connected"})
+        assert voltage.native_value == 12.2
+        assert voltage.extra_state_attributes["vehicle_measured_at"] == old_measurement.isoformat()
+        coordinator._flush(1)
+        assert voltage.native_value == 12.4
+        assert voltage.extra_state_attributes["vehicle_measured_at"] == new_measurement.isoformat()
+        # Restore the original snapshot for the age/disconnect checks below.
+        client.field_measured_at[1]["accum_voltage"] = old_measurement
+        coordinator.handle_device_update(1, voltage_state)
+        coordinator._flush(1)
+        # HA subscribers must receive measurement expiry even when the receipt
+        # clock stays fresh (e.g. delayed cloud data not fresh on the vehicle).
+        older_measurement = now - timedelta(seconds=115)
+        client.field_measured_at[1]["accum_voltage"] = older_measurement
+        coordinator.handle_device_update(1, voltage_state)
+        coordinator._flush(1)
+        assert voltage.extra_state_attributes["quality"] == "unverified"
+        before_age_event = len(seen)
+        with patch("custom_components.rak_car.coordinator.dt_util.utcnow",
+                   return_value=now + timedelta(seconds=6)):
+            coordinator._age_timer.cancel()
+            coordinator._check_age()
+            assert len(seen) == before_age_event + 1
+            assert voltage.extra_state_attributes["quality"] == "stale"
+        client.field_measured_at[1]["accum_voltage"] = old_measurement
+        coordinator.handle_device_update(1, voltage_state)
+        coordinator._flush(1)
         # An expiry is a local policy, not a cloud disconnection or source timestamp.
         coordinator.observed_monotonic[1]["speed"] = monotonic() - 121
+        client.field_observed_monotonic[1]["speed"] = coordinator.observed_monotonic[1]["speed"]
         coordinator._age_timer.cancel()
         coordinator._check_age()
         assert sensor.available and sensor.native_value == 0
@@ -80,12 +196,18 @@ async def run():
         coordinator.handle_device_update(1, parked)
         assert sensor.available and tracker.available and voltage.available
         assert voltage.native_value == 12.2
-        assert voltage.extra_state_attributes["quality"] == "stale"
+        assert voltage.extra_state_attributes["quality"] == "unverified"
+        assert sensor.extra_state_attributes["quality"] == "stale"
         gsm = RakCarSensor(coordinator, 1, "Synthetic", "Test", "gsm_level", "GSM", "%", None, None, "gsm_level", SensorStateClass.MEASUREMENT)
         assert gsm.native_value == 40
         client.field_observed_monotonic[1]["connection_state"] = monotonic()
         coordinator.handle_device_update(1, {**parked, "connection_state": "Connected"})
-        assert voltage.available and voltage.extra_state_attributes["quality"] == "stale"
+        assert voltage.available and voltage.extra_state_attributes["quality"] == "unverified"
+        # Other providers retain the conservative connection/epoch policy.
+        with patch.object(client, "command_session_independent", False):
+            coordinator._recompute_stale()
+            assert voltage.extra_state_attributes["quality"] == "stale"
+        coordinator._recompute_stale()
         print("PASS: parked/offline last-known values, observation age and GSM scaling")
         # Pending snapshots must never reappear after disconnect.
         coordinator.handle_device_update(1, {"connection_state": "Connected", "speed": 0,
@@ -99,6 +221,75 @@ async def run():
         diag = await async_get_config_entry_diagnostics(hass, SimpleNamespace(entry_id="test"))
         assert "synthetic" not in repr(diag).lower()
         assert diag["physical_confirmation_available"] is False
+        # No configuration or manual unit confirmation is needed.
+        opt_entry = ConfigEntry(
+            data={}, options={}, discovery_keys=MappingProxyType({}), domain="rak_car", minor_version=1,
+            source="user", subentries_data=None, title="Synthetic timer", unique_id=None, version=1)
+        src, dst = "autolaunch_remaining_time", "remote_start_remaining_minutes"
+        # Real event -> coordinator -> actual HA entities, not fabricated wire state.
+        phase_client = RakCarClient("synthetic@example.invalid", "synthetic",
+                                    lambda device, snapshot: phase_co.handle_device_update(device, snapshot))
+        phase_co = RakCarDataUpdateCoordinator(hass, phase_client, opt_entry)
+        phase_client.devices = [{"device_id": 1}]
+        phase_client._session_discovered = phase_client.watch_confirmed = True
+        phase_id = "remote_start_phase"
+        mode = RakCarSensor(phase_co, 1, "Synthetic", "Test", phase_id, "Remote Start Phase",
+                            None, None, "mdi:engine", phase_id, None)
+        session = RakCarBinarySensor(phase_co, 1, "Synthetic", "Test", "remote_start",
+                                     "Remote Start", None, "remote_start")
+        minutes = RakCarSensor(phase_co, 1, "Synthetic", "Test", dst, "Timer", "min",
+                               None, None, dst, None)
+        assert mode.unique_id == "rak_car_1_remote_start_phase"
+        for raw, phase, active in (
+                ("EnabledNormalStop", "off", False), ("EnabledStarting", "starting", None),
+                ("EnabledStarted", "on", True)):
+            update = {"autolaunch": raw}
+            if active is True:
+                update[src] = 20
+            phase_client.handle_event_object([{"device_id": 1, "device_state": update}])
+            assert mode.available and mode.native_value == phase
+            assert session.available and session.is_on is active
+            assert mode.extra_state_attributes["field_observed_at"] == session.extra_state_attributes["field_observed_at"]
+            assert mode.extra_state_attributes["vehicle_measured_at"] is None
+            assert minutes.native_value == (20 if active is True else None)
+        original = minutes.extra_state_attributes["field_observed_at"]
+        phase_client.handle_event_object([{"device_id": 1, "device_state": {src: 20}}])
+        phase_co._flush(1)
+        assert minutes.extra_state_attributes["field_observed_at"] == original
+        for raw in (19.0, 18.0, 1):
+            phase_client.handle_event_object([{"device_id": 1, "device_state": {src: raw}}])
+            phase_co._flush(1)
+            assert minutes.native_unit_of_measurement == "min" and minutes.native_value == int(raw)
+            assert minutes.extra_state_attributes["vehicle_measured_at"] is None
+            assert minutes.extra_state_attributes["field_observed_at"] == phase_client.active_timer_sample(1)[1].isoformat()
+        phase_client.handle_event_object([{"device_id": 1, "device_state": {src: None}}])
+        phase_co._flush(1)
+        assert minutes.native_value is None and not minutes.available
+        phase_co.handle_disconnect()
+        assert not mode.available and not session.available
+        print("PASS: automatic Tecel whole-minute entity, per-field clocks and all three remote start phases")
+        # The exact-runtime Docker test deliberately does not start HA networking.
+        # Only the injected HTTP session is fake; the provider projection and entities are real.
+        with patch("custom_components.rak_car.provider_clients.async_get_clientsession", return_value=object()):
+            zont_client = ZontClient(hass, {"provider": "zont", "_account": "synthetic"},
+                                     lambda device, snapshot: zont_co.handle_device_update(device, snapshot))
+        zont_co = RakCarDataUpdateCoordinator(hass, zont_client)
+        raw = {"io": {"engine-state": False, "auto-ignition": {
+            "available": True, "state": "enabling", "current_mode": {"engine": True},
+        }}}
+        zont_id, row = zont_client.record("42", "Synthetic", "ZTC-500", zont_state(raw, True),
+                                          {"AutolaunchOn"}, "42")
+        zont_client.publish({zont_id: row})
+        zont_mode = RakCarSensor(zont_co, zont_id, "Synthetic", "ZTC-500", phase_id,
+                                 "Remote Start Phase", None, None, "mdi:engine", phase_id, None)
+        zont_session = RakCarBinarySensor(zont_co, zont_id, "Synthetic", "ZTC-500", "remote_start",
+                                         "Remote Start", None, "remote_start")
+        assert zont_mode.native_value == "starting" and zont_session.available and zont_session.is_on is None
+        assert zont_mode.extra_state_attributes["field_observed_at"] == zont_session.extra_state_attributes["field_observed_at"]
+        assert not zont_client.command_available(zont_id, "AutolaunchOn")
+        assert "remote_start_readiness" not in zont_co.devices[zont_id]
+        zont_co.handle_disconnect()
+        print("PASS: ZONT engine-target transition, synchronized observations and guarded Start")
         assert hasattr(connect, "process_redirect")
         print("PASS: real HA imports, coordinator transitions, units, unknown, tracker, disconnect, diagnostics")
 

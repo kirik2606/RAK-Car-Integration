@@ -1,0 +1,3 @@
+# RAK Car Integration 2.0.1-rc.9
+
+Owner requested the original four buttons only and no vehicle connection enum gate for ordinary or explicit commands, including automations. Keep confirmed cloud subscription, discovered device, fixed allowlist, provider capability and Control denial checks, no concurrent command and no automatic retry. Remove RC7/RC8 duplicate manual registry entities by exact generated unique ID within the config entry; preserve ordinary entities and IDs. Vehicle session state remains visible and telemetry observation quality unchanged. Gateway autonomous motion, engine, authorization and durable ledger checks are separate. No live command issued; synthetic tests and owner validation required.

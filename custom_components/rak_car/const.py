@@ -5,6 +5,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 DOMAIN = "rak_car"
 CONF_EMAIL = "email"
 CONF_PASSWORD = "password"
+CONF_TECEL_REMOTE_START_MINUTES_VERIFIED = "tecel_remote_start_minutes_vehicles"
 
 PLATFORMS = ["sensor", "binary_sensor", "button", "device_tracker"]
 
@@ -25,6 +26,7 @@ SENSOR_TYPES = {
     # Telemetry
     "battery_voltage": ("Battery Voltage", "V", SensorDeviceClass.VOLTAGE, "mdi:car-battery", "accum_voltage", SensorStateClass.MEASUREMENT),
     "fuel_level": ("Fuel Level", "L", None, "mdi:gas-station", "fuel_level", SensorStateClass.MEASUREMENT),
+    "fuel_percent": ("Fuel Level Percent", "%", None, "mdi:gas-station", "fuel_percent", SensorStateClass.MEASUREMENT),
     "temperature": ("Inside Temperature", "°C", SensorDeviceClass.TEMPERATURE, "mdi:thermometer", "inside_temp", SensorStateClass.MEASUREMENT),
     "outside_temperature": ("Outside Temperature", "°C", SensorDeviceClass.TEMPERATURE, "mdi:thermometer", "outside_temp", SensorStateClass.MEASUREMENT),
     "engine_temperature": ("Engine Temperature", "°C", SensorDeviceClass.TEMPERATURE, "mdi:engine", "engine_temp", SensorStateClass.MEASUREMENT),
@@ -32,7 +34,14 @@ SENSOR_TYPES = {
     "rpm": ("Engine RPM", "RPM", None, "mdi:engine", "rpm", SensorStateClass.MEASUREMENT),
     "odometer": ("Odometer", "km", SensorDeviceClass.DISTANCE, "mdi:counter", "route", SensorStateClass.TOTAL_INCREASING),
 
-    # Engine & Systems (ignition and parking_brake moved to binary_sensor)
+    # Optional remote-start telemetry, not a command-permission signal.
+    "remote_start_remaining_seconds": ("Remote Start Remaining (Seconds)", "s", None, "mdi:timer-outline", "remote_start_remaining_seconds", None),
+    "remote_start_remaining_minutes": ("Remote Start Remaining (Minutes, Approx.)", "min", None, "mdi:timer-outline", "remote_start_remaining_minutes", None),
+    "remote_start_until": ("Remote Start Scheduled End", None, SensorDeviceClass.TIMESTAMP, "mdi:timer-outline", "remote_start_until", None),
+    "remote_start_phase": ("Remote Start Phase", None, None, "mdi:engine", "remote_start_phase", None),
+    "remote_start_readiness": ("Remote Start Readiness", None, None, "mdi:engine", "remote_start_readiness", None),
+    "remote_start_reason": ("Remote Start Readiness Reason", None, None, "mdi:engine", "remote_start_reason", None),
+
 
     # GSM
     "gsm_level": ("GSM Signal", "%", None, "mdi:signal", "gsm_level", SensorStateClass.MEASUREMENT),
@@ -53,6 +62,7 @@ SENSOR_TYPES = {
 # Binary sensor definitions: (name, device_class, state_key)
 BINARY_SENSOR_TYPES = {
     # Doors & Locks
+    "doors": ("Doors", BinarySensorDeviceClass.DOOR, "doors"),
     "driver_door": ("Driver Door", BinarySensorDeviceClass.DOOR, "driver_door"),
     "front_pass_door": ("Passenger Door", BinarySensorDeviceClass.DOOR, "front_pass_door"),
     "rear_left_door": ("Rear Left Door", BinarySensorDeviceClass.DOOR, "rear_left_door"),
@@ -67,6 +77,10 @@ BINARY_SENSOR_TYPES = {
     "alarm": ("Alarm", BinarySensorDeviceClass.SAFETY, "alarm"),
 
     # Engine & Systems
+    "engine_running": ("Engine Running", BinarySensorDeviceClass.RUNNING, "engine_running"),
+    "remote_start": ("Remote Start", None, "remote_start"),
+    "program_neutral": ("Program Neutral", None, "program_neutral"),
+    "siren": ("Siren", None, "siren"),
     "ignition": ("Ignition", BinarySensorDeviceClass.RUNNING, "ignition_switch"),
     "parking_brake": ("Parking Brake", BinarySensorDeviceClass.PROBLEM, "parking_brake"),
 
@@ -80,6 +94,27 @@ BUTTON_TYPES = {
     "guard_off": ("Guard Off", "GuardOff", "mdi:shield-off"),
     "autolaunch_on": ("Autolaunch On", "AutolaunchOn", "mdi:engine"),
     "autolaunch_off": ("Autolaunch Off", "AutolaunchOff", "mdi:engine-off"),
+    "autolaunch_extend": ("Extend Autolaunch", "AutolaunchExtend", "mdi:timer-plus-outline"),
+    "trunk_open": ("Open Trunk", "TrunkOpen", "mdi:car-back"),
+    "search_on": ("Find Vehicle", "SearchOn", "mdi:car-search"),
+    "search_off": ("Stop Vehicle Search", "SearchOff", "mdi:car-off"),
+    "heater_on": ("Preheater On", "HeaterOn", "mdi:radiator"),
+    "heater_off": ("Preheater Off", "HeaterOff", "mdi:radiator-off"),
+    "siren_on": ("Siren On", "SirenOn", "mdi:alarm-light"),
+    "siren_off": ("Siren Off", "SirenOff", "mdi:alarm-light-off"),
+    "autolaunch_combined": ("Combined Remote Start", "AutolaunchCombined", "mdi:engine"),
+    "trunk_close": ("Close Trunk", "TrunkClose", "mdi:car-back"),
+    "heater_extend": ("Extend Heater", "HeaterProlongate", "mdi:timer-plus-outline"),
+    "preheat_on": ("Preheat On", "PreHeatOn", "mdi:radiator"),
+    "preheat_off": ("Preheat Off", "PreHeatOff", "mdi:radiator-off"),
+    "fan_on": ("Fan On", "FanOn", "mdi:fan"),
+    "fan_off": ("Fan Off", "FanOff", "mdi:fan-off"),
+    "video_on": ("Video Recorder On", "VideoRecorderOn", "mdi:video"),
+    "video_off": ("Video Recorder Off", "VideoRecorderOff", "mdi:video-off"),
+    "comfort_on": ("Seasonal Comfort On", "SeasonalComfortOn", "mdi:thermometer"),
+    "comfort_off": ("Seasonal Comfort Off", "SeasonalComfortOff", "mdi:thermometer-off"),
+    "alarm_on": ("Alarm On", "AlarmOn", "mdi:alarm-light"),
+    "alarm_off": ("Alarm Off", "AlarmOff", "mdi:alarm-light-off"),
 }
 
 # Optional read-only SIM2 fields observed in owner diagnostics, not guessed.

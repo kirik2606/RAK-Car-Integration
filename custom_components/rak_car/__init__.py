@@ -14,6 +14,8 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .http_transport import CloudError, InvalidCredentials, AccessDenied
 
 from .client import RakCarClient
+from .tecel_identity import async_tecel_client_data
+from .provider_clients import make_external_client
 from .const import DOMAIN, CONF_EMAIL, CONF_PASSWORD
 from .coordinator import RakCarDataUpdateCoordinator
 
@@ -48,8 +50,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Copy SVG files on first setup
     await _setup_www_files(hass)
 
-    email = entry.data[CONF_EMAIL]
-    password = entry.data[CONF_PASSWORD]
+    provider = entry.data.get("provider", "prizrak")
 
     # Create coordinator
     coordinator = RakCarDataUpdateCoordinator(hass, None, entry)
@@ -59,16 +60,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         """Schedule state update in HA event loop."""
         coordinator.handle_device_update(device_id, state)
 
-    client = RakCarClient(
-        email,
-        password,
-        state_update_callback,
-        coordinator.handle_disconnect,
-        session=async_get_clientsession(hass),
-        auth_failed_callback=lambda: entry.async_start_reauth(hass),
-        catalog_callback=coordinator.handle_catalog,
-        allow_commands=True,
-    )
+    if provider == "prizrak":
+        client = RakCarClient(
+            entry.data[CONF_EMAIL],
+            entry.data[CONF_PASSWORD],
+            state_update_callback,
+            coordinator.handle_disconnect,
+            session=async_get_clientsession(hass),
+            auth_failed_callback=lambda: entry.async_start_reauth(hass),
+            catalog_callback=coordinator.handle_catalog,
+            allow_commands=True,
+            client_data=await async_tecel_client_data(hass),
+        )
+    else:
+        def save_provider_data(data):
+            if dict(entry.data) != data:
+                hass.config_entries.async_update_entry(entry, data=data)
+
+        client = make_external_client(
+            hass, entry.data, state_update_callback, coordinator.handle_disconnect,
+            coordinator.handle_catalog, lambda: entry.async_start_reauth(hass),
+            save_provider_data,
+        )
     try:
         await client.authenticate()
     except InvalidCredentials:
@@ -78,13 +91,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.warning("Cloud access denied at stage %s", client.stage)
         raise ConfigEntryError("Cloud access denied; review account permissions") from None
     except CloudError as exc:
-        _LOGGER.warning("Cloud setup unavailable at stage %s (%s)", client.stage, type(exc).__name__)
+        _LOGGER.warning("Cloud setup unavailable at stage %s (%s): %s",
+                        client.stage, type(exc).__name__, exc.safe_detail())
         raise ConfigEntryNotReady(
             "Cloud authentication unavailable", retry_after=exc.retry_after or None
         ) from None
 
+    except Exception as exc:
+        _LOGGER.warning("Provider setup unavailable (%s)", type(exc).__name__)
+        raise ConfigEntryNotReady("Provider setup unavailable") from None
+
+    if provider != "prizrak":
+        save_provider_data(client.data)
+
     # Store client in coordinator
     coordinator.client = client
+    if provider == "zont":
+        client.location_device_visible = coordinator.device_visible
 
     # Store coordinator
     hass.data.setdefault(DOMAIN, {})
@@ -166,4 +189,24 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     hass.data[DOMAIN].pop(f"{entry.entry_id}_task", None)
     if not hass.data[DOMAIN]:
         hass.services.async_remove(DOMAIN, "reconnect")
+    return True
+
+
+async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device_entry) -> bool:
+    """Remove a local vehicle device through HA, never from the provider account.
+
+    Removing the account itself uses HA's ordinary config-entry removal/unload.
+    Persist hidden identifiers so an active cloud catalog cannot recreate them.
+    """
+    if getattr(device_entry, "config_entry_id", None) != entry.entry_id:
+        return False
+    identifiers = {str(identifier) for domain, identifier in device_entry.identifiers if domain == DOMAIN}
+    if not identifiers:
+        return False
+    hidden = set(entry.options.get("hidden_devices", [])) | identifiers
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "hidden_devices": sorted(hidden)})
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        for identifier in identifiers:
+            coordinator.hide_device(identifier)
     return True

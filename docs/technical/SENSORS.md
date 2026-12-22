@@ -66,7 +66,7 @@
 | `connection` | Connection | `connection_state` | connectivity | Connected → on; Disconnected, ConnectFailed, WaitingForConnect → off |
 | `guard` | Guard | `guard` | — | SafeGuardOff → off; другие непустые строки, кроме известных заглушек, → on |
 | `alarm` | Alarm | `alarm` | safety | Off → off; другие непустые строки, кроме известных заглушек, → on |
-| `ignition` | Ignition | `ignition_switch` | running | EngineOffNoKey / EngineOff → off; остальные допустимые строки → on (включая ACC и запуск, не только работа двигателя) |
+| `ignition` | Ignition | `ignition_switch` | running | EngineOffNoKey / EngineOff → off; EngineOn / EngineStarted → on; ACC и нераспознанные строки → unknown |
 | `parking_brake` | Parking Brake | `parking_brake` | problem | On → on, Off → off |
 | `gps` | GPS | `geo.gps_state` | — | Actual → on, иная непустая строка без заглушек → off |
 
@@ -270,3 +270,12 @@ RAK Car и RAK HA — отдельные интеграции и отдельн�
 Источник истины для данного документа — неизменяемый тег `v1.0.0-rc.6`: [основные определения](https://github.com/kirik2606/RAK-Car-Integration/blob/v1.0.0-rc.6/custom_components/rak_car/const.py), [дополнительные определения](https://github.com/kirik2606/RAK-Car-Integration/blob/v1.0.0-rc.6/custom_components/rak_car/optional_telemetry.py), [sensor.py](https://github.com/kirik2606/RAK-Car-Integration/blob/v1.0.0-rc.6/custom_components/rak_car/sensor.py), [state_model.py](https://github.com/kirik2606/RAK-Car-Integration/blob/v1.0.0-rc.6/custom_components/rak_car/state_model.py), [coordinator.py](https://github.com/kirik2606/RAK-Car-Integration/blob/v1.0.0-rc.6/custom_components/rak_car/coordinator.py), [diagnostics.py](https://github.com/kirik2606/RAK-Car-Integration/blob/v1.0.0-rc.6/custom_components/rak_car/diagnostics.py).
 
 При каждом изменении датчиков обновляйте справочник и заметки о релизе: суффикс, исходное поле, тип, единица, преобразование, условие создания, default enabled, обработка null/unknown/stale, ограничения и пример использования. Сохраняйте entity_id/unique_id существующих сущностей либо документируйте миграцию. Для новой шкалы или enum сначала соберите фактическое подтверждение, затем добавьте регрессионный тест. Не выводите команды из имён флагов `possible_commands`. Не публикуйте стабильный релиз без проверки.
+
+### Таймер автозапуска и программная нейтраль (2.0.5)
+
+- `remote_start` отражает сессию автозапуска, а не физически работающий двигатель и не наличие команды. `engine_running` и `ignition` независимы. У StarLine без отдельного `r_start` сессия неизвестна, даже если статус двигателя известен.
+- `program_neutral` — состояние программной нейтрали StarLine. Это не общий допуск к запуску; не определяет, требуется ли процедура конкретному автомобилю.
+- `remote_start_remaining_seconds` — целые секунды, если существующий запрос StarLine вернул поддерживаемое поле `r_start_timer` для того же автомобиля. `field_observed_at` — время получения ответа; `vehicle_measured_at` здесь не заполняется. Точная частота обновления зависит от обычного запроса, один на аккаунт не чаще чем раз в 10 минут. Повторы не обновляют отметку времени.
+- `remote_start_remaining_minutes` — приблизительные целые минуты Pandora с отдельным временем поля. Для Призрака нормализация включается **только для подтверждённой конкретной машины** в настройках интеграции → «Призрак: подтверждённые минуты автозапуска». Не включай до проверки сырого датчика `autolaunch_remaining` обычным сравнением показаний; это только отображение, не доказательство сессии и не разрешение команды.
+- `remote_start_until` — плановое окончание активного автозапуска ZONT (timestamp), не измерение и не доказательство остановки. Не подменяет состояние сессии при истечении.
+- Параметры готовности остаются необязательными: исходные коды Призрака не переименовываются в «готов/запрещён» без подтверждения семантики. Существующие кнопки и права доступа не изменены.

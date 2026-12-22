@@ -1,0 +1,15 @@
+{
+  "version": "2.0.1",
+  "baseline": "ae45b6655b880c9415ae5da2f50cefc62b8331bd",
+  "owner_release_approval": {
+    "status": "approved",
+    "basis": "Владелец прямо подтвердил запрос на стабильный выпуск 2.0.1 и сообщил, что RC20 проверена на автомобиле, все функции работают хорошо."
+  },
+  "owner_validation": {
+    "status": "owner_reported_pass",
+    "basis": "Владелец подтвердил успешную проверку RC20 на реальном автомобиле."
+  },
+  "ci": {
+    "status": "required_before_publish"
+  }
+}

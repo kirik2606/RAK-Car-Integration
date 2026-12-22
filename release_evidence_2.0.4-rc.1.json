@@ -1,0 +1,9 @@
+{
+  "version": "2.0.4-rc.1",
+  "distribution": "prerelease_only",
+  "owner_verification": "pending",
+  "stable_base": "c779289545a78a7a7fca258ab38df8e3b271f9c9",
+  "telemetry_revision": "6caa904758ea4b55a21f38934b0ca67b24b13a98",
+  "physical_vehicle_commands": "not_tested",
+  "offline_evidence": "71 isolated tests; HA 2026.12.0 smoke and synthetic enrollment/lifecycle; real gateway timeout with one mocked dispatch and subsequent HA observation"
+}

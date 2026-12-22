@@ -1,0 +1,112 @@
+name: Publish stable RAK Car Integration 2.0.1
+on:
+  push:
+    branches: ['release/2.0.1']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rak-car-stable-2.0.1
+  cancel-in-progress: false
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - run: python -m compileall -q custom_components/rak_car tests
+      - run: python -m unittest discover -s tests -v
+  validation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235
+      - uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa
+        with:
+          category: integration
+          comment: 'false'
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Generate provider configuration
+        env:
+          ZONT_CLIENT_EMAIL: ${{ secrets.ZONT_CLIENT_EMAIL }}
+        run: python scripts/generate_provider_config.py custom_components/rak_car/rak_provider_config.json
+      - name: Build stable package
+        run: |
+          set -euo pipefail
+          python scripts/build_package.py --output "$RUNNER_TEMP/rak_car.zip" --version 2.0.1
+          cd "$RUNNER_TEMP"
+          sha256sum -c rak_car.zip.sha256
+          python -m zipfile -t rak_car.zip
+          python -c 'import json,zipfile; z=zipfile.ZipFile("rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "2.0.1"; assert z.testzip() is None; assert set(json.loads(z.read("rak_provider_config.json"))) == {"ZONT_CLIENT_EMAIL"}'
+      - name: Import and exercise component in exact HA Core (offline)
+        run: |
+          set -euo pipefail
+          config_dir="$(mktemp -d)"
+          mkdir -p "$config_dir/custom_components/rak_car"
+          python -m zipfile -e "$RUNNER_TEMP/rak_car.zip" "$config_dir/custom_components/rak_car"
+          cp research/ha_core/smoke.py "$config_dir/smoke.py"
+          docker pull ghcr.io/home-assistant/home-assistant:2026.12.0
+          docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/smoke.py
+      - name: Upload validated package candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: rak-car-stable-package
+          path: |
+            ${{ runner.temp }}/rak_car.zip
+            ${{ runner.temp }}/rak_car.zip.sha256
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install manifest requirements in exact HA runtime
+        run: |
+          docker pull ghcr.io/home-assistant/home-assistant:2026.12.0
+          docker run --rm -v "$PWD:/candidate:ro" --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /candidate/research/ha_core/provider_dependencies.py
+  publish:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/release/2.0.1'
+    needs: [core, validation, package, dependencies]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rak-car-stable-package
+          path: pilot-assets
+      - name: Publish only the validated stable candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          python -c 'import json; assert json.load(open("custom_components/rak_car/manifest.json"))["version"] == "2.0.1"'
+          python -c 'import json; e=json.load(open("release_evidence_2.0.1.json")); assert e["version"]=="2.0.1" and e["owner_release_approval"]["status"]=="approved"'
+          (cd pilot-assets && sha256sum -c rak_car.zip.sha256)
+          python -c 'import json,zipfile; z=zipfile.ZipFile("pilot-assets/rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "2.0.1"; assert z.testzip() is None'
+          if gh release view v2.0.1 --repo "$REPO" >/dev/null 2>&1; then echo 'Release exists; refusing overwrite'; exit 1; fi
+          if git ls-remote --exit-code --tags origin refs/tags/v2.0.1 >/dev/null; then echo 'Tag exists; refusing reuse'; exit 1; else test "$?" -eq 2; fi
+          gh release create v2.0.1 --repo "$REPO" --target "$sha" --latest=true --title "RAK Car Integration 2.0.1" --notes-file docs/RELEASE_2.0.1.md pilot-assets/rak_car.zip pilot-assets/rak_car.zip.sha256

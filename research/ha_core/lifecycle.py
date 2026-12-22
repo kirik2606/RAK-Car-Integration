@@ -13,7 +13,8 @@ from custom_components import rak_car
 class FakeClient:
     instances = []
     def __init__(self, email, password, state_callback, disconnect_callback, *,
-                 session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False):
+                 session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False,
+                 client_data=None):
         self.callback = state_callback
         self.disconnect = disconnect_callback
         self.catalog_callback = catalog_callback

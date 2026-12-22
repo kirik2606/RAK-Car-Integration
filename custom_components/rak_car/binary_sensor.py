@@ -11,9 +11,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, BINARY_SENSOR_TYPES
-from .state_model import binary_value, nested_value
+from .state_model import binary_value, nested_value, tecel_engine_observation
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import register_device_entities
+from .entity_discovery import provider_supports_field, register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -34,6 +34,8 @@ async def async_setup_entry(
         device_model = device_info.get('model', 'Unknown') if device_info else 'Unknown'
 
         for sensor_key, (name, device_class, state_key) in BINARY_SENSOR_TYPES.items():
+            if not provider_supports_field(coordinator, device_id, state_key):
+                continue
             entities.append(
                 RakCarBinarySensor(
                     coordinator,
@@ -83,21 +85,30 @@ class RakCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
         self._attr_device_info = {
             "identifiers": {(DOMAIN, str(device_id))},
             "name": device_name,
-            "manufacturer": "Vehicle telematics",
+            "manufacturer": getattr(coordinator.client, "manufacturer", "Vehicle telematics"),
             "model": device_model,
             "suggested_area": "Garage",
         }
 
+    def _observation(self):
+        state = self.coordinator.devices.get(self._device_id, {})
+        client = self.coordinator.client
+        if self._state_key == "engine_running" and getattr(client, "command_session_independent", False):
+            observed = self.coordinator.observed_monotonic.get(self._device_id, {})
+            return tecel_engine_observation(state, observed)
+        return self._state_key, binary_value(self._state_key, nested_value(state, self._state_key))
+
     @property
     def is_on(self) -> bool | None:
-        state = self.coordinator.devices.get(self._device_id, {})
-        return binary_value(self._state_key, nested_value(state, self._state_key))
+        return self._observation()[1]
 
     @property
     def extra_state_attributes(self):
-        return self.coordinator.field_attributes(self._device_id, self._state_key)
+        field, _ = self._observation()
+        return self.coordinator.field_attributes(self._device_id, field)
 
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.field_available(self._device_id, self._state_key)
+        field, _ = self._observation()
+        return self.coordinator.field_available(self._device_id, field)
