@@ -1,0 +1,82 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.9",
+  "prior_id": 490900312,
+  "prior_sha": "b2564b6db9db27ebd58b0ca6320597f817478064",
+  "tag": "v2.0.10",
+  "version": "2.0.10",
+  "title": "RAK Car Integration 2.0.10",
+  "branch": "audit/stable-2.0.10-20261221",
+  "head_sha": "bfb95fcab4c15057c2a80ad135caf6342864458e",
+  "asset": "rak_car.zip",
+  "asset_size": 129648,
+  "asset_sha256": "edaa63474c15a91539a96353b43501ba84d1fb5816c3a93663507c4b2f1039cc",
+  "notes_at_candidate": "docs/RELEASE_2.0.10.md",
+  "pairing": {
+    "run_id": 50994248861,
+    "workflow_id": 463477582,
+    "sha": "44887c4679059caed44b73adcce236ff91d265d5",
+    "branch": "audit/pair-car-gateway-2.0.10-20261221",
+    "workflow_file": "pair-car-gateway-2.0.10.yml",
+    "jobs": [
+      "car-gateway-pair"
+    ],
+    "inputs": {
+      "car": {
+        "repo": "kirik2606/RAK-Car-Integration",
+        "sha": "bfb95fcab4c15057c2a80ad135caf6342864458e",
+        "version": "2.0.10"
+      },
+      "gateway": {
+        "repo": "kirik2606/RAK-HA-Integration",
+        "sha": "eb46bbaa8c35e9adea39109a93acd18bf2084c84",
+        "version": "2.0.13"
+      },
+      "ha_core": "2026.12.0",
+      "probe": "research/release/tecel_timer_contract.py"
+    },
+    "run_attempt": 1
+  },
+  "release_notes_sha256": "ed2961de0a0828a52962be727691a135762729d4958e8363c1a56991f6bf3822",
+  "draft_id": 492387598,
+  "gates": [
+    {
+      "id": 50988068016,
+      "workflow_id": 463474126,
+      "sha": "bfb95fcab4c15057c2a80ad135caf6342864458e",
+      "branch": "audit/stable-2.0.10-20261221",
+      "jobs": [
+        "core",
+        "validation",
+        "package",
+        "dependencies"
+      ]
+    },
+    {
+      "id": 50996204880,
+      "workflow_id": 463520260,
+      "sha": "0d71d76435813eef929021253952ced82acbe9e8",
+      "branch": "audit/draft-2.0.10-20261221",
+      "jobs": [
+        "preflight",
+        "stage-private-draft"
+      ]
+    }
+  ],
+  "assets": [
+    {
+      "id": 920114123,
+      "name": "rak_car.zip",
+      "size": 129648,
+      "sha256": "edaa63474c15a91539a96353b43501ba84d1fb5816c3a93663507c4b2f1039cc"
+    },
+    {
+      "id": 920114182,
+      "name": "rak_car.zip.sha256",
+      "size": 78,
+      "sha256": "e32b6083e269c9825b3f8de828dba029f9d38f4aba04110185896dc86a042d8b"
+    }
+  ],
+  "launcher_branch": "audit/go-stable-2.0.10-20261221",
+  "release_gate": "EXACT-STABLE-v2.0.10-492387598"
+}
