@@ -18,7 +18,7 @@ from .protocol import RecordParser, ProtocolError
 from .state_model import (TECEL_PHASE_AGE, TecelAutostartObservation, merge_state,
                           tecel_engine_running, tecel_exchange, tecel_stopped_for_start,
                           tecel_retained_stopped_for_start, tecel_manual_start_veto_updates,
-                          TecelRetainedAttempt, TecelRetainedGroup, number_value)
+                          TecelRetainedAttempt, TecelRetainedGroup, number_value, remote_start_whole)
 from .schema_evidence import SchemaEvidence
 from .capabilities import (COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status,
                            retained_primary_start_policy, retained_start_event_veto)
@@ -69,6 +69,10 @@ class RakCarClient:
         self.field_observed_at = {}
         self._tecel_autostart = {}
         self._tecel_timer_observed = {}
+        self._timer_phase_veto = set()
+        self._active_timers = {}
+        self._pending_timers = {}
+        self._extend_veto = set()
         # Consumed retained Start is not rearmed by the watch ACK or a cached
         # replay on this or a later socket in the same running integration.
         self._retained_start_attempts = {}
@@ -132,6 +136,7 @@ class RakCarClient:
         self._manual_watch_lock = asyncio.Lock()
         self._manual_watch_task = None
         self._manual_watch_invocation = None
+        self._timer_watch_floor = None
         self._manual_watch_replay_until = 0.0
         self._command_watch_replay_until = 0.0
         self._initial_watch_not_before = 0.0
@@ -391,6 +396,8 @@ class RakCarClient:
                 deadline = time.monotonic() + 10
                 self._command_refresh_not_before = deadline
                 self._manual_watch_replay_until = deadline
+                self._timer_watch_floor = datetime.now(timezone.utc)
+                self._pending_timers.clear()
                 request = {"type": 1, "invocationId": invocation, "target": "WatchDevice",
                            "arguments": [{"device_ids": list(watched), "keep_offline": True}]}
                 # Use the same bounded socket send as the original watch.
@@ -412,6 +419,8 @@ class RakCarClient:
             return "disabled"
         if command not in COMMANDS:
             return "unsupported_command"
+        if command == "AutolaunchExtend" and device_id in self._extend_veto:
+            return "provider_action_denied"
         if self.access_denied or not self.watch_confirmed or not self._session_discovered or self.websocket is None:
             return "subscription_unavailable"
         if device_id in self._busy_devices:
@@ -564,6 +573,101 @@ class RakCarClient:
                 and 0 <= now-observation.received < TECEL_PHASE_AGE
                 and 0 <= now-sample < TECEL_PHASE_AGE)
 
+    def active_timer_sample(self, device_id):
+        """One selected subscription/run: (whole minutes, original receipt time)."""
+        phase = self._tecel_autostart.get(device_id)
+        timer = self._active_timers.get(device_id)
+        if not self._session_discovered or not self.watch_confirmed or not timer or not phase or phase.phase != "on" or phase.active_since != timer[0]:
+            return None
+        _, minutes, anchor, observed, _, _, _ = timer
+        age = time.monotonic() - anchor
+        return (minutes, observed) if 0 <= age < minutes * 60 else None
+
+    def active_timer_reference(self, device_id):
+        """Conservative source/receipt anchor and original monotonic receipt; not a vehicle measurement."""
+        if self.active_timer_sample(device_id) is None:
+            return None
+        timer = self._active_timers[device_id]
+        return timer[5], timer[6]
+
+    def active_timer_minutes(self, device_id):
+        sample = self.active_timer_sample(device_id)
+        return sample[0] if sample else None
+
+    def _observe_active_timer(self, device_id, patch, phase, exchange, now, received, previous):
+        prior = self._active_timers.get(device_id)
+        raw = remote_start_whole(patch.get("autolaunch_remaining_time"), 1440)
+        repeated_watch = (received < max(self._manual_watch_replay_until, self._command_watch_replay_until)
+                          or self._manual_watch_invocation is not None or self._command_refresh_invocation is not None)
+        replay = repeated_watch or received < self._initial_watch_not_before
+        stamped = exchange is not None and 0 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE
+        if replay and (not stamped or repeated_watch and (
+                self._timer_watch_floor is None or exchange <= self._timer_watch_floor
+                or prior and prior[4] and exchange <= prior[4])):
+            self._pending_timers.pop(device_id, None)
+            if ("autolaunch" in patch and phase and phase.phase in ("starting","on")
+                    and previous.get("remote_start_phase") in ("off","unknown")):
+                self._timer_phase_veto.add(device_id)
+            if not phase or phase.phase not in ("starting", "on"):
+                self._active_timers.pop(device_id, None)
+            return
+        if device_id in self._timer_phase_veto:
+            admitted_phase = ("autolaunch" in patch and phase and phase.ordered(exchange,now)
+                              and ("last_device_exchange_time" not in patch or stamped))
+            if not admitted_phase:
+                return
+            self._timer_phase_veto.discard(device_id)
+        reference = exchange or now
+        anchor = received - (now-reference).total_seconds()
+        if "autolaunch" in patch:
+            pending = self._pending_timers.pop(device_id, None)
+            if (pending and "autolaunch_remaining_time" not in patch and phase and phase.phase in ("starting", "on")
+                    and phase.received == received and exchange == pending[0]):
+                self._active_timers[device_id] = (phase.active_since, pending[1], pending[2], pending[3], exchange, exchange, pending[4])
+                return
+        elif "autolaunch_remaining_time" in patch and (phase is None or phase.phase not in ("starting","on")):
+            self._pending_timers.pop(device_id,None)
+            if raw and exchange is not None and 0 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE and (
+                    phase is None or phase.exchange is not None and exchange > phase.exchange):
+                self._pending_timers[device_id]=(exchange,raw,anchor,now,received)
+        if phase is None or phase.phase not in ("starting", "on"):
+            self._active_timers.pop(device_id, None)
+            return
+        if prior and prior[0] != phase.active_since:
+            if (phase.phase == "on" and previous.get("remote_start_phase") == "on"
+                    and patch.get("autolaunch") == "EnabledStarted" and 0 <= received-prior[2] < prior[1]*60):
+                # The same uninterrupted countdown can survive a newly stamped ON.
+                prior = self._active_timers[device_id] = (phase.active_since,*prior[1:])
+            else:
+                self._active_timers.pop(device_id, None)
+                prior = None
+        if "autolaunch_remaining_time" not in patch:
+            return
+        if "last_device_exchange_time" in patch and (not stamped
+                or not phase.ordered(exchange, now) or prior and prior[4] and exchange < prior[4]):
+            return
+        value = remote_start_whole(patch["autolaunch_remaining_time"], 1440)
+        if not value:
+            self._active_timers.pop(device_id, None)
+            return
+        if prior and prior[1] == value:
+            return  # same value on a renewed Watch is not another receipt
+        continuing = bool(prior and 0 <= received-prior[2] < prior[1]*60
+                          and value != prior[1] and (not replay or stamped))
+        new_evidence = (0 <= received-phase.received < TECEL_PHASE_AGE
+                        and (exchange is not None or previous.get("autolaunch_remaining_time") != value))
+        if not continuing and not new_evidence:
+            return
+        self._active_timers[device_id] = (phase.active_since, value, anchor, now, exchange or (prior[4] if prior else None), reference, received)
+
+    async def send_gateway_extension(self, device_id, authorize):
+        # The gateway rechecks the exact session, entity, ACL and client binding.
+        # No await or queue between validation and send_command's own busy claim.
+        if (not callable(authorize) or authorize() is not True
+                or not self.additional_command_ready(device_id, "AutolaunchExtend")):
+            return False
+        return await self.send_command(device_id, "AutolaunchExtend")
+
     def supports_command(self, device_id, command):
         if command in PRIMARY_COMMANDS:
             return True
@@ -574,7 +678,9 @@ class RakCarClient:
                     and capability_status(device.get("possible_commands"), command) == "allowed")
 
     def additional_command_ready(self, device_id, command):
-        return command in EXTRA_TARGETS and self.command_available(device_id, command)
+        return (command in EXTRA_TARGETS and self.command_available(device_id, command)
+                and (command != "AutolaunchExtend" or device_id not in self._extend_veto
+                     and self.active_timer_minutes(device_id) is not None))
 
 
     def command_available(self, device_id, command):
@@ -631,6 +737,8 @@ class RakCarClient:
             invocation = str(self.invocation_counter)
             self._command_refresh_invocation = invocation
             self._command_watch_replay_until = time.monotonic() + 10
+            self._timer_watch_floor = datetime.now(timezone.utc)
+            self._pending_timers.clear()
             args = {"device_ids": [d["device_id"] for d in self.devices]}
             if economy:
                 args["keep_offline"] = True
@@ -763,8 +871,16 @@ class RakCarClient:
         event = arguments[0]
         device_id, patch = event.get("device_id"), event.get("device_state")
         if (not self._session_discovered or type(device_id) is not int
-                or not isinstance(patch, dict) or not patch
                 or device_id not in {d["device_id"] for d in self.devices}):
+            return
+        for record in (event, patch):
+            if not isinstance(record, dict):
+                continue
+            rights, caps = record.get("permissions"), record.get("possible_commands")
+            if ((isinstance(rights,dict) and "Control" in rights and rights["Control"] is not True)
+                    or capability_status(caps,"AutolaunchExtend") in {"denied","not_listed"}):
+                self._extend_veto.add(device_id)
+        if not isinstance(patch,dict) or not patch:
             return
         # EventObject cannot promote rights. A newer explicit restriction may
         # only revoke this retained lane until authenticated rediscovery.
@@ -807,7 +923,7 @@ class RakCarClient:
         # Only exact owner-verified Tecel values may populate the normalized
         # wire fields. These keys are never accepted directly from an event.
         patch = {key: value for key, value in patch.items()
-                 if key not in {"remote_start", "remote_start_phase"}}
+                 if key not in {"remote_start", "remote_start_phase", "remote_start_remaining_minutes"}}
         exchange = tecel_exchange(patch.get("last_device_exchange_time"))
         phase = self._tecel_autostart.get(device_id)
         if "autolaunch" in patch:
@@ -816,6 +932,7 @@ class RakCarClient:
                 # Matching receipt times are part of the additive HA contract.
                 patch["remote_start_phase"] = phase.phase
                 patch["remote_start"] = {"off": False, "on": True}.get(phase.phase)
+        self._observe_active_timer(device_id, patch, phase, exchange, now, received, previous)
         if "autolaunch_remaining_time" in patch:
             if phase is None or phase.ordered(exchange, now):
                 if ("autolaunch_remaining_time" not in previous
@@ -1000,6 +1117,10 @@ class RakCarClient:
             self._retained_start_groups.clear()
             self._retained_start_veto.clear()
             self._manual_start_generation.clear()
+        self._pending_timers.clear()
+        self._active_timers.clear()
+        self._timer_phase_veto.clear()
+        self._extend_veto.clear()
         self.devices = devices
         self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
         _LOGGER.info("Tecel: device discovery succeeded (%d devices)", len(devices))
@@ -1067,6 +1188,7 @@ class RakCarClient:
             manual.cancel()
             await asyncio.gather(manual, return_exceptions=True)
         self._manual_watch_invocation = None
+        self._timer_watch_floor = None
         self._manual_watch_replay_until = 0.0
         self._command_watch_replay_until = 0.0
         task, self._command_refresh_task = self._command_refresh_task, None
@@ -1085,6 +1207,10 @@ class RakCarClient:
         self.field_observed_monotonic = {}
         self._tecel_autostart.clear()
         self._tecel_timer_observed.clear()
+        self._active_timers.clear()
+        self._timer_phase_veto.clear()
+        self._pending_timers.clear()
+        self._extend_veto.clear()
         self._retained_start_baseline.clear()
         self._retained_start_groups.clear()
         self._retained_start_veto.clear()

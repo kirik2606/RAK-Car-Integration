@@ -310,8 +310,6 @@ class CustomSensorOptionsFlow(config_entries.OptionsFlowWithReload):
         menu = ["add_custom_sensor"]
         if self._definitions():
             menu.extend(["edit_custom_sensor", "delete_custom_sensor"])
-        if self.config_entry.data.get("provider", "prizrak") == "prizrak" and self._vehicles():
-            menu.append("tecel_timer_minutes")
         return self.async_show_menu(step_id="init", menu_options=menu)
 
     async def async_step_tecel_timer_minutes(self, user_input=None):

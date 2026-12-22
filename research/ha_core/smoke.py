@@ -13,7 +13,6 @@ from homeassistant.core import HomeAssistant, Context
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from custom_components import rak_car
-from custom_components.rak_car.const import CONF_TECEL_REMOTE_START_MINUTES_VERIFIED
 from custom_components.rak_car.coordinator import RakCarDataUpdateCoordinator
 from custom_components.rak_car.sensor import RakCarSensor
 from custom_components.rak_car.binary_sensor import RakCarBinarySensor
@@ -222,46 +221,11 @@ async def run():
         diag = await async_get_config_entry_diagnostics(hass, SimpleNamespace(entry_id="test"))
         assert "synthetic" not in repr(diag).lower()
         assert diag["physical_confirmation_available"] is False
-        # No field shape/size or unit is guessed for unconfirmed cars.
+        # No configuration or manual unit confirmation is needed.
         opt_entry = ConfigEntry(
-            data={}, options={CONF_TECEL_REMOTE_START_MINUTES_VERIFIED: ["1"]},
-            discovery_keys=MappingProxyType({}), domain="rak_car", minor_version=1,
-            source="user", subentries_data=None, title="Synthetic calibration",
-            unique_id=None, version=1,
-        )
-        calibrated = RakCarDataUpdateCoordinator(hass, client, opt_entry)
-        src = "autolaunch_remaining_time"
-        dst = "remote_start_remaining_minutes"
-        for car in (1, 2):
-            client.field_observed_at[car] = {src: now}
-            client.field_observed_monotonic[car] = {src: monotonic()}
-            calibrated.handle_device_update(car, {"connection_state": "Connected", src: 20})
-        assert calibrated.devices[1][dst] == 20
-        assert dst not in calibrated.devices[2]
-        timer = RakCarSensor(calibrated, 1, "Synthetic", "Test", dst, "Timer", "min",
-                             None, None, dst, None)
-        assert timer.native_value == 20 and timer.native_unit_of_measurement == "min"
-        assert timer.extra_state_attributes["field_observed_at"] == now.isoformat()
-        assert timer.extra_state_attributes["vehicle_measured_at"] is None
-        client.field_observed_at[1][src] = now + timedelta(seconds=1)
-        client.field_observed_monotonic[1][src] += 1
-        calibrated.handle_device_update(1, {"connection_state": "Connected", src: 20})
-        calibrated._flush(1)
-        assert timer.extra_state_attributes["field_observed_at"] == now.isoformat()
-        calibrated.handle_device_update(1, {"connection_state": "Connected", src: 19})
-        assert timer.native_value == 19
-        assert timer.extra_state_attributes["field_observed_at"] == (now + timedelta(seconds=1)).isoformat()
-        calibrated.handle_device_update(1, {"connection_state": "Connected", src: None})
-        assert timer.native_value is None and not timer.available
-        client.field_observed_at[1]["remote_start"] = now
-        client.field_observed_monotonic[1]["remote_start"] = monotonic()
-        calibrated.handle_device_update(1, {"connection_state": "Connected", "remote_start": False})
-        launch = RakCarBinarySensor(calibrated, 1, "Synthetic", "Test", "remote_start",
-                                    "Remote Start", None, "remote_start")
-        assert launch.available and launch.is_on is False
-        calibrated.handle_device_update(1, {"connection_state": "Connected", "remote_start": True})
-        assert launch.is_on is True
-        calibrated.handle_disconnect()
+            data={}, options={}, discovery_keys=MappingProxyType({}), domain="rak_car", minor_version=1,
+            source="user", subentries_data=None, title="Synthetic timer", unique_id=None, version=1)
+        src, dst = "autolaunch_remaining_time", "remote_start_remaining_minutes"
         # Real event -> coordinator -> actual HA entities, not fabricated wire state.
         phase_client = RakCarClient("synthetic@example.invalid", "synthetic",
                                     lambda device, snapshot: phase_co.handle_device_update(device, snapshot))
@@ -288,9 +252,22 @@ async def run():
             assert mode.extra_state_attributes["field_observed_at"] == session.extra_state_attributes["field_observed_at"]
             assert mode.extra_state_attributes["vehicle_measured_at"] is None
             assert minutes.native_value == (20 if active is True else None)
+        original = minutes.extra_state_attributes["field_observed_at"]
+        phase_client.handle_event_object([{"device_id": 1, "device_state": {src: 20}}])
+        phase_co._flush(1)
+        assert minutes.extra_state_attributes["field_observed_at"] == original
+        for raw in (19.0, 18.0, 1):
+            phase_client.handle_event_object([{"device_id": 1, "device_state": {src: raw}}])
+            phase_co._flush(1)
+            assert minutes.native_unit_of_measurement == "min" and minutes.native_value == int(raw)
+            assert minutes.extra_state_attributes["vehicle_measured_at"] is None
+            assert minutes.extra_state_attributes["field_observed_at"] == phase_client.active_timer_sample(1)[1].isoformat()
+        phase_client.handle_event_object([{"device_id": 1, "device_state": {src: None}}])
+        phase_co._flush(1)
+        assert minutes.native_value is None and not minutes.available
         phase_co.handle_disconnect()
         assert not mode.available and not session.available
-        print("PASS: verified Tecel timer display only, field clocks and all three remote start phases")
+        print("PASS: automatic Tecel whole-minute entity, per-field clocks and all three remote start phases")
         # The exact-runtime Docker test deliberately does not start HA networking.
         # Only the injected HTTP session is fake; the provider projection and entities are real.
         with patch("custom_components.rak_car.provider_clients.async_get_clientsession", return_value=object()):

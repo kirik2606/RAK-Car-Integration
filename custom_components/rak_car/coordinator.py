@@ -47,9 +47,10 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                                                  if isinstance(item, (str, int))) if isinstance(choices, list) else frozenset()
 
     def tecel_minutes_verified(self, device_id):
-        """Per-vehicle display calibration confirmed by the owner, never a permission."""
+        """Native Tecel minutes; preserve optional legacy-adapter calibration."""
         return (getattr(self.client, "command_session_independent", False) is True
-                and str(device_id) in self._tecel_minutes_vehicles)
+                and (callable(getattr(self.client, "active_timer_minutes", None))
+                     or str(device_id) in self._tecel_minutes_vehicles))
 
     @callback
     def async_add_catalog_listener(self, listener):
@@ -129,20 +130,23 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         measured = dict(getattr(self.client, "field_measured_at", {}).get(device_id, {}))
         if self.tecel_minutes_verified(device_id):
             raw_key, key = "autolaunch_remaining_time", "remote_start_remaining_minutes"
-            remaining = remote_start_whole(state.get(raw_key), 1440)
-            current_timer = getattr(self.client, "tecel_timer_current", lambda _device: True)
-            if (remaining is not None and raw_key in observed and raw_key in received
-                    and current_timer(device_id)):
-                state[key] = remaining
-                # A cached copy or repeated timer reading is not a new sample.
-                if (previous is not None and previous.get(key) == remaining
-                        and key in self.observed.get(device_id, {})
-                        and key in self.observed_monotonic.get(device_id, {})):
-                    observed[key] = self.observed[device_id][key]
-                    received[key] = self.observed_monotonic[device_id][key]
-                else:
-                    observed[key] = observed[raw_key]
-                    received[key] = received[raw_key]
+            native = getattr(self.client, "active_timer_sample", None)
+            if callable(native):
+                sample = native(device_id)
+                ref = self.client.active_timer_reference(device_id) if sample else None
+                if sample and ref:
+                    # Use the accepted sample, not the latest raw/Watch replay in the entity catalog.
+                    state[key], observed[key] = sample
+                    received[key] = ref[1]
+            else:
+                remaining = remote_start_whole(state.get(raw_key), 1440)
+                if remaining is not None and raw_key in observed and raw_key in received:
+                    state[key] = remaining
+                    if previous is not None and previous.get(key) == remaining and key in self.observed.get(device_id, {}):
+                        observed[key] = self.observed[device_id][key]
+                        received[key] = self.observed_monotonic[device_id][key]
+                    else:
+                        observed[key], received[key] = observed[raw_key], received[raw_key]
         self._pending[device_id] = (state, observed, received, measured)
         immediate = previous is None or any(
             previous.get(key) != state.get(key) or (key in previous) != (key in state)

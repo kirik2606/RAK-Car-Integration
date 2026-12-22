@@ -221,6 +221,131 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
         self.patch(autolaunch_remaining_time=19)
         self.assertTrue(self.client.tecel_timer_current(42))
 
+    async def test_exact_remote_timer_and_one_guarded_extension(self):
+        # Actual EventObject shape from a synthetic subscribed device; fake socket only.
+        self.client.devices[0]["permissions"] = {"Control": True}
+        self.patch(autolaunch="EnabledStarted", autolaunch_remaining_time=19.0)
+        self.assertEqual(self.client.active_timer_minutes(42), 19)
+        self.monotonic_now += 60
+        self.patch(autolaunch_remaining_time=18.0)
+        self.assertEqual(self.client.active_timer_minutes(42), 18)
+        self.assertIsNone(self.client.active_timer_minutes(43))
+        self.assertFalse(await self.client.send_gateway_extension(43, lambda: True))
+        self.assertFalse(await self.client.send_gateway_extension(42, lambda: False))
+        self.patch(autolaunch_remaining_time=1)
+        self.assertEqual(self.client.active_timer_minutes(42), 1)
+        send = asyncio.create_task(self.client.send_gateway_extension(42, lambda: True))
+        await asyncio.sleep(0)
+        self.assertEqual([x["target"] for x in self.socket.sent], ["AutolaunchProlongate"])
+        frame = self.socket.sent[0]
+        self.assertEqual(frame["arguments"], [{"device_id": 42}])
+        self.assertFalse(await self.client.send_gateway_extension(42, lambda: True))
+        await self.client._handle_record({"type": 3, "invocationId": frame["invocationId"],
+                                          "result": {"success": False}})
+        self.assertFalse(await send)
+        self.assertEqual(len(self.socket.sent), 1)
+        self.patch(autolaunch="EnabledNormalStop")
+        self.assertIsNone(self.client.active_timer_minutes(42))
+        self.assertFalse(await self.client.send_gateway_extension(42, lambda: True))
+
+    def test_progressing_minutes_survive_quiet_phase_without_refreshing_its_clock(self):
+        self.patch(autolaunch="EnabledStarted", autolaunch_remaining_time=19)
+        stamp = self.client.field_observed_monotonic[42]["remote_start_phase"]
+        for number in (18, 17, 16, 15):
+            self.monotonic_now += 60
+            self.patch(autolaunch_remaining_time=number)
+            self.assertEqual(self.client.active_timer_minutes(42), number)
+        self.assertEqual(self.client.field_observed_monotonic[42]["remote_start_phase"], stamp)
+        self.assertFalse(self.client.manual_command_available(42, "AutolaunchOff"))
+        self.monotonic_now += 15*60+1
+        self.patch(autolaunch_remaining_time=14)
+        self.assertIsNone(self.client.active_timer_minutes(42))
+
+    async def test_acl_only_revocation_and_reverse_order_same_exchange(self):
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.patch(autolaunch_remaining_time=19.0, last_device_exchange_time=stamp)
+        self.assertIsNone(self.client.active_timer_minutes(42))
+        self.patch(autolaunch="EnabledStarted", last_device_exchange_time=stamp)
+        self.assertEqual(self.client.active_timer_minutes(42), 19)
+        self.client.handle_event_object([{"device_id": 42,"permissions":{"Control":False}}])
+        self.assertFalse(self.client.command_available(42,"AutolaunchExtend"))
+        self.assertFalse(await self.client.send_gateway_extension(42,lambda:True))
+        self.assertEqual(self.socket.sent, [])
+        self.assertEqual(self.client.active_timer_minutes(42), 19)
+
+    async def test_reissued_watch_cannot_seed_or_replace_a_timer(self):
+        for kind in ("manual","post"):
+            with self.subTest(watch=kind):
+                c=self.client
+                self.monotonic_now+=30
+                self.patch(autolaunch="EnabledNormalStop")
+                self.patch(autolaunch="EnabledStarted")
+                if kind=="manual":
+                    self.assertEqual(await c.async_request_vehicle_refresh(42,lambda:True),"accepted")
+                    await c._manual_watch_task
+                else:
+                    async def no_wait(_): pass
+                    c._command_refresh_targets[42]=("GuardOn",self.monotonic_now)
+                    with patch.object(client_module.asyncio,"sleep",no_wait):
+                        await c._refresh_after_command(self.socket)
+                last=self.socket.sent[-1]
+                self.assertEqual(last["target"],"WatchDevice")
+                await c._handle_record({"type":3,"invocationId":last["invocationId"],"result":True})
+                self.patch(autolaunch_remaining_time=19)
+                self.assertIsNone(c.active_timer_minutes(42))
+                self.assertFalse(c.additional_command_ready(42,"AutolaunchExtend"))
+                self.monotonic_now+=11
+                self.patch(autolaunch_remaining_time=18)
+                self.assertEqual(c.active_timer_minutes(42),18)
+
+    async def test_watch_echo_does_not_replace_already_accepted_receipt_or_reopen_off(self):
+        c=self.client
+        self.patch(autolaunch="EnabledStarted",autolaunch_remaining_time=19)
+        stamp=c.active_timer_sample(42)
+        self.assertEqual(await c.async_request_vehicle_refresh(42,lambda:True),"accepted")
+        await c._manual_watch_task
+        ack=self.socket.sent[-1]
+        await c._handle_record({"type":3,"invocationId":ack["invocationId"],"result":True})
+        for v in (18, 30, None, 19):
+            self.patch(autolaunch_remaining_time=v)
+            self.assertEqual(c.active_timer_sample(42),stamp)
+        self.monotonic_now+=180
+        self.patch(autolaunch_remaining_time=20)
+        self.assertEqual(c.active_timer_minutes(42),20)
+        self.patch(autolaunch="EnabledNormalStop")
+        self.assertEqual(await c.async_request_vehicle_refresh(42,lambda:True),"accepted")
+        await c._manual_watch_task
+        await c._handle_record({"type":3,"invocationId":self.socket.sent[-1]["invocationId"],"result":True})
+        self.patch(autolaunch="EnabledStarted",autolaunch_remaining_time=19)
+        self.monotonic_now+=11
+        self.patch(autolaunch_remaining_time=18)
+        self.assertIsNone(c.active_timer_sample(42))
+
+    def test_age_of_stamped_and_reverse_stamped_timer_includes_source_delay(self):
+        old=(datetime.now(timezone.utc)-timedelta(seconds=70)).isoformat()
+        self.patch(autolaunch="EnabledStarted", autolaunch_remaining_time=1,last_device_exchange_time=old)
+        self.assertIsNone(self.client.active_timer_minutes(42))
+        self.patch(43,autolaunch_remaining_time=1,last_device_exchange_time=old)
+        self.patch(43,autolaunch="EnabledStarted",last_device_exchange_time=old)
+        self.assertIsNone(self.client.active_timer_minutes(43))
+
+    async def test_extension_cannot_borrow_a_previous_session_timer_or_a_grant(self):
+        self.patch(autolaunch="EnabledStarted", autolaunch_remaining_time=19.0)
+        self.client.devices[0]["possible_commands"] = {"autolaunchProlongate": False}
+        self.assertFalse(await self.client.send_gateway_extension(42, lambda: True))
+        self.client.devices[0]["possible_commands"] = {"autolaunchProlongate": True}
+        self.client.devices[0]["permissions"] = {"Control": False}
+        self.assertFalse(await self.client.send_gateway_extension(42, lambda: True))
+        self.client.devices[0]["permissions"] = {"Control": True}
+        self.patch(autolaunch="EnabledNormalStop")
+        self.patch(autolaunch="EnabledStarted")
+        self.assertIsNone(self.client.active_timer_minutes(42))
+        for bad in (None, 0, False, "18", 1.5, 1441):
+            self.patch(autolaunch_remaining_time=bad)
+            self.assertIsNone(self.client.active_timer_minutes(42))
+            self.assertFalse(await self.client.send_gateway_extension(42, lambda: True))
+        self.assertEqual(self.socket.sent, [])
+
     def test_preexisting_native_extension_is_dedicated_and_capability_gated(self):
         self.assertTrue(self.client.command_available(42, "AutolaunchExtend"))
         self.client.devices[0]["possible_commands"].remove("AutolaunchProlongate")
