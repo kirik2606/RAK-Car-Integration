@@ -36,6 +36,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self._flushes = {}
         self._age_timer = None
         self._stale = set()
+        self._expired_zont_gps = set()
         self._connection_epoch = {}
         self.published_events = 0
         self.coalesced_events = 0
@@ -62,6 +63,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self._catalog = deepcopy([d for d in devices if str(d["device_id"]) not in self._hidden_devices])
         for listener in tuple(self._catalog_listeners):
             listener()
+
+    def device_visible(self, device_id):
+        return str(device_id) not in self._hidden_devices
 
     @callback
     def hide_device(self, device_id):
@@ -189,6 +193,10 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         measured_threshold = dt_util.utcnow() - timedelta(seconds=max_age)
         expired_measurements = {(device, key) for device, fields in self.measured.items()
                                 for key, stamp in fields.items() if stamp <= measured_threshold}
+        # A map pin with an expired source fix must disappear at the age tick,
+        # even if the device was already offline and its quality was already stale.
+        if getattr(self.client, "provider", None) == "zont":
+            self._expired_zont_gps = {k for k in expired_measurements if k[1] in ("geo.lat", "geo.lon")}
         # Tecel connection_state describes an active vehicle session, not
         # the age of individual observations. Keep the original receipt time
         # and the age expiry; never upgrade it to verified physical data.
@@ -208,9 +216,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
     @callback
     def _check_age(self):
         self._age_timer = None
-        old = self._stale
+        old = self._stale, self._expired_zont_gps
         self._recompute_stale()
-        if old != self._stale:
+        if old != (self._stale, self._expired_zont_gps):
             self.async_set_updated_data(self.devices)
         if self.devices:
             self._age_timer = self.hass.loop.call_later(AGE_CHECK_SECONDS, self._check_age)
@@ -231,7 +239,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
 
     def field_available(self, device_id, key):
         state = self.devices.get(device_id)
-        if state is None:
+        if state is None or (device_id, key) in self._expired_zont_gps:
             return False
         if key in {"last_update", "last_device_exchange_time", "serial_no"}:
             return True

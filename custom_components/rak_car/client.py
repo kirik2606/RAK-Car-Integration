@@ -724,27 +724,23 @@ class RakCarClient:
             self._command_refresh_task = asyncio.create_task(self._refresh_after_command(self.websocket))
 
     async def _refresh_after_command(self, socket):
-        # Foreground-style subscription during a bounded post-command observation.
-        # Preserve the full watch set and restore economy mode; never replay a command.
-        boosted = False
-
+        # Keep the existing HA subscription economical on every request.
+        # A second WatchDevice is not evidence that an active watch was undone.
         def current():
             return (self.websocket is socket and self.watch_confirmed
                     and not self.access_denied and self.watch_invocation_id is None)
 
-        async def renew(economy):
+        async def renew():
             self.invocation_counter += 1
             invocation = str(self.invocation_counter)
             self._command_refresh_invocation = invocation
             self._command_watch_replay_until = time.monotonic() + 10
             self._timer_watch_floor = datetime.now(timezone.utc)
             self._pending_timers.clear()
-            args = {"device_ids": [d["device_id"] for d in self.devices]}
-            if economy:
-                args["keep_offline"] = True
+            args = {"device_ids": [d["device_id"] for d in self.devices], "keep_offline": True}
             request = {"type": 1, "invocationId": invocation, "target": "WatchDevice",
                        "arguments": [args]}
-            self.event_log.add("command_refresh_restore" if economy else "command_refresh_sent")
+            self.event_log.add("command_refresh_sent")
             try:
                 await asyncio.wait_for(socket.send(json.dumps(request) + "\x1e"), 5)
             except (TimeoutError, OSError, CloudError, ConnectionClosed):
@@ -759,23 +755,14 @@ class RakCarClient:
             if deadline <= time.monotonic():
                 return
             self._command_refresh_not_before = time.monotonic() + 10
-            boosted = True
-            await renew(False)
-            # Keep the existing foreground subscription for the entire bounded
-            # command window, even if an individual target changes immediately.
+            await renew()
+            # Keep observing the normal push stream; the optional renewal did not
+            # change subscription mode, so no restore or command retry is needed.
             await asyncio.sleep(max(0, deadline - time.monotonic()))
-        except asyncio.CancelledError:
-            # Disconnect closes the old subscription, so no restore on that socket.
-            boosted = False
-            raise
         finally:
-            try:
-                if boosted and current():
-                    await renew(True)
-            finally:
-                self._command_refresh_task = None
-                if self._command_refresh_targets and current():
-                    self._command_refresh_task = asyncio.create_task(self._refresh_after_command(socket))
+            self._command_refresh_task = None
+            if self._command_refresh_targets and current():
+                self._command_refresh_task = asyncio.create_task(self._refresh_after_command(socket))
 
     async def send_command(self, device_id, command, timeout=9.0, *, manual=False, retained_start=False,
                            proof_generation=None, manual_tecel_generation=None, gateway_authorized=None):

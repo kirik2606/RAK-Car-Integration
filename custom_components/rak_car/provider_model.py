@@ -340,6 +340,34 @@ def zont_state(device, online):
     return out
 
 
+def latest_zont_gps(response, now, max_age):
+    """Last recent GNSS fix only, not a cell, stationary setting, event, or route."""
+    if not isinstance(response, dict) or response.get("ok") is not True:
+        return None
+    rows = response.get("gps")
+    if not isinstance(rows, list) or not 0 < len(rows) <= 4096:
+        return None
+    stamp = latest = None
+    for row in rows:
+        if not isinstance(row, list) or len(row) < 5 or type(row[0]) is not int:
+            return None
+        clock, lon, lat, _, source = row[:5]
+        if clock > 0:
+            at = clock
+        elif clock < 0 and stamp is not None:
+            at = stamp - clock
+        else:
+            return None
+        if at > now or (stamp is not None and at <= stamp):
+            return None
+        stamp = at
+        lat, lon = num(lat), num(lon)
+        latest = ((stamp, lat, lon) if type(source) is int and source == 0
+                  and lat is not None and -90 <= lat <= 90
+                  and lon is not None and -180 <= lon <= 180 else None)
+    return latest if latest and now - latest[0] < max_age else None
+
+
 def latest_zont_voltage(response, now, max_age=660):
     """Decode the documented ztc_state.voltage Delta-time Array.
 

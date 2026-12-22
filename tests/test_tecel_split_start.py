@@ -126,14 +126,14 @@ class SplitStartTests(IsolatedAsyncioTestCase):
         self.assertIsNone(self.client.retained_manual_start_proof(42))
         self.assertEqual(len(self.socket.sent), 1)
 
-    async def test_post_command_boost_and_restore_are_not_provider_proof(self):
+    async def test_post_command_economy_renewal_is_not_provider_proof(self):
         self.anchor()
         self.client._command_refresh_targets[42] = ("GuardOn", self.monotonic_now)
         async def no_wait(_):
             return
         with patch.object(fixture.client_module.asyncio, "sleep", no_wait):
             await self.client._refresh_after_command(self.socket)
-        self.assertEqual([frame["target"] for frame in self.socket.sent], ["WatchDevice", "WatchDevice"])
+        self.assertEqual([frame["target"] for frame in self.socket.sent], ["WatchDevice"])
         last = self.socket.sent[-1]
         await self.client._handle_record({"type":3, "invocationId":last["invocationId"], "result":True})
         self.finish()

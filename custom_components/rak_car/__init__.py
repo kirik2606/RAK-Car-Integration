@@ -106,6 +106,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Store client in coordinator
     coordinator.client = client
+    if provider == "zont":
+        client.location_device_visible = coordinator.device_visible
 
     # Store coordinator
     hass.data.setdefault(DOMAIN, {})

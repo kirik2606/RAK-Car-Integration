@@ -20,7 +20,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
 from .provider_model import (
-    COMMANDS, PROVIDERS, extension_allowed, latest_zont_voltage, pandora_state,
+    COMMANDS, PROVIDERS, extension_allowed, latest_zont_gps, latest_zont_voltage, pandora_state,
     starline_activity, starline_activity_fresh, starline_boolean, starline_command_payloads,
     starline_new_timer_sample, starline_obd_v3, starline_state, starline_status,
     starline_timer_sample, with_lock_fallback, zont_command, zont_heater_allowed, zont_start_blocked, zont_state,
@@ -1036,6 +1036,40 @@ class StarlineClient(ExternalClient):
 class ZontClient(ExternalClient):
     """Documented ZONT v1 vehicle states with v3 catalog and online status."""
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.location_device_visible = lambda _key: False  # Configured HA entry only.
+        self._gps_watermarks = {}  # Source UTC clocks only, not a route or positions.
+
+    def _lost(self):
+        self._gps_watermarks.clear()
+        super()._lost()
+
+    def publish(self, records, *, fresh=None):
+        for key in self._gps_watermarks.keys() - records.keys():
+            self._gps_watermarks.pop(key)
+        super().publish(records, fresh=fresh)
+
+    def _publish_one(self, key, record, *, fresh=None):
+        # Even a normal HTTP poll must not make a repeated source fix look new.
+        state = record[1]
+        measured = self.field_measured_at.get(key, {})
+        stamp = measured.get("geo.lat")
+        if "geo" in state and stamp is not None:
+            previous = self._gps_watermarks.get(key)
+            if previous is not None and stamp <= previous:
+                if stamp != previous or self.device_states.get(key, {}).get("geo") != state["geo"]:
+                    state.pop("geo")
+                    measured.pop("geo.lat", None)
+                    measured.pop("geo.lon", None)
+                elif fresh is None:
+                    fresh = leaves(state).keys() - {"geo.lat", "geo.lon"}
+                else:
+                    fresh = set(fresh) - {"geo.lat", "geo.lon"}
+            else:
+                self._gps_watermarks[key] = stamp
+        super()._publish_one(key, record, fresh=fresh)
+
     def command_availability_reason(self, device_id, command):
         reason = super().command_availability_reason(device_id, command)
         if reason != "available":
@@ -1109,33 +1143,58 @@ class ZontClient(ExternalClient):
             key, record = self.record(raw_id, raw.get("name") or current.get("name"), model,
                                       state, commands, raw_id)
             records[key] = record
-        # The public API documents battery voltage in ztc_state history.
-        # Batch all vehicle IDs into one bounded read per normal poll.
-        # Do not request physical updates from the vehicle.
+        # Only the existing scheduled account poll can fetch location. Never
+        # expand a manual refresh/config-validation request into GPS/history.
         self.field_measured_at = {}
         if records:
             now = int(time())
             requests = [{"device_id": int(record[3]), "data_types": ["ztc_state"],
                          "mintime": now - self.max_observation_age, "maxtime": now}
                         for record in records.values()]
+            include_gps = self._provider_polling and self._manual_telemetry_authorize is None
+            gps_slots = {}
+            if include_gps:
+                # One HTTP batch. A failed per-car GPS subresponse cannot mask voltage.
+                for key, req in zip(records, tuple(requests)):
+                    if self.location_device_visible(key) and str(req["device_id"]) in metadata:
+                        gps_slots[key] = len(requests)
+                        requests.append(dict(req, data_types=["gps"]))
+            else:
+                for key, record in records.items():
+                    old = self.device_states.get(key, {}).get("geo")
+                    stamp = self._gps_watermarks.get(key)
+                    if self.location_device_visible(key) and record[3] in metadata and old is not None and stamp and 0 <= now - stamp.timestamp() < self.max_observation_age:
+                        record[1]["geo"] = dict(old)
+                        self.field_measured_at[key] = {"geo.lat": stamp, "geo.lon": stamp}
             try:
                 history = await self._request("POST", "load_data", json={"requests": requests})
             except (InvalidCredentials, TokenRejected, AccessDenied):
                 raise
             except CloudError as exc:
-                # History is optional: keep the successful core read, but
-                # honor Retry-After for future polling, reconciliation and commands.
                 if exc.retry_after:
                     self._respect_provider_cooldown(exc.retry_after)
             else:
-                by_id = {str(item.get("device_id")): item for item in history["responses"]
-                         if isinstance(item, dict)}
+                responses = history["responses"]
+                by_id = {str(item.get("device_id")): item for item in responses
+                         if isinstance(item, dict) and "ztc_state" in item}
                 for key, record in records.items():
                     measurement = latest_zont_voltage(by_id.get(record[3]), now, self.max_observation_age)
                     if measurement is not None:
                         stamp, voltage = measurement
                         record[1]["accum_voltage"] = voltage
-                        self.field_measured_at[key] = {"accum_voltage": datetime.fromtimestamp(stamp, timezone.utc)}
+                        self.field_measured_at.setdefault(key, {})["accum_voltage"] = datetime.fromtimestamp(stamp, timezone.utc)
+                    if key not in gps_slots or not self.location_device_visible(key) or len(responses) != len(requests):
+                        continue
+                    # Documented positional response AND exact selected numeric ID.
+                    row = responses[gps_slots[key]]
+                    if not isinstance(row, dict) or type(row.get("device_id")) is not int or row["device_id"] != int(record[3]):
+                        continue
+                    fix = latest_zont_gps(row, now, self.max_observation_age)
+                    if fix is not None:
+                        seconds, lat, lon = fix
+                        stamp = datetime.fromtimestamp(seconds, timezone.utc)
+                        record[1]["geo"] = {"lat": lat, "lon": lon}
+                        self.field_measured_at.setdefault(key, {}).update({"geo.lat": stamp, "geo.lon": stamp})
         return records
 
     async def _read_guard_state(self, targets, before):
