@@ -1,0 +1,58 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.9",
+  "prior_id": 490900312,
+  "prior_sha": "b2564b6db9db27ebd58b0ca6320597f817478064",
+  "tag": "v2.0.10",
+  "version": "2.0.10",
+  "title": "RAK Car Integration 2.0.10",
+  "branch": "audit/stable-2.0.10-20261221",
+  "head_sha": "bfb95fcab4c15057c2a80ad135caf6342864458e",
+  "asset": "rak_car.zip",
+  "asset_size": 129648,
+  "asset_sha256": "edaa63474c15a91539a96353b43501ba84d1fb5816c3a93663507c4b2f1039cc",
+  "notes_at_candidate": "docs/RELEASE_2.0.10.md",
+  "pairing": {
+    "run_id": 50994248861,
+    "workflow_id": 463477582,
+    "sha": "44887c4679059caed44b73adcce236ff91d265d5",
+    "branch": "audit/pair-car-gateway-2.0.10-20261221",
+    "workflow_file": "pair-car-gateway-2.0.10.yml",
+    "jobs": [
+      "car-gateway-pair"
+    ],
+    "inputs": {
+      "car": {
+        "repo": "kirik2606/RAK-Car-Integration",
+        "sha": "bfb95fcab4c15057c2a80ad135caf6342864458e",
+        "version": "2.0.10"
+      },
+      "gateway": {
+        "repo": "kirik2606/RAK-HA-Integration",
+        "sha": "eb46bbaa8c35e9adea39109a93acd18bf2084c84",
+        "version": "2.0.13"
+      },
+      "ha_core": "2026.12.0",
+      "probe": "research/release/tecel_timer_contract.py"
+    },
+    "run_attempt": 1
+  },
+  "expected_parents": [
+    "b2564b6db9db27ebd58b0ca6320597f817478064"
+  ],
+  "run_id": 50988068016,
+  "workflow_file": "validate-stable-2.0.10.yml",
+  "workflow_id": 463474126,
+  "required_jobs": [
+    "core",
+    "validation",
+    "package",
+    "dependencies"
+  ],
+  "artifact_id": 17517109484,
+  "artifact_name": "rak-car-2.0.10-validated-package",
+  "outer_zip_sha256": "7909e96e4186d719b01ba87df711f521028f883032a0ffa4d6a6eb913254e0b4",
+  "manifest_in_asset": "manifest.json",
+  "domain": "rak_car",
+  "draft_branch": "audit/draft-2.0.10-20261221"
+}
