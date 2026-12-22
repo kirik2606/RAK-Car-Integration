@@ -1,0 +1,76 @@
+name: RAK Car 2.0.11 exact package verification
+on:
+  push:
+    branches: ['audit/exact-package-car-2.0.11-20261222']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rak-car-exact-package-211
+  cancel-in-progress: false
+jobs:
+  package:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/audit/exact-package-car-2.0.11-20261222' && github.event_name == 'push' && github.actor == 'kirik2606' && github.triggering_actor == 'kirik2606' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 4fc7568c20d33fc7d01fb0bc41507ef26b9eef41
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Verify exact candidate commit and preserve current public main README
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          exact=4fc7568c20d33fc7d01fb0bc41507ef26b9eef41
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+          test "$(git rev-parse HEAD)" = "$exact"
+          test "$(git rev-parse 'HEAD^{tree}')" = e7eb86e46ef1082c7134f572b26c7997911d658f
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/audit/stable-2.0.11-20261222" --jq .object.sha)" = "$exact"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" --jq '[.parents[].sha] | join(",")')" = "$exact"
+          # The companion cannot run against any changed product or waive a failed product test.
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/51008949013" | jq -e --arg sha "$exact" '
+            .head_sha==$sha and .run_attempt==1 and .status=="completed" and .conclusion=="failure"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/51008949013/jobs?per_page=100" | jq -e '
+            (.jobs | length)==6 and
+            ([.jobs[] | select(.conclusion=="success") | .name] | sort)==(["core","validation","dependencies","gateway-location (eb46bbaa8c35e9adea39109a93acd18bf2084c84)","gateway-location (fa4e0c8305a3b344c302753fe6942665beae9eac)"] | sort) and
+            ([.jobs[] | select(.name=="package" and .conclusion=="failure") | .steps[] | select(.conclusion=="failure") | .name]==["Verify exact candidate commit and preserve current public main README"])' >/dev/null
+          test "$(git rev-parse HEAD^)" = bfb95fcab4c15057c2a80ad135caf6342864458e
+          test "$(git rev-parse HEAD:README.md)" = "$(gh api "repos/$GITHUB_REPOSITORY/contents/README.md?ref=main" --jq .sha)"
+      - name: Generate provider configuration
+        env:
+          ZONT_CLIENT_EMAIL: ${{ secrets.ZONT_CLIENT_EMAIL }}
+        run: python scripts/generate_provider_config.py custom_components/rak_car/rak_provider_config.json
+      - name: Build stable package
+        run: |
+          set -euo pipefail
+          python scripts/build_package.py --output "$RUNNER_TEMP/rak_car.zip" --version 2.0.11
+          git rev-parse HEAD > "$RUNNER_TEMP/source-sha"
+          cd "$RUNNER_TEMP"
+          sha256sum -c rak_car.zip.sha256
+          python -m zipfile -t rak_car.zip
+          python -c 'import json,zipfile; z=zipfile.ZipFile("rak_car.zip"); assert json.loads(z.read("manifest.json"))["version"] == "2.0.11"; assert z.testzip() is None; assert set(json.loads(z.read("rak_provider_config.json"))) == {"ZONT_CLIENT_EMAIL"}'
+      - name: Import and exercise component in exact HA Core (offline)
+        run: |
+          set -euo pipefail
+          config_dir="$(mktemp -d)"
+          mkdir -p "$config_dir/custom_components/rak_car"
+          python -m zipfile -e "$RUNNER_TEMP/rak_car.zip" "$config_dir/custom_components/rak_car"
+          cp research/ha_core/{smoke,zont_location}.py "$config_dir/"
+          docker pull ghcr.io/home-assistant/home-assistant:2026.12.0
+          docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/smoke.py
+          docker run --rm --network none -v "$config_dir:/config" -e PYTHONPATH=/config --entrypoint python ghcr.io/home-assistant/home-assistant:2026.12.0 /config/zont_location.py
+      - name: Upload validated package candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: rak-car-2.0.11-validated-package
+          path: |
+            ${{ runner.temp }}/rak_car.zip
+            ${{ runner.temp }}/rak_car.zip.sha256
+            ${{ runner.temp }}/source-sha
+          if-no-files-found: error
