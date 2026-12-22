@@ -1,0 +1,190 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.10",
+  "prior_id": 492387598,
+  "prior_sha": "bfb95fcab4c15057c2a80ad135caf6342864458e",
+  "tag": "v2.0.11",
+  "version": "2.0.11",
+  "title": "RAK Car Integration 2.0.11",
+  "branch": "audit/stable-2.0.11-20261222",
+  "head_sha": "4fc7568c20d33fc7d01fb0bc41507ef26b9eef41",
+  "asset": "rak_car.zip",
+  "asset_size": 130688,
+  "asset_sha256": "5227e8840551b0b1d8a754e8a5f0ba207ba1da29d2ca2c69a6fecaae9699bd72",
+  "draft_id": 492482759,
+  "assets": [
+    {
+      "id": 920478515,
+      "name": "rak_car.zip",
+      "size": 130688,
+      "sha256": "5227e8840551b0b1d8a754e8a5f0ba207ba1da29d2ca2c69a6fecaae9699bd72"
+    },
+    {
+      "id": 920478625,
+      "name": "rak_car.zip.sha256",
+      "size": 78,
+      "sha256": "4cd50b5d474c7f6df060fd49d5df06f9e877631bddd218cae93828fe730470c4"
+    }
+  ],
+  "release_notes": "# RAK Car Integration 2.0.11\n\n- **TECEL / Призрак.** После команды интеграция запрашивает подписку на статусы один раз, с явным сохранением энергосбережения. В течение прежних 20 секунд она продолжает принимать события. Подтверждение доставки команды не принимается за подтверждение её выполнения.\n- **ZONT.** Для поддерживаемого ZTC трекер и датчики широты и долготы показывают последнюю свежую спутниковую точку с её исходным временем. Она приходит при обычном опросе, как правило раз в 5 минут. Если подходящей точки нет, её не подменяют координатами базовой станции или прежним положением. Скрытый автомобиль не опрашивается на местоположение. История маршрута не импортируется; запись сущностей в HA Recorder зависит от настроек Home Assistant.\n\nДля доступа с телефона через Home Assistant нужен действующий доступ к местоположению в RAK HA Integration 2.0.13. Новой версии шлюза для этих двух исправлений не требуется. Поведение кнопок, права и авторизация провайдеров не менялись. Проверки проводятся с синтетическими данными, без команд автомобилю.\n",
+  "launcher_branch": "audit/go-stable-2.0.11-20261222",
+  "release_gate": "EXACT-STABLE-v2.0.11-492482759",
+  "gates": [
+    {
+      "id": 51008949013,
+      "workflow_id": 463596049,
+      "check_suite_id": 137810530991,
+      "path": ".github/workflows/validate-stable-2.0.11.yml",
+      "sha": "4fc7568c20d33fc7d01fb0bc41507ef26b9eef41",
+      "branch": "audit/stable-2.0.11-20261222",
+      "conclusion": "failure",
+      "run_attempt": 1,
+      "summary_clock": [
+        "2026-12-22T08:17:53Z",
+        "2026-12-22T08:17:53Z",
+        "2026-12-22T08:19:12Z"
+      ],
+      "tree": "e7eb86e46ef1082c7134f572b26c7997911d658f",
+      "parents": [
+        "bfb95fcab4c15057c2a80ad135caf6342864458e"
+      ],
+      "launcher_paths": [],
+      "jobs": {
+        "package": [
+          157480074763,
+          "failure"
+        ],
+        "core": [
+          157480075313,
+          "success"
+        ],
+        "dependencies": [
+          157480075361,
+          "success"
+        ],
+        "validation": [
+          157480075374,
+          "success"
+        ],
+        "gateway-location (eb46bbaa8c35e9adea39109a93acd18bf2084c84)": [
+          157480075416,
+          "success"
+        ],
+        "gateway-location (fa4e0c8305a3b344c302753fe6942665beae9eac)": [
+          157480075577,
+          "success"
+        ]
+      }
+    },
+    {
+      "id": 51010342064,
+      "workflow_id": 463604069,
+      "check_suite_id": 137814228708,
+      "path": ".github/workflows/exact-package-stable-2.0.11.yml",
+      "sha": "9e00f5d3155bd5a165b79ec5c2eef63390d02cc3",
+      "branch": "audit/exact-package-car-2.0.11-20261222",
+      "conclusion": "success",
+      "run_attempt": 1,
+      "summary_clock": [
+        "2026-12-22T08:25:32Z",
+        "2026-12-22T08:25:32Z",
+        "2026-12-22T08:26:58Z"
+      ],
+      "tree": "fb03e1c5eecafd59f874fe1b84728f6e92e21a9d",
+      "parents": [
+        "4fc7568c20d33fc7d01fb0bc41507ef26b9eef41"
+      ],
+      "launcher_paths": [
+        [
+          ".github/workflows/exact-package-stable-2.0.11.yml",
+          "added",
+          "d31fba96208c96833409a05763895a9e87150ce6"
+        ]
+      ],
+      "jobs": {
+        "package": [
+          157484749563,
+          "success"
+        ]
+      }
+    },
+    {
+      "id": 51011571416,
+      "workflow_id": 463611089,
+      "check_suite_id": 137817466875,
+      "path": ".github/workflows/stage-draft-2.0.11.yml",
+      "sha": "f474ffa86644f44c80a2e21d5ebc584dacc0031d",
+      "branch": "audit/draft-2.0.11-20261222",
+      "conclusion": "success",
+      "run_attempt": 1,
+      "summary_clock": [
+        "2026-12-22T08:32:08Z",
+        "2026-12-22T08:32:08Z",
+        "2026-12-22T08:32:55Z"
+      ],
+      "tree": "0fd458ea6270816db179f50ada73afe8c1d3bf87",
+      "parents": [
+        "4fc7568c20d33fc7d01fb0bc41507ef26b9eef41"
+      ],
+      "launcher_paths": [
+        [
+          ".github/rak_draft_inputs.json",
+          "added",
+          "dc59e77610112c36e51cfb9c721c1a02e9ec6cc5"
+        ],
+        [
+          ".github/rak_draft_release.py",
+          "added",
+          "3259bf161e4e1f0c3409db916832526b163aba24"
+        ],
+        [
+          ".github/workflows/stage-draft-2.0.11.yml",
+          "added",
+          "07d0b6ce4cc007c3fe07380fdf08d487f9601ec0"
+        ]
+      ],
+      "jobs": {
+        "preflight": [
+          157488943198,
+          "success"
+        ],
+        "stage-private-draft": [
+          157489151354,
+          "success"
+        ]
+      }
+    }
+  ],
+  "requires_public": {
+    "repo": "kirik2606/RAK-HA-Integration",
+    "tag": "v2.0.13",
+    "draft_id": 492389409,
+    "head_sha": "eb46bbaa8c35e9adea39109a93acd18bf2084c84",
+    "assets": [
+      {
+        "id": 920122529,
+        "name": "rak_ha-2.0.13.zip",
+        "size": 113920,
+        "sha256": "359282fde2f3b3e5c73226b01c7180411b6d11550c965bf193ae2bf1d20cfe2d"
+      },
+      {
+        "id": 920122606,
+        "name": "rak_ha-2.0.13.zip.sha256",
+        "size": 84,
+        "sha256": "84f95c2c8bd20974b65c9d8a0541acb0736a14bfb124801153b60067046f9577"
+      }
+    ]
+  },
+  "exact_package": {
+    "id": 17525188897,
+    "name": "rak-car-2.0.11-validated-package",
+    "outer_sha": "6ff4140029abd3df0adb2a5cf6147b0debc4ac07d8db770785fb3803ba8f6cf5",
+    "outer_size": 104172,
+    "producing_run": 51010342064,
+    "launcher_sha": "9e00f5d3155bd5a165b79ec5c2eef63390d02cc3",
+    "branch": "audit/exact-package-car-2.0.11-20261222",
+    "manifest": "manifest.json",
+    "domain": "rak_car",
+    "files": 46
+  }
+}
