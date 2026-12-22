@@ -6,7 +6,7 @@
 
 **Стабильная версия: 2.0.9.** [Скачать rak_car.zip](https://github.com/kirik2606/RAK-Car-Integration/releases/download/v2.0.9/rak_car.zip) · [Описание выпуска и контрольная сумма](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.9) · [Диагностика](docs/DIAGNOSTICS.md).
 
-При подключении через Home Assistant обновляйте в таком порядке: [RAK Car Integration 2.0.9](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.9) (если это ваш автомобильный источник), затем [RAK HA Integration 2.0.12](https://github.com/kirik2606/RAK-HA-Integration/releases/tag/v2.0.12) и последним [Android 5.4.15](https://github.com/kirik2606/RAK-HA/releases/tag/v5.4.15). Для прямого подключения телефона к сигнализации интеграции Home Assistant не нужны.
+При подключении через Home Assistant обновляйте в таком порядке: [RAK Car Integration 2.0.9](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.9) (если это ваш автомобильный источник), затем [RAK HA Integration 2.0.12](https://github.com/kirik2606/RAK-HA-Integration/releases/tag/v2.0.12) и последним [Android 5.4.16](https://github.com/kirik2606/RAK-HA/releases/tag/v5.4.16). Для прямого подключения телефона к сигнализации интеграции Home Assistant не нужны.
 
 Проект неофициальный, независимый и не связан с производителями оборудования, операторами облачного сервиса или Home Assistant. Не использует их товарные знаки как собственный бренд. Интерфейс облака не считается публичным гарантированным API; доступность и поведение зависят от поставщика. Используйте только свою учётную запись и разрешённые функции.
 
