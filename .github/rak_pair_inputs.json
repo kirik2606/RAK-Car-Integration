@@ -6,7 +6,7 @@
   },
   "gateway": {
     "repo": "kirik2606/RAK-HA-Integration",
-    "sha": "47a168a234b66f5c53ade6bd2bdeeaf923672383",
+    "sha": "eb46bbaa8c35e9adea39109a93acd18bf2084c84",
     "version": "2.0.13"
   },
   "ha_core": "2026.12.0",
