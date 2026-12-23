@@ -232,11 +232,9 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_post_command_read_is_only_for_selected_car_and_never_replays_command(self):
         self.c.devices.append({"device_id": 2})
-        self.c._command_refresh_targets[1] = ("GuardOn", monotonic())
-        async def no_wait(_):
-            return
-        with patch.object(client_module.asyncio, "sleep", no_wait):
-            await self.c._refresh_after_command(self.ws)
+        plan=self.c._begin_post(1,"GuardOn",monotonic()-5)
+        plan.accepted=True
+        await self.c._read_post(1,plan)
         # An omitted keep_offline is not explicitly an economical subscription;
         # never rely on a later Watch call to reverse an earlier active mode.
         self.assertEqual([(frame["target"], frame["arguments"]) for frame in self.ws.sent],
@@ -248,14 +246,12 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_post_command_watch_keeps_observing_two_cars_without_late_restore(self):
         self.c.devices.append({"device_id": 2})
-        self.c._command_refresh_targets[1] = ("GuardOn", monotonic())
-        self.c._command_refresh_targets[2] = ("GuardOff", monotonic())
-        async def advance(_):
-            if self.ws.sent:  # Existing receive path remains live during the 20s window.
-                for device, speed in ((1, 0), (2, 20)):
-                    self.c.handle_event_object([{"device_id": device, "device_state": {"speed": speed}}])
-        with patch.object(client_module.asyncio, "sleep", advance):
-            await self.c._refresh_after_command(self.ws)
+        for device,key in ((1,"GuardOn"),(2,"GuardOff")):
+            plan=self.c._begin_post(device,key,monotonic()-5)
+            plan.accepted=True
+            await self.c._read_post(device,plan)
+        for device, speed in ((1, 0), (2, 20)):
+            self.c.handle_event_object([{"device_id":device,"device_state":{"speed":speed}}])
         self.assertEqual([(id_, state["speed"]) for id_, state in self.events], [(1, 0), (2, 20)])
         self.assertEqual([(frame["target"], frame["arguments"]) for frame in self.ws.sent],
                          [("RequestCachedState", [{"device_id": d}]) for d in (1, 2)])

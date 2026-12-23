@@ -23,6 +23,7 @@ from .schema_evidence import SchemaEvidence
 from .capabilities import (COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status,
                            retained_primary_start_policy, retained_start_event_veto)
 from .command_result import completion_outcome
+from .tecel_after_command import ReadWindow
 from .event_log import EventLog
 
 _LOGGER = logging.getLogger(__name__)
@@ -129,10 +130,10 @@ class RakCarClient:
 
         # Track pending command invocations
         self.pending_invocations: Dict[str, asyncio.Future] = {}
-        self._command_refresh_task = None
-        self._command_refresh_targets = {}
+        self._post = {}
+        self._post_sends = set()
+        self._post_guards = {}
         self._command_pending_cache = {}
-        self._command_refresh_not_before = 0.0
         self._manual_watch_lock = asyncio.Lock()
         self._manual_cache_device = None
         self._manual_watch_task = None
@@ -371,8 +372,8 @@ class RakCarClient:
         if (self._manual_watch_task is not None or
                 (self._manual_watch_invocation is not None and now < self._manual_watch_replay_until)):
             return "reused" if self._manual_cache_device == device_id else "deferred"
-        if (now < max(self._command_refresh_not_before, self._initial_watch_not_before)
-                or self._command_refresh_task is not None
+        if (now < max(self._cache_windows.get(device_id, (0,))[0], self._initial_watch_not_before)
+                or device_id in self._post
                 or self.watch_invocation_id is not None or self._busy_devices):
             return "deferred"
         socket = self.websocket
@@ -386,8 +387,8 @@ class RakCarClient:
             async with self._manual_watch_lock:
                 if (self.websocket is not socket or not self.vehicle_refresh_supported(device_id)
                         or watched != tuple(d["device_id"] for d in self.devices)
-                        or time.monotonic() < max(self._command_refresh_not_before, self._initial_watch_not_before)
-                        or self._command_refresh_task is not None or self.watch_invocation_id is not None
+                        or time.monotonic() < max(self._cache_windows.get(device_id, (0,))[0], self._initial_watch_not_before)
+                        or device_id in self._post or self.watch_invocation_id is not None
                         or self._busy_devices or authorize() is not True):
                     return
                 # A read of one server-side cache. The existing economical watch
@@ -396,7 +397,6 @@ class RakCarClient:
                 invocation = str(self.invocation_counter)
                 self._manual_watch_invocation = invocation
                 deadline = time.monotonic() + 10
-                self._command_refresh_not_before = deadline
                 self._manual_watch_replay_until = deadline
                 self._cache_windows[device_id] = (deadline, datetime.now(timezone.utc))
                 self._pending_timers.pop(device_id, None)
@@ -701,79 +701,124 @@ class RakCarClient:
     async def send_manual_command(self, device_id, command):
         return await self.send_command(device_id, command, manual=True)
 
-    def _command_observed(self, device_id, command, started):
-        if command not in PRIMARY_COMMANDS:
-            return False
-        field = "guard" if command in ("GuardOn", "GuardOff") else "rpm"
-        received = self.field_observed_monotonic.get(device_id, {}).get(field, 0)
-        if received <= started:
-            return False
-        state = self.device_states.get(device_id, {})
-        value = state.get(field)
-        if command in ("GuardOn", "GuardOff"):
-            return value == ("SafeGuardOn" if command == "GuardOn" else "SafeGuardOff")
-        return (type(value) in (int, float) and value >= 0
-                and (value > 0 if command == "AutolaunchOn" else value == 0))
-
-    def _schedule_command_refresh(self, device_id, command, started):
-        if command not in COMMANDS:
+    def _cancel_post(self, device_id, plan=None):
+        current = self._post.get(device_id)
+        if current is None or (plan is not None and current is not plan):
             return
-        if not self.watch_confirmed or self.websocket is None or self.access_denied:
-            return
-        # A target-field observation is not a full vehicle snapshot.
-        self._command_refresh_targets[device_id] = (command, started)
-        if self._command_refresh_task is None or self._command_refresh_task.done():
-            self._command_refresh_task = asyncio.create_task(self._refresh_after_command(self.websocket))
-
-    async def _refresh_after_command(self, socket):
-        # Keep the existing HA subscription economical on every request.
-        # A second WatchDevice is not evidence that an active watch was undone.
-        def current():
-            return (self.websocket is socket and self.watch_confirmed
-                    and not self.access_denied and self.watch_invocation_id is None)
-
-        async def read_cache(device_id):
-            self.invocation_counter += 1
-            invocation = str(self.invocation_counter)
-            self._command_pending_cache[invocation] = device_id
-            self._command_watch_replay_until = time.monotonic() + 10
-            self._cache_windows[device_id] = (self._command_watch_replay_until, datetime.now(timezone.utc))
-            self._pending_timers.pop(device_id, None)
-            args = {"device_id": device_id}
-            request = {"type": 1, "invocationId": invocation, "target": "RequestCachedState",
-                       "arguments": [args]}
-            self.event_log.add("command_refresh_sent")
-            try:
-                await asyncio.wait_for(socket.send(json.dumps(request) + "\x1e"), 5)
-            except (TimeoutError, OSError, CloudError, ConnectionClosed):
+        self._post.pop(device_id, None)
+        if current.handle is not None:
+            current.handle.cancel()
+        # A late cache completion for this command must not affect its successor.
+        for invocation, (owner, _) in tuple(self._command_pending_cache.items()):
+            if owner is current:
                 self._command_pending_cache.pop(invocation, None)
 
+    def _begin_post(self, device_id, command, started):
+        self._cancel_post(device_id)
+        plan = ReadWindow(started)
+        plan.handle = None
+        plan.socket, plan.key = self.websocket, command
+        plan.wall = datetime.now(timezone.utc)
+        initial = self.device_states.get(device_id, {})
+        plan.previous = dict(initial)
+        plan.source = tecel_exchange(initial.get("last_device_exchange_time"))
+        plan.accepted = False
+        self._post[device_id] = plan
+        return plan
+
+    def _post_live(self, device_id, plan):
+        return (self._post.get(device_id) is plan and self.websocket is plan.socket
+                and self.watch_invocation_id is None and self.vehicle_refresh_supported(device_id)
+                and self.allow_commands and not self.access_denied)
+
+    def _arm_post(self, device_id, plan):
+        if not self._post_live(device_id, plan) or not plan.accepted:
+            self._cancel_post(device_id, plan)
+            return
+        now = time.monotonic()
+        due = plan.due(now, self._cache_windows.get(device_id, (0,))[0])
+        if due is None:
+            # Release invocation IDs at the original 20s deadline.
+            remaining = plan.started + 20 - now
+            if remaining <= 0:
+                self._cancel_post(device_id, plan)
+            else:
+                plan.handle = asyncio.get_running_loop().call_later(remaining, self._cancel_post, device_id, plan)
+            return
+        plan.handle = asyncio.get_running_loop().call_later(
+            max(0, due-now), self._queue_post, device_id, plan)
+
+    def _queue_post(self, device_id, plan):
+        if not self._post_live(device_id, plan):
+            self._cancel_post(device_id, plan)
+            return
+        task = asyncio.create_task(self._read_post(device_id, plan))
+        self._post_sends.add(task)
+        task.add_done_callback(self._post_sends.discard)
+
+    async def _read_post(self, device_id, plan):
+        if not self._post_live(device_id, plan) or not plan.accepted:
+            self._cancel_post(device_id, plan)
+            return
+        now = time.monotonic()
+        due = plan.due(now, self._cache_windows.get(device_id, (0,))[0])
+        if due is None or due > now:
+            self._arm_post(device_id, plan)
+            return
+        if device_id in self._busy_devices or len(self._command_pending_cache) >= 4:
+            self._cancel_post(device_id, plan)
+            return
+        plan.read_at(now)
+        self.invocation_counter += 1
+        invocation = str(self.invocation_counter)
+        self._command_pending_cache[invocation] = (plan, device_id)
+        self._cache_windows[device_id] = (now + 10, datetime.now(timezone.utc))
+        self._pending_timers.pop(device_id, None)
+        self.event_log.add("command_refresh_sent")
         try:
-            await asyncio.sleep(max(1, self._command_refresh_not_before - time.monotonic()))
-            targets, self._command_refresh_targets = self._command_refresh_targets, {}
-            if not current() or self._busy_devices:
+            # Only a read. No WatchDevice mutation, wake, or actuator retry.
+            async with asyncio.timeout(min(5, plan.started + 20 - now)):
+                await plan.socket.send(json.dumps({"type": 1, "invocationId": invocation,
+                    "target": "RequestCachedState", "arguments": [{"device_id": device_id}]}) + "\x1e")
+        except (TimeoutError, OSError, CloudError, ConnectionClosed):
+            self._cancel_post(device_id, plan)
+            return
+        if self._post_live(device_id, plan):
+            self._arm_post(device_id, plan)
+
+    def _observe_post(self, device_id, patch, exchange, now, received):
+        plan = self._post.get(device_id)
+        if plan is None or not self._post_live(device_id, plan):
+            return
+        key = plan.key
+        fields = {"GuardOn": ("guard", "SafeGuardOn"), "GuardOff": ("guard", "SafeGuardOff"),
+                  "AutolaunchOn": ("autolaunch", "EnabledStarted"),
+                  "AutolaunchOff": ("autolaunch", "EnabledNormalStop")}
+        if key in fields:
+            field, wanted = fields[key]
+            if patch.get(field) != wanted:
                 return
-            deadline = max((started + 20 for _, started in targets.values()), default=0)
-            if deadline <= time.monotonic():
+            prior = plan.previous.get(field)
+            opposite = {"SafeGuardOn":"SafeGuardOff", "SafeGuardOff":"SafeGuardOn",
+                        "EnabledStarted":"EnabledNormalStop", "EnabledNormalStop":"EnabledStarted"}[wanted]
+            transitioned = prior == opposite
+        elif key == "AutolaunchExtend":
+            before = number_value(plan.previous.get("autolaunch_remaining_time"), minimum=0)
+            after = number_value(patch.get("autolaunch_remaining_time"), minimum=0)
+            if before is None or after is None or after <= before or (
+                    patch.get("autolaunch",self.device_states.get(device_id,{}).get("autolaunch")) != "EnabledStarted"):
                 return
-            self._command_refresh_not_before = time.monotonic() + 10
-            # At most four cache reads in a batch (one slot left for user input);
-            # never fan out across the catalog or replay an actuator command.
-            for device_id, (_, started) in targets.items():
-                if not current() or self._busy_devices or time.monotonic() >= started + 20:
-                    continue
-                if len(self._command_pending_cache) >= 4:
-                    break
-                if self.vehicle_refresh_supported(device_id):
-                    await read_cache(device_id)
-            # Keep observing the normal push stream; the optional renewal did not
-            # change subscription mode, so no restore or command retry is needed.
-            await asyncio.sleep(max(0, deadline - time.monotonic()))
-        finally:
-            self._command_pending_cache.clear()
-            self._command_refresh_task = None
-            if self._command_refresh_targets and current():
-                self._command_refresh_task = asyncio.create_task(self._refresh_after_command(socket))
+            transitioned = True
+        else:
+            return  # No proven target field for a transient action such as parking search.
+        replay = received < max(self._initial_watch_not_before, self._cache_windows.get(device_id,(0,))[0])
+        ordered = (exchange is not None and plan.wall < exchange <= now
+                   and (plan.source is None or exchange > plan.source))
+        ordinary_transition = exchange is None and not replay and transitioned and plan.count == 0
+        if received >= plan.started and (ordered or ordinary_transition):
+            if key in fields:
+                self._post_guards[device_id] = (field, exchange, plan.started + 20)
+            self._cancel_post(device_id, plan)
 
     async def send_command(self, device_id, command, timeout=9.0, *, manual=False, retained_start=False,
                            proof_generation=None, manual_tecel_generation=None, gateway_authorized=None):
@@ -811,10 +856,10 @@ class RakCarClient:
                 self._retained_start_groups[device_id].cancel()
         self.command_attempts += 1
         started = time.monotonic()
+        plan = self._begin_post(device_id, command, started)
         completed = False
         acknowledged = False
         rejected = False
-        dispatched = False
         result = {}
         self.invocation_counter += 1
         invocation_id = str(self.invocation_counter)
@@ -824,7 +869,6 @@ class RakCarClient:
         self.pending_invocations[invocation_id] = future
         try:
             async with asyncio.timeout(timeout):
-                dispatched = True
                 await self.websocket.send(json.dumps(request) + "\x1e")
                 self.event_log.add("command_sent", command=command)
                 result = await future
@@ -846,8 +890,11 @@ class RakCarClient:
             if provider_first and result.get("typed_rejection") and self._retained_start_attempts.get(device_id) is attempt:
                 self._retained_start_attempts.pop(device_id, None)
                 self._manual_start_retry_at[device_id] = time.monotonic() + 10
-            if dispatched and not rejected:
-                self._schedule_command_refresh(device_id, command, started)
+            if acknowledged and not rejected and self._post_live(device_id, plan):
+                plan.accepted = True
+                self._arm_post(device_id, plan)
+            else:
+                self._cancel_post(device_id, plan)
             if completed:
                 self.command_completed += 1
             elif acknowledged:
@@ -885,6 +932,10 @@ class RakCarClient:
             if not isinstance(record, dict):
                 continue
             rights, caps = record.get("permissions"), record.get("possible_commands")
+            plan = self._post.get(device_id)
+            if plan is not None and ((isinstance(rights,dict) and rights.get("Control") is False)
+                    or (caps is not None and capability_status(caps,plan.key) in {"denied","not_listed"})):
+                self._cancel_post(device_id, plan)
             if ((isinstance(rights,dict) and "Control" in rights and rights["Control"] is not True)
                     or capability_status(caps,"AutolaunchExtend") in {"denied","not_listed"}):
                 self._extend_veto.add(device_id)
@@ -906,6 +957,15 @@ class RakCarClient:
         # fields delivered by the live stream, even after the read times out.
         if source_at is not None and previous_at is not None and source_at < previous_at and device_id in self._cache_windows:
             return
+        guard = self._post_guards.get(device_id)
+        if guard and time.monotonic() >= guard[2]:
+            self._post_guards.pop(device_id, None)
+        elif (guard and guard[0] in patch and time.monotonic() < self._cache_windows.get(device_id,(0,))[0]
+              and (source_at is None or guard[1] is not None and source_at <= guard[1])):
+            # A late cache frame cannot replace a target already observed in a later push.
+            patch = {key:value for key,value in patch.items() if key != guard[0]}
+            if not patch:
+                return
         observed = self.field_observed_at.setdefault(device_id, {})
         monotonic = self.field_observed_monotonic.setdefault(device_id, {})
         self.schema_evidence.observe_patch(patch)
@@ -946,6 +1006,7 @@ class RakCarClient:
                 # Matching receipt times are part of the additive HA contract.
                 patch["remote_start_phase"] = phase.phase
                 patch["remote_start"] = {"off": False, "on": True}.get(phase.phase)
+        self._observe_post(device_id, patch, exchange, now, received)
         self._observe_active_timer(device_id, patch, phase, exchange, now, received, previous)
         if "autolaunch_remaining_time" in patch:
             if phase is None or phase.ordered(exchange, now):
@@ -1094,8 +1155,11 @@ class RakCarClient:
             self.event_log.add("manual_watch_rejected" if failed else "manual_watch_ack")
             return  # ACK delivers no new telemetry and never alters watch state.
         if invocation_id in self._command_pending_cache:
-            self._command_pending_cache.pop(invocation_id, None)
-            self.event_log.add("command_refresh_rejected" if failed else "command_refresh_ack")
+            plan, device_id = self._command_pending_cache.pop(invocation_id)
+            limited = isinstance(result,dict) and any(str(result.get(key)) in {"401","403","429"} for key in ("code","status","status_code","statusCode","error_code"))
+            if failed or limited:
+                self._cancel_post(device_id, plan)
+            self.event_log.add("command_refresh_rejected" if failed or limited else "command_refresh_ack")
             return  # ACK is not a new vehicle observation.
         if invocation_id == self.watch_invocation_id:
             self.schema_evidence.watch_result = self.schema_evidence.shape(result)
@@ -1201,14 +1265,16 @@ class RakCarClient:
             await asyncio.gather(manual, return_exceptions=True)
         self._manual_watch_invocation = None
         self._cache_windows.clear()
+        self._post_guards.clear()
         self._manual_watch_replay_until = 0.0
         self._command_watch_replay_until = 0.0
-        task, self._command_refresh_task = self._command_refresh_task, None
-        self._command_refresh_targets.clear()
-        if task is not None:
+        for device_id in tuple(self._post):
+            self._cancel_post(device_id)
+        sends = tuple(self._post_sends)
+        for task in sends:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        self._command_refresh_targets.clear()
+        if sends:
+            await asyncio.gather(*sends, return_exceptions=True)
         self._command_pending_cache.clear()
         self._session_discovered = False
         self.watch_confirmed = False
@@ -1289,3 +1355,5 @@ class RakCarClient:
 
     def stop(self):
         self.running = False
+        for device_id in tuple(self._post):
+            self._cancel_post(device_id)

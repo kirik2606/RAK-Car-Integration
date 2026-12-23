@@ -284,10 +284,9 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await c.async_request_vehicle_refresh(42,lambda:True),"accepted")
                     await c._manual_watch_task
                 else:
-                    async def no_wait(_): pass
-                    c._command_refresh_targets[42]=("GuardOn",self.monotonic_now)
-                    with patch.object(client_module.asyncio,"sleep",no_wait):
-                        await c._refresh_after_command(self.socket)
+                    plan=c._begin_post(42,"GuardOn",self.monotonic_now-5)
+                    plan.accepted=True
+                    await c._read_post(42,plan)
                 last=self.socket.sent[-1]
                 self.assertEqual(last["target"],"RequestCachedState")
                 await c._handle_record({"type":3,"invocationId":last["invocationId"],"result":True})

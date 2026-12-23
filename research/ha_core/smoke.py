@@ -97,6 +97,19 @@ async def run():
         assert frame["target"] == "AutolaunchOn" and frame["arguments"] == [{"device_id": 42}]
         await manual._handle_record({"type": 3, "invocationId": frame["invocationId"], "result": True})
         await press
+        # Actual HA native button, actual per-vehicle post-command scheduling, fake socket.
+        async with asyncio.timeout(8):
+            while manual.websocket.send.await_count < 2:
+                await asyncio.sleep(.05)
+        wire = [json.loads(c.args[0].rstrip("\x1e")) for c in manual.websocket.send.await_args_list]
+        assert [x["target"] for x in wire] == ["AutolaunchOn","RequestCachedState"]
+        assert wire[-1]["arguments"] == [{"device_id":42}]
+        stamp = datetime.now(timezone.utc)
+        manual.handle_event_object([{"device_id":42,"device_state":{"autolaunch":"EnabledStarted","last_device_exchange_time":stamp.isoformat()}}])
+        receipt = manual.field_observed_monotonic[42]["autolaunch"]
+        manual.handle_event_object([{"device_id":42,"device_state":{"autolaunch":"EnabledNormalStop","last_device_exchange_time":(stamp-timedelta(seconds=2)).isoformat()}}])
+        assert manual.device_states[42]["autolaunch"] == "EnabledStarted" and manual.field_observed_monotonic[42]["autolaunch"] == receipt
+        assert 42 not in manual._post, "target push should cancel second read"
         await manual._disconnect()
         print("PASS: native HA Tecel Start, authentic direct user only, no preread on ConnectFailed")
         # The real native HA button uses the same exact, read-only coordinator
