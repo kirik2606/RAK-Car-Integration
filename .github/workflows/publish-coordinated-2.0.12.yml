@@ -1,0 +1,40 @@
+name: Publish exact coordinated RAK 2.0.12 draft
+on:
+  push:
+    branches: ['audit/go-stable-2.0.12-20261223']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: rak-publish-verified-draft-2.0.12
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/audit/go-stable-2.0.12-20261223' && github.event_name == 'push' && github.actor == 'kirik2606' && github.triggering_actor == 'kirik2606' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify exact CI and unchanged public release state (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/rak_publish_verified_draft.py verify .github/rak_publish_inputs.json
+  publish-only-pinned-draft:
+    needs: preflight
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/audit/go-stable-2.0.12-20261223' && github.event_name == 'push' && github.actor == 'kirik2606' && github.triggering_actor == 'kirik2606' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Release only the reverified pinned draft; confirm public bytes and exact tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RAK_COORDINATED_RELEASE_GO: 'EXACT-STABLE-v2.0.12-494155101'
+        run: python3 .github/rak_publish_verified_draft.py publish .github/rak_publish_inputs.json

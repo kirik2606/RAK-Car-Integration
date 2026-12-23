@@ -1,0 +1,158 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.11",
+  "prior_id": 492482759,
+  "prior_sha": "4fc7568c20d33fc7d01fb0bc41507ef26b9eef41",
+  "tag": "v2.0.12",
+  "version": "2.0.12",
+  "title": "RAK Car Integration 2.0.12",
+  "branch": "release/tecel-cache-2.0.12",
+  "head_sha": "fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503",
+  "asset": "rak_car.zip",
+  "asset_size": 131207,
+  "asset_sha256": "554548208e09a7d2f8bdf6b63ccb670bf4a6fcd61f010b8e43bdb481f678e45d",
+  "draft_id": 494155101,
+  "assets": [
+    {
+      "id": 926401918,
+      "name": "rak_car.zip",
+      "size": 131207,
+      "sha256": "554548208e09a7d2f8bdf6b63ccb670bf4a6fcd61f010b8e43bdb481f678e45d"
+    },
+    {
+      "id": 926401992,
+      "name": "rak_car.zip.sha256",
+      "size": 78,
+      "sha256": "6eb23e2f17f3efb72806d63580593cd6815d83e058d5a752b741eb063635af92"
+    }
+  ],
+  "release_notes": "# RAK Car Integration 2.0.12\n\nОбновление статусов «Призрак» вручную или после команды запрашивает облачный кэш конкретного автомобиля (RequestCachedState), не меняя экономичную подписку. Это чтение сервера, а не пробуждение и не команда автомобилю. При отказе или отсутствии ответа обычные push-события продолжают поступать. Переподключение или повтор команды для этого не выполняются.\n\nСобытия command_completion и command_state учитываются раздельно от состояния устройства. Диагностика хранит только тип события и известное название команды, без текста ответа, содержимого события или идентификаторов. По одному такому уведомлению приложение не заявляет об изменении физического состояния. Источники: [сообщение о методе](https://github.com/kirik2606/RAK-Car-Integration/issues/7), [публичный веб-клиент поставщика](https://monitoring.tecel.ru/).\n\nТесты на синтетических кадрах; с реальным автомобилем и учётной записью поставщика новую операцию не проверяли. Шлюз RAK HA Integration 2.0.13 не меняется.\n",
+  "launcher_branch": "audit/go-stable-2.0.12-20261223",
+  "release_gate": "EXACT-STABLE-v2.0.12-494155101",
+  "gates": [
+    {
+      "id": 51270625142,
+      "workflow_id": 465036303,
+      "check_suite_id": 138525862443,
+      "path": ".github/workflows/validate-stable-2.0.12.yml",
+      "sha": "fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503",
+      "branch": "release/tecel-cache-2.0.12",
+      "conclusion": "success",
+      "run_attempt": 1,
+      "summary_clock": [
+        "2026-12-23T06:55:27Z",
+        "2026-12-23T06:55:27Z",
+        "2026-12-23T06:56:36Z"
+      ],
+      "tree": "1ed18cdefeedbba32e6ec7676681b663d2437efe",
+      "parents": [
+        "e5dc22f7ae7b685faaf1e32e1799877bc3ae7e08"
+      ],
+      "launcher_paths": [],
+      "jobs": {
+        "validation": [
+          158374279182,
+          "success"
+        ],
+        "gateway-location (fa4e0c8305a3b344c302753fe6942665beae9eac)": [
+          158374279380,
+          "success"
+        ],
+        "core": [
+          158374279408,
+          "success"
+        ],
+        "package": [
+          158374279505,
+          "success"
+        ],
+        "dependencies": [
+          158374279562,
+          "success"
+        ],
+        "gateway-location (eb46bbaa8c35e9adea39109a93acd18bf2084c84)": [
+          158374279602,
+          "success"
+        ]
+      }
+    },
+    {
+      "id": 51272019354,
+      "workflow_id": 465047616,
+      "check_suite_id": 138529703621,
+      "path": ".github/workflows/stage-draft-2.0.12.yml",
+      "sha": "8ac54e7489057c7bc0b10cdeee6142e0392a81ba",
+      "branch": "audit/draft-2.0.12-20261223",
+      "conclusion": "success",
+      "run_attempt": 1,
+      "summary_clock": [
+        "2026-12-23T07:03:52Z",
+        "2026-12-23T07:03:52Z",
+        "2026-12-23T07:05:07Z"
+      ],
+      "tree": "b9344830545e30be0769909477bdc931c6f259ab",
+      "parents": [
+        "fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503"
+      ],
+      "launcher_paths": [
+        [
+          ".github/rak_draft_inputs.json",
+          "added",
+          "6a90c9472c8a7f9adc94eb3a7195b02d1127d6c6"
+        ],
+        [
+          ".github/rak_draft_release.py",
+          "added",
+          "28aed7b88c070904a60e087cba3f5106b7237c1c"
+        ],
+        [
+          ".github/workflows/stage-draft-2.0.12.yml",
+          "added",
+          "1b76a500b3beef3cccb4743b3284ad2d661fd5f7"
+        ]
+      ],
+      "jobs": {
+        "preflight": [
+          158378838634,
+          "success"
+        ],
+        "stage-private-draft": [
+          158379064156,
+          "success"
+        ]
+      }
+    }
+  ],
+  "requires_public": {
+    "repo": "kirik2606/RAK-HA-Integration",
+    "tag": "v2.0.13",
+    "draft_id": 492389409,
+    "head_sha": "eb46bbaa8c35e9adea39109a93acd18bf2084c84",
+    "assets": [
+      {
+        "id": 920122529,
+        "name": "rak_ha-2.0.13.zip",
+        "size": 113920,
+        "sha256": "359282fde2f3b3e5c73226b01c7180411b6d11550c965bf193ae2bf1d20cfe2d"
+      },
+      {
+        "id": 920122606,
+        "name": "rak_ha-2.0.13.zip.sha256",
+        "size": 84,
+        "sha256": "84f95c2c8bd20974b65c9d8a0541acb0736a14bfb124801153b60067046f9577"
+      }
+    ]
+  },
+  "exact_package": {
+    "id": 17635684952,
+    "name": "rak-car-2.0.12-validated-package",
+    "outer_sha": "02f84f29bfe262ab4a6bf97f9506a56af45f14909f2658b3dd2fc359ef50adfa",
+    "outer_size": 104703,
+    "producing_run": 51270625142,
+    "launcher_sha": "fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503",
+    "branch": "release/tecel-cache-2.0.12",
+    "manifest": "manifest.json",
+    "domain": "rak_car",
+    "files": 46
+  }
+}
