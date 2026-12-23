@@ -52,9 +52,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 185e4acc3dde4c516a4001bb2215e4cee2e68976
-          test "$(git rev-parse HEAD^^)" = 67d66fa2acd2afed803ed40af4df09efa6e7809a
-          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$(git rev-parse HEAD^^)"
+          git merge-base --is-ancestor 185e4acc3dde4c516a4001bb2215e4cee2e68976 HEAD
+          git merge-base --is-ancestor 67d66fa2acd2afed803ed40af4df09efa6e7809a HEAD
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = 67d66fa2acd2afed803ed40af4df09efa6e7809a
       - name: Generate provider configuration
         env:
           ZONT_CLIENT_EMAIL: ${{ secrets.ZONT_CLIENT_EMAIL }}

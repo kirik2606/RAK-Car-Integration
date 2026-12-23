@@ -119,7 +119,7 @@ async def run():
         await client._manual_watch_task
         client.websocket.send.assert_awaited_once()
         transport = json.loads(client.websocket.send.call_args.args[0].rstrip("\x1e"))
-        assert transport["target"] == "WatchDevice" and transport["arguments"] == [{"device_ids": [1], "keep_offline": True}]
+        assert transport["target"] == "RequestCachedState" and transport["arguments"] == [{"device_id": 1}]
         assert sensor.extra_state_attributes["field_observed_at"] == old_receipt
         await client._handle_record({"type": 3, "invocationId": transport["invocationId"], "result": True})
         try:
@@ -128,7 +128,7 @@ async def run():
             assert error.translation_key == "vehicle_refresh_deferred"
         else:
             raise AssertionError("Native button did not report deferred")
-        client._manual_watch_replay_until = 0  # Below: independent fixture events.
+        client._cache_windows.pop(1, None)  # Below: independent fixture events.
         print("PASS: real HA refresh button, exact target, reuse, deferred, no fabricated freshness")
         # Low-priority updates coalesce without resetting the trailing deadline.
         client.field_observed_at[1]["accum_voltage"] = now
