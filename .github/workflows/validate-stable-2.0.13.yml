@@ -52,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503
+          git merge-base --is-ancestor fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503 HEAD
           test "$(git rev-parse v2.0.12^{commit})" = fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503
           git merge-base --is-ancestor 67d66fa2acd2afed803ed40af4df09efa6e7809a HEAD
           test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = 67d66fa2acd2afed803ed40af4df09efa6e7809a

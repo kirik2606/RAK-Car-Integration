@@ -176,14 +176,15 @@ async def run():
         coordinator._flush(1)
         # HA subscribers must receive measurement expiry even when the receipt
         # clock stays fresh (e.g. delayed cloud data not fresh on the vehicle).
-        older_measurement = now - timedelta(seconds=115)
+        age_probe_now = datetime.now(timezone.utc)
+        older_measurement = age_probe_now - timedelta(seconds=115)
         client.field_measured_at[1]["accum_voltage"] = older_measurement
         coordinator.handle_device_update(1, voltage_state)
         coordinator._flush(1)
         assert voltage.extra_state_attributes["quality"] == "unverified"
         before_age_event = len(seen)
         with patch("custom_components.rak_car.coordinator.dt_util.utcnow",
-                   return_value=now + timedelta(seconds=6)):
+                   return_value=age_probe_now + timedelta(seconds=6)):
             coordinator._age_timer.cancel()
             coordinator._check_age()
             assert len(seen) == before_age_event + 1
