@@ -4,9 +4,9 @@
 
 Независимая пользовательская интеграция Home Assistant для автомобильной телеметрии и разрешённых владельцем команд через облачный сервис. Часть экосистемы RAK; устанавливается отдельно от [RAK HA Integration](https://github.com/kirik2606/RAK-HA-Integration).
 
-**Стабильная версия: 2.0.11.** [Скачать rak_car.zip](https://github.com/kirik2606/RAK-Car-Integration/releases/download/v2.0.11/rak_car.zip) · [Описание выпуска и контрольная сумма](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.11) · [Последний стабильный выпуск](https://github.com/kirik2606/RAK-Car-Integration/releases/latest) · [Инструкция по установке](docs/INSTALLATION.md).
+**Стабильная версия: 2.0.12.** [Скачать rak_car.zip](https://github.com/kirik2606/RAK-Car-Integration/releases/download/v2.0.12/rak_car.zip) · [Описание выпуска и контрольная сумма](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.12) · [Последний стабильный выпуск](https://github.com/kirik2606/RAK-Car-Integration/releases/latest) · [Инструкция по установке](docs/INSTALLATION.md).
 
-Через Home Assistant обновляйте в порядке: [RAK Car 2.0.11](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.11), если это ваш источник → [RAK HA Integration 2.0.13](https://github.com/kirik2606/RAK-HA-Integration/releases/tag/v2.0.13) → [Android 5.4.18](https://github.com/kirik2606/RAK-HA/releases/tag/v5.4.18). Для прямого подключения или SMS интеграции Home Assistant не нужны.
+Через Home Assistant обновляйте в порядке: [RAK Car 2.0.12](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.12), если это ваш источник → [RAK HA Integration 2.0.13](https://github.com/kirik2606/RAK-HA-Integration/releases/tag/v2.0.13) → [Android 5.4.19](https://github.com/kirik2606/RAK-HA/releases/tag/v5.4.19). Для прямого подключения или SMS интеграции Home Assistant не нужны.
 
 Проект неофициальный, независимый и не связан с производителями оборудования, операторами облачного сервиса или Home Assistant. Не использует их товарные знаки как собственный бренд. Интерфейс облака не считается публичным гарантированным API; доступность и поведение зависят от поставщика. Используйте только свою учётную запись и разрешённые функции.
 

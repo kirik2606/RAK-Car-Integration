@@ -289,7 +289,7 @@ class TecelAutostartTests(unittest.IsolatedAsyncioTestCase):
                     with patch.object(client_module.asyncio,"sleep",no_wait):
                         await c._refresh_after_command(self.socket)
                 last=self.socket.sent[-1]
-                self.assertEqual(last["target"],"WatchDevice")
+                self.assertEqual(last["target"],"RequestCachedState")
                 await c._handle_record({"type":3,"invocationId":last["invocationId"],"result":True})
                 self.patch(autolaunch_remaining_time=19)
                 self.assertIsNone(c.active_timer_minutes(42))

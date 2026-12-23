@@ -68,7 +68,7 @@ class SplitStartTests(IsolatedAsyncioTestCase):
                 if kind=="expired":
                     self.monotonic_now += 5.0
                 if kind=="replay":
-                    client._manual_watch_replay_until = self.monotonic_now+3
+                    client._cache_windows[42] = (self.monotonic_now+3, datetime.now(timezone.utc))
                 if kind=="veto":
                     self.patch(hood="Open")
                     self.patch(hood="Close")
@@ -119,7 +119,7 @@ class SplitStartTests(IsolatedAsyncioTestCase):
         self.assertEqual(await self.client.async_request_vehicle_refresh(42, lambda: True), "accepted")
         await self.client._manual_watch_task
         request = self.socket.sent[0]
-        self.assertEqual(request["target"], "WatchDevice")
+        self.assertEqual(request["target"], "RequestCachedState")
         await self.client._handle_record({"type":3, "invocationId":request["invocationId"],"result":True})
         self.finish()
         self.sleep_vehicle()
@@ -133,7 +133,7 @@ class SplitStartTests(IsolatedAsyncioTestCase):
             return
         with patch.object(fixture.client_module.asyncio, "sleep", no_wait):
             await self.client._refresh_after_command(self.socket)
-        self.assertEqual([frame["target"] for frame in self.socket.sent], ["WatchDevice"])
+        self.assertEqual([frame["target"] for frame in self.socket.sent], ["RequestCachedState"])
         last = self.socket.sent[-1]
         await self.client._handle_record({"type":3, "invocationId":last["invocationId"], "result":True})
         self.finish()
