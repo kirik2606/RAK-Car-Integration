@@ -24,6 +24,7 @@ from .capabilities import (COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability
                            retained_primary_start_policy, retained_start_event_veto)
 from .command_result import completion_outcome
 from .tecel_after_command import ReadWindow
+from .tecel_split_telemetry import SplitTelemetry
 from .event_log import EventLog
 
 _LOGGER = logging.getLogger(__name__)
@@ -139,6 +140,7 @@ class RakCarClient:
         self._manual_watch_task = None
         self._manual_watch_invocation = None
         self._cache_windows = {}
+        self._split = {}
         self._manual_watch_replay_until = 0.0
         self._command_watch_replay_until = 0.0
         self._initial_watch_not_before = 0.0
@@ -453,6 +455,9 @@ class RakCarClient:
     def manual_tecel_start_reason(self, device_id):
         if not self.vehicle_refresh_supported(device_id) or not self.allow_commands:
             return "manual_start_cloud_unavailable"
+        split = self._split.get(device_id)
+        if split and (veto := split.contradiction("AutolaunchOn")):
+            return veto
         if device_id in self._busy_devices:
             return "busy"
         device = next(d for d in self.devices if d["device_id"] == device_id)
@@ -536,6 +541,9 @@ class RakCarClient:
         return tecel_retained_stopped_for_start(state, observed, now)
 
     def _tecel_autostart_guard(self, device_id, command):
+        split = self._split.get(device_id)
+        if split and (veto := split.contradiction(command)):
+            return veto
         if command not in ("AutolaunchOn", "AutolaunchOff"):
             return None
         observation = self._tecel_autostart.get(device_id)
@@ -543,6 +551,15 @@ class RakCarClient:
         observed = self.field_observed_monotonic.get(device_id, {})
         phase_at = observed.get("remote_start_phase", 0)
         if command == "AutolaunchOff":
+            if split and "autolaunch" in split.late:
+                raw, stamp, original_at = split.late["autolaunch"]
+                # This display fragment cannot itself authorize a stop. A native
+                # session/timer validated for its exact exchange may. Count its
+                # age from the original sample, never the later callback.
+                if (raw != "EnabledStarted" or observation is None or observation.exchange != stamp
+                        or self.active_timer_sample(device_id) is None):
+                    return "remote_start_unconfirmed"
+                phase_at = original_at
             # Never offer to stop a manually running engine or a stale session.
             return (None if observation is not None and observation.phase == "on"
                     and 0 < phase_at <= now and now-phase_at < TECEL_PHASE_AGE
@@ -723,6 +740,8 @@ class RakCarClient:
         plan.previous = dict(initial)
         plan.source = tecel_exchange(initial.get("last_device_exchange_time"))
         plan.accepted = False
+        plan.autostart_evidence = set()
+        plan.timer_expected = remote_start_whole(initial.get("autolaunch_remaining_time"), 1440) is not None
         self._post[device_id] = plan
         return plan
 
@@ -791,16 +810,46 @@ class RakCarClient:
         if plan is None or not self._post_live(device_id, plan):
             return
         key = plan.key
-        fields = {"GuardOn": ("guard", "SafeGuardOn"), "GuardOff": ("guard", "SafeGuardOff"),
-                  "AutolaunchOn": ("autolaunch", "EnabledStarted"),
-                  "AutolaunchOff": ("autolaunch", "EnabledNormalStop")}
+        if key in ("AutolaunchOn", "AutolaunchOff"):
+            # A phase notification is not necessarily accompanied by physical status.
+            # Only causally ordered, post-send fields can make the optional reads redundant.
+            if (received < plan.started or exchange is None or not plan.wall < exchange <= now
+                    or plan.source is not None and exchange <= plan.source):
+                return
+            on = key == "AutolaunchOn"
+            expected = "EnabledStarted" if on else "EnabledNormalStop"
+            def remember(name, match):
+                if match:
+                    plan.autostart_evidence.add(name)
+                else:
+                    plan.autostart_evidence.discard(name)
+            if "autolaunch" in patch:
+                remember("phase", patch["autolaunch"] == expected)
+                plan.autostart_phase_stamp = exchange
+            if "ignition_switch" in patch:
+                remember("engine", tecel_engine_running(patch["ignition_switch"]) is on)
+            elif "rpm" in patch:
+                rpm = number_value(patch["rpm"], minimum=0)
+                remember("engine", rpm is not None and ((rpm > 0) == on))
+            if remote_start_whole(patch.get("autolaunch_remaining_time"), 1440) is not None:
+                plan.timer_expected = True
+            required = {"phase", "engine"}
+            if on and plan.timer_expected:
+                required.add("timer")
+                reference = self.active_timer_reference(device_id)
+                remember("timer", reference is not None and plan.wall < reference[0] <= now
+                         and reference[1] >= plan.started)
+            if required <= plan.autostart_evidence:
+                self._post_guards[device_id] = ("autolaunch", plan.autostart_phase_stamp, plan.started + 20)
+                self._cancel_post(device_id, plan)
+            return
+        fields = {"GuardOn": ("guard", "SafeGuardOn"), "GuardOff": ("guard", "SafeGuardOff")}
         if key in fields:
             field, wanted = fields[key]
             if patch.get(field) != wanted:
                 return
             prior = plan.previous.get(field)
-            opposite = {"SafeGuardOn":"SafeGuardOff", "SafeGuardOff":"SafeGuardOn",
-                        "EnabledStarted":"EnabledNormalStop", "EnabledNormalStop":"EnabledStarted"}[wanted]
+            opposite = {"SafeGuardOn":"SafeGuardOff", "SafeGuardOff":"SafeGuardOn"}[wanted]
             transitioned = prior == opposite
         elif key == "AutolaunchExtend":
             before = number_value(plan.previous.get("autolaunch_remaining_time"), minimum=0)
@@ -953,9 +1002,37 @@ class RakCarClient:
         previous = self.device_states.get(device_id, {})
         source_at = tecel_exchange(patch.get("last_device_exchange_time"))
         previous_at = tecel_exchange(previous.get("last_device_exchange_time"))
-        # A delayed cached event with a known older source cannot roll back
-        # fields delivered by the live stream, even after the read times out.
-        if source_at is not None and previous_at is not None and source_at < previous_at and device_id in self._cache_windows:
+        # A delayed packet can contain both an obsolete value and an independent
+        # newer field. Preserve the master clock and never create proof from a replay.
+        # Native session proof follows its own validator, not a display-only observation.
+        split = self._split.setdefault(device_id, SplitTelemetry())
+        now = datetime.now(timezone.utc)
+        if "last_device_exchange_time" in patch and (source_at is None or source_at > now):
+            # A malformed/future explicit clock is not an ordinary unstamped push.
+            # ACL restrictions were already processed above.
+            group = self._retained_start_groups.get(device_id)
+            if group:
+                group.cancel()
+            return
+        if source_at is not None and previous_at is not None and source_at < previous_at:
+            if previous_at <= now and split.recover(patch, source_at, now, time.monotonic()):
+                if any(split.late.get(k, (None, None))[:2] == (False, source_at)
+                       for k in ("sim_2_is_plugged", "is_dual_sim")):
+                    split.remove_sim2(source_at)
+                    previous = self.device_states[device_id] = self._drop_sim2(device_id, previous)
+                # A separately delivered OFF (or explicit zero remaining) invalidates
+                # an older run; a later ON alone must never re-enable its old timer.
+                if ("autolaunch" in split.late and split.late["autolaunch"][0] != "EnabledStarted"
+                        or "autolaunch_remaining_time" in split.late
+                        and not remote_start_whole(split.late["autolaunch_remaining_time"][0], 1440)):
+                    self._active_timers.pop(device_id, None)
+                    self._pending_timers.pop(device_id, None)
+                    self._tecel_timer_observed.pop(device_id, None)
+                else:
+                    self._observe_split_timer(device_id, split, source_at, now, previous)
+                self.received_events += 1
+                if self.watch_confirmed:
+                    self._publish_tecel_display(device_id, previous)
             return
         guard = self._post_guards.get(device_id)
         if guard and time.monotonic() >= guard[2]:
@@ -966,9 +1043,29 @@ class RakCarClient:
             patch = {key:value for key,value in patch.items() if key != guard[0]}
             if not patch:
                 return
+        # A conflicting same-instant value cannot rewind the display, but an
+        # explicit interlock at that instant still blocks the human Start lane.
+        if source_at is not None:
+            conflicts = {k: v for k, v in patch.items()
+                         if split.clocks.get(k) == source_at and split.values.get(k) != v}
+            if "ignition_switch" in conflicts:
+                conflicts["engine_running"] = tecel_engine_running(conflicts["ignition_switch"])
+            if "autolaunch" in conflicts:
+                conflicts["remote_start_phase"] = {"EnabledStarted": "on", "EnabledStarting": "starting"}.get(
+                    conflicts["autolaunch"]) if isinstance(conflicts["autolaunch"], str) else None
+            for key, veto in tecel_manual_start_veto_updates(conflicts).items():
+                if veto:
+                    self._manual_start_safety.setdefault(device_id, {})[key] = veto
+                    self._manual_start_generation.pop(device_id, None)
+        # Diagnostics inventory the received shape, not just accepted telemetry.
+        # Never pass arbitrary raw values into the journal.
+        self.schema_evidence.observe_patch(patch)
+        if "connected" in patch and type(patch["connected"]) is not bool and patch["connected"] is not None:
+            self.event_log.add("state_transition", field="connected", state=None)
+        patch = split.live(patch, source_at, now,
+                           self._manual_start_replay_window(device_id, time.monotonic()))
         observed = self.field_observed_at.setdefault(device_id, {})
         monotonic = self.field_observed_monotonic.setdefault(device_id, {})
-        self.schema_evidence.observe_patch(patch)
         self.schema_evidence.inventory.observe("event", event)
         for key in ("guard", "central_lock", "ignition_switch", "connection_state", "connected"):
             if key in patch and (key not in previous or previous.get(key) != patch[key]):
@@ -982,12 +1079,8 @@ class RakCarClient:
         # A reported card removal invalidates cached SIM2-specific readings.
         # When a card is reinserted, wait for new values rather than reuse an old balance.
         if patch.get("sim_2_is_plugged") is False or patch.get("is_dual_sim") is False:
-            previous = {key: value for key, value in previous.items()
-                        if key not in {"sim_2_vendor", "balance_sim2", "gsm_level_sim2"}}
-            for path in list(observed):
-                if path in {"sim_2_vendor", "balance_sim2", "gsm_level_sim2"} or path.startswith("balance_sim2."):
-                    observed.pop(path, None)
-                    monotonic.pop(path, None)
+            split.remove_sim2(source_at or now)
+            previous = self._drop_sim2(device_id, previous)
         # The real provider trace contains EngineStarted before RPM is updated.
         # Publish this distinct evidence with its own receipt; never invent RPM.
         if "ignition_switch" in patch:
@@ -1006,8 +1099,8 @@ class RakCarClient:
                 # Matching receipt times are part of the additive HA contract.
                 patch["remote_start_phase"] = phase.phase
                 patch["remote_start"] = {"off": False, "on": True}.get(phase.phase)
-        self._observe_post(device_id, patch, exchange, now, received)
         self._observe_active_timer(device_id, patch, phase, exchange, now, received, previous)
+        self._observe_post(device_id, patch, exchange, now, received)
         if "autolaunch_remaining_time" in patch:
             if phase is None or phase.ordered(exchange, now):
                 if ("autolaunch_remaining_time" not in previous
@@ -1064,7 +1157,72 @@ class RakCarClient:
         if "connection_state" in patch and previous.get("connection_state") != patch["connection_state"]:
             self.event_log.add("vehicle_connection_changed", stage="receive")
         if self.watch_confirmed and (not manual_replay or learned or snapshot != previous):
-            self._state_callback(device_id, snapshot)
+            self._publish_tecel_display(device_id, snapshot)
+
+    def _drop_sim2(self, device_id, snapshot):
+        fields = {"sim_2_vendor", "balance_sim2", "gsm_level_sim2"}
+        for table in (self.field_observed_at, self.field_observed_monotonic):
+            values = table.get(device_id, {})
+            for path in list(values):
+                if path in fields or path.startswith("balance_sim2."):
+                    values.pop(path, None)
+        return {key: value for key, value in snapshot.items() if key not in fields}
+
+    def _observe_split_timer(self, device_id, split, stamp, now, previous):
+        """Pass only one exact native exchange to the normal timer validator.
+
+        A newer unrelated field is not a newer remote-start session. Receipt
+        order, an old cache, or a guessed phase cannot establish a session.
+        """
+        received = time.monotonic()
+        read_end, last_read = self._cache_windows.get(device_id, (0, None))
+        source_clock = received - (now-stamp).total_seconds()
+        fields = ("autolaunch", "autolaunch_remaining_time")
+        if (self._manual_start_replay_window(device_id, received)
+                or read_end and source_clock <= read_end
+                or self._initial_watch_not_before and source_clock <= self._initial_watch_not_before
+                or last_read is not None and stamp <= last_read
+                or any(split.provenance.get(k, (None,))[0] != stamp for k in fields)
+                or split.values.get("autolaunch") != "EnabledStarted"
+                or not remote_start_whole(split.values.get(fields[1]), 1440)):
+            return
+        phase = self._tecel_autostart.setdefault(device_id, TecelAutostartObservation())
+        if not phase.ordered(stamp, now):
+            return
+        if phase.exchange != stamp:
+            if not phase.observe("EnabledStarted", stamp, now, received):
+                return
+        if phase.phase != "on":
+            return
+        prior = self._active_timers.get(device_id)
+        if prior and prior[4] is not None and prior[4] >= stamp:
+            return
+        self._observe_active_timer(device_id, {
+            "autolaunch": "EnabledStarted", "last_device_exchange_time": stamp.isoformat(),
+            "autolaunch_remaining_time": split.values[fields[1]]
+        }, phase, stamp, now, received, previous)
+        sample = self._active_timers.get(device_id)
+        if sample and sample[4] == stamp:
+            original = split.provenance[fields[1]][1]
+            self._active_timers[device_id] = (*sample[:3], original, *sample[4:6],
+                                               received - (now-original).total_seconds())
+
+    def packet_provenance(self, device_id):
+        """Source packet UTC and true local receipt; never a physical measurement."""
+        split = self._split.get(device_id)
+        return dict(split.provenance) if split else {}
+
+    def _publish_tecel_display(self, device_id, snapshot):
+        split = self._split.get(device_id)
+        self._state_callback(device_id, split.projection(snapshot) if split else snapshot)
+
+    def split_display_clocks(self, device_id, observed, received):
+        split = self._split.get(device_id)
+        if split:
+            for key, _, stamp, effective in split.display_fields():
+                # Conservative UI-age bound, not a claimed vehicle measurement or
+                # renewed command proof. Never move a duplicate's receipt forward.
+                observed[key], received[key] = stamp, effective
 
     def _manual_start_replay_window(self, device_id, received):
         return received < max(self._initial_watch_not_before, self._cache_windows.get(device_id, (0, None))[0])
@@ -1175,7 +1333,7 @@ class RakCarClient:
             self.devices_ready.set()
             # Republish existing observations so availability reflects subscription ACK.
             for device_id, snapshot in self.device_states.items():
-                self._state_callback(device_id, snapshot)
+                self._publish_tecel_display(device_id, snapshot)
             return
         if invocation_id != self.get_devices_invocation_id:
             return
@@ -1188,6 +1346,23 @@ class RakCarClient:
             raise ProtocolError("Invalid device discovery response")
         # A successful empty list is distinct from a malformed response.
         if self._session_discovered:
+            current_ids = {d["device_id"] for d in devices}
+            removed = {d["device_id"] for d in self.devices} - current_ids
+            for key in removed:
+                self._cancel_post(key)
+                for table in (self.device_states, self.field_observed_at, self.field_observed_monotonic,
+                              self._split, self._cache_windows, self._tecel_timer_observed,
+                              self._tecel_autostart, self._post_guards, self._retained_start_attempts,
+                              self._retained_start_baseline, self._retained_start_groups,
+                              self._retained_start_veto, self._manual_start_safety, self._manual_start_watermark,
+                              self._manual_start_generation, self._manual_start_retry_at, self._active_timers,
+                              self._pending_timers):
+                    table.pop(key, None)
+                self._extend_veto.discard(key)
+                self._timer_phase_veto.discard(key)
+            if removed:
+                # Drop revoked snapshots immediately; new identities still wait for watch ACK.
+                self._catalog_callback([d for d in self.devices if d["device_id"] in current_ids])
             # Rediscovery may change rights or the subscribed catalog.
             self._retained_start_baseline.clear()
             self._retained_start_groups.clear()
@@ -1265,6 +1440,7 @@ class RakCarClient:
             await asyncio.gather(manual, return_exceptions=True)
         self._manual_watch_invocation = None
         self._cache_windows.clear()
+        self._split.clear()
         self._post_guards.clear()
         self._manual_watch_replay_until = 0.0
         self._command_watch_replay_until = 0.0

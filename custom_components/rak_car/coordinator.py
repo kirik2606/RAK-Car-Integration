@@ -32,6 +32,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.observed = {}
         self.observed_monotonic = {}
         self.measured = {}
+        self.packet_clocks = {}
         self._pending = {}
         self._flushes = {}
         self._age_timer = None
@@ -60,7 +61,19 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
 
     @callback
     def handle_catalog(self, devices):
+        before = {d["device_id"] for d in self._catalog}
         self._catalog = deepcopy([d for d in devices if str(d["device_id"]) not in self._hidden_devices])
+        removed = before - {d["device_id"] for d in self._catalog}
+        for key in removed:
+            handle = self._flushes.pop(key, None)
+            if handle:
+                handle.cancel()
+            for table in (self._pending, self.devices, self.observed, self.observed_monotonic,
+                          self.measured, self.packet_clocks, self._connection_epoch):
+                table.pop(key, None)
+        if removed:
+            self._recompute_stale()
+            self.async_set_updated_data(self.devices)
         for listener in tuple(self._catalog_listeners):
             listener()
 
@@ -82,6 +95,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                 self.observed.pop(current, None)
                 self.observed_monotonic.pop(current, None)
                 self.measured.pop(current, None)
+                self.packet_clocks.pop(current, None)
                 self._connection_epoch.pop(current, None)
         self._recompute_stale()
         self.async_set_updated_data(self.devices)
@@ -132,6 +146,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         observed = dict(self.client.field_observed_at.get(device_id, {}))
         received = dict(self.client.field_observed_monotonic.get(device_id, {}))
         measured = dict(getattr(self.client, "field_measured_at", {}).get(device_id, {}))
+        split_clocks = getattr(self.client, "split_display_clocks", None)
+        if callable(split_clocks):
+            split_clocks(device_id, observed, received)
         if self.tecel_minutes_verified(device_id):
             raw_key, key = "autolaunch_remaining_time", "remote_start_remaining_minutes"
             native = getattr(self.client, "active_timer_sample", None)
@@ -151,7 +168,9 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                         received[key] = self.observed_monotonic[device_id][key]
                     else:
                         observed[key], received[key] = observed[raw_key], received[raw_key]
-        self._pending[device_id] = (state, observed, received, measured)
+        provenance = getattr(self.client, "packet_provenance", None)
+        packets = provenance(device_id) if callable(provenance) else {}
+        self._pending[device_id] = (state, observed, received, measured, packets)
         immediate = previous is None or any(
             previous.get(key) != state.get(key) or (key in previous) != (key in state)
             for key in (previous.keys() | state.keys()) - SLOW_FIELDS - {"last_update"}
@@ -173,7 +192,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         pending = self._pending.pop(device_id, None)
         if pending is None:
             return
-        state, observed, received, measured = pending
+        state, observed, received, measured, packets = pending
         previous = self.devices.get(device_id, {})
         if previous.get("connection_state") != state.get("connection_state"):
             self._connection_epoch[device_id] = received.get("connection_state", monotonic())
@@ -181,6 +200,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.observed = {**self.observed, device_id: observed}
         self.observed_monotonic = {**self.observed_monotonic, device_id: received}
         self.measured = {**self.measured, device_id: measured}
+        self.packet_clocks = {**self.packet_clocks, device_id: packets}
         self._recompute_stale()
         self.published_events += 1
         self.async_set_updated_data(self.devices)
@@ -231,6 +251,10 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         attributes = {"field_observed_at": observed.isoformat() if observed else None,
                       "vehicle_measured_at": measured.isoformat() if measured else None,
                       "quality": quality, "last_known": quality == "stale"}
+        packet = self.packet_clocks.get(device_id, {}).get(key)
+        if packet is not None:
+            attributes["source_packet_at"] = packet[0].isoformat() if packet[0] else None
+            attributes["field_received_at"] = packet[1].isoformat()
         if key == "central_lock":
             source = self.devices.get(device_id, {}).get("central_lock_source", "provider")
             attributes["state_source"] = source
@@ -259,6 +283,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.observed = {}
         self.observed_monotonic = {}
         self.measured = {}
+        self.packet_clocks = {}
         self._stale.clear()
         self._connection_epoch.clear()
         self.async_set_updated_data(self.devices)

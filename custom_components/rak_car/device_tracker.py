@@ -11,7 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-from .state_model import nested_value, number_value
+from .state_model import coherent_location, nested_value, number_value
 from .coordinator import RakCarDataUpdateCoordinator
 from .entity_discovery import provider_supports_field, register_device_entities
 
@@ -79,13 +79,30 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
             "suggested_area": "Garage",
         }
 
+    def _coherent_position(self) -> bool:
+        if getattr(self.coordinator.client, "provider", None) != "pandora":
+            return True
+        # Numeric sensors still expose every independently accepted axis.
+        # Do not create a position from two different provider fix times,
+        # unknown measurement clocks, or expired observations.
+        lat = self.coordinator.field_attributes(self._device_id, "geo.lat")
+        lon = self.coordinator.field_attributes(self._device_id, "geo.lon")
+        return (lat["vehicle_measured_at"] is not None
+                and lat["vehicle_measured_at"] == lon["vehicle_measured_at"]
+                and lat["quality"] not in ("stale", "unknown")
+                and lon["quality"] not in ("stale", "unknown"))
+
     @property
     def latitude(self) -> float | None:
+        if not self._coherent_position():
+            return None
         state = self.coordinator.devices.get(self._device_id, {})
         return number_value(nested_value(state, "geo.lat"), -90, 90)
 
     @property
     def longitude(self) -> float | None:
+        if not self._coherent_position():
+            return None
         state = self.coordinator.devices.get(self._device_id, {})
         return number_value(nested_value(state, "geo.lon"), -180, 180)
 
@@ -101,6 +118,9 @@ class RakCarDeviceTracker(CoordinatorEntity, TrackerEntity):
         return (
             self.coordinator.field_available(self._device_id, "geo.lat")
             and self.coordinator.field_available(self._device_id, "geo.lon")
+            and coherent_location(self.coordinator.observed.get(self._device_id, {}),
+                                  self.coordinator.measured.get(self._device_id, {}),
+                                  self.coordinator.packet_clocks.get(self._device_id, {}))
             and self.latitude is not None
             and self.longitude is not None
         )

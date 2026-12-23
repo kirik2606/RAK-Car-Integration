@@ -109,7 +109,15 @@ async def run():
         receipt = manual.field_observed_monotonic[42]["autolaunch"]
         manual.handle_event_object([{"device_id":42,"device_state":{"autolaunch":"EnabledNormalStop","last_device_exchange_time":(stamp-timedelta(seconds=2)).isoformat()}}])
         assert manual.device_states[42]["autolaunch"] == "EnabledStarted" and manual.field_observed_monotonic[42]["autolaunch"] == receipt
-        assert 42 not in manual._post, "target push should cancel second read"
+        assert 42 in manual._post, "phase alone must not cancel the available second read"
+        # Separate physical confirmation proves the engine started. No timer
+        # had been published for this test vehicle; do not require one.
+        await asyncio.sleep(.01)
+        ignition_stamp = datetime.now(timezone.utc)
+        manual.handle_event_object([{"device_id":42,"device_state":{"ignition_switch":"EngineStarted",
+                                       "last_device_exchange_time":ignition_stamp.isoformat()}}])
+        assert 42 not in manual._post, "coherent phase+engine push should cancel second read"
+        assert manual.websocket.send.await_count == 2, "actuator must not be sent twice"
         await manual._disconnect()
         print("PASS: native HA Tecel Start, authentic direct user only, no preread on ConnectFailed")
         # The real native HA button uses the same exact, read-only coordinator
@@ -282,6 +290,82 @@ async def run():
         phase_co.handle_disconnect()
         assert not mode.available and not session.available
         print("PASS: automatic Tecel whole-minute entity, per-field clocks and all three remote start phases")
+        # Production client -> real HA coordinator -> real sensor paths for
+        # interleaved telemetry. The expired read window is deliberately left
+        # populated, exactly as after a normal manual refresh.
+        late = RakCarClient("synthetic@example.invalid", "synthetic",
+                            lambda device, snapshot: late_co.handle_device_update(device, snapshot),
+                            allow_commands=True)
+        late_co = RakCarDataUpdateCoordinator(hass, late, opt_entry)
+        late.devices = [{"device_id": 88, "permissions": {"Control": True},
+                         "possible_commands": {"autolaunchProlongate": True}}]
+        late._session_discovered = late.watch_confirmed = True
+        late.websocket = SimpleNamespace(send=AsyncMock(), close=AsyncMock())
+        late_engine = RakCarBinarySensor(late_co, 88, "Synthetic", "Test", "engine_running",
+                                         "Engine", BinarySensorDeviceClass.RUNNING, "engine_running")
+        late_session = RakCarBinarySensor(late_co, 88, "Synthetic", "Test", "remote_start",
+                                          "Remote Start", None, "remote_start")
+        late_phase = RakCarSensor(late_co, 88, "Synthetic", "Test", phase_id, "Phase",
+                                  None, None, "mdi:engine", phase_id, None)
+        late_minutes = RakCarSensor(late_co, 88, "Synthetic", "Test", dst, "Timer",
+                                    "min", None, None, dst, None)
+        late_voltage = RakCarSensor(late_co, 88, "Synthetic", "Test", "battery_voltage", "Battery",
+                                    "V", SensorDeviceClass.VOLTAGE, None, "accum_voltage", SensorStateClass.MEASUREMENT)
+        base = datetime.now(timezone.utc) - timedelta(seconds=40)
+        def late_event(offset, **fields):
+            stamp = (base + timedelta(seconds=offset)).isoformat()
+            late.handle_event_object([{"device_id":88,"device_state":{
+                "last_device_exchange_time":stamp, **fields}}])
+            late_co._flush(88)
+        late_event(0, ignition_switch="EngineOff", autolaunch="EnabledNormalStop",
+                   autolaunch_remaining_time=0)
+        late._cache_windows[88] = (monotonic() - 21, base - timedelta(seconds=21))
+        late_event(5, accum_voltage=14)
+        voltage_attrs = late_voltage.extra_state_attributes
+        late_event(4, ignition_switch="EngineStarted", autolaunch="EnabledStarted",
+                   autolaunch_remaining_time=17, accum_voltage=10)
+        assert late_engine.is_on is True and late_session.is_on is True
+        assert late_phase.native_value == "on"
+        assert late_voltage.native_value == 14 and late_voltage.extra_state_attributes == voltage_attrs
+        assert late_phase.extra_state_attributes == late_session.extra_state_attributes
+        learned = late_engine.extra_state_attributes
+        assert learned["field_observed_at"] == (base + timedelta(seconds=4)).isoformat()
+        assert learned["vehicle_measured_at"] is None and learned["quality"] == "unverified"
+        assert late_minutes.native_value is None and not late_minutes.available
+        assert not late.additional_command_ready(88, "AutolaunchExtend")
+        late_event(4, ignition_switch="EngineOff", autolaunch="EnabledNormalStop")
+        assert late_engine.is_on is True and late_session.is_on is True
+        assert late_engine.extra_state_attributes == learned
+        # A genuinely newer ordinary event can clear the display fragment.
+        late_event(6, ignition_switch="EngineOff", autolaunch="EnabledNormalStop")
+        assert late_engine.is_on is False and late_session.is_on is False
+        assert late_minutes.native_value is None and not late_minutes.available
+        assert not late.additional_command_ready(88, "AutolaunchExtend")
+        # After the earlier cache window, one authoritative phase+timer exchange
+        # can arrive after a different, newer voltage frame. Keep the timer and
+        # real capability without issuing a command.
+        late_event(36, accum_voltage=14.1)
+        late_event(34, ignition_switch="EngineStarted", autolaunch="EnabledStarted",
+                   autolaunch_remaining_time=17, geo={"lat":51.1,"lon":3.0})
+        assert late_minutes.native_value == 17 and late_minutes.available
+        assert late.additional_command_ready(88, "AutolaunchExtend")
+        assert late_engine.is_on is True and late_session.is_on is True
+        assert late_voltage.native_value == 14.1
+        late_tracker = RakCarDeviceTracker(late_co, 88, "Synthetic", "Test")
+        assert late_tracker.available
+        late_event(37, geo={"lat":51.2})
+        assert not late_tracker.available
+        lat,lon = (late_co.field_attributes(88, "geo." + axis) for axis in ("lat", "lon"))
+        assert lat["source_packet_at"] != lon["source_packet_at"]
+        late_event(37, geo={"lon":4.0})
+        assert late_tracker.available and late_tracker.longitude == 4.0
+        assert late_co.field_attributes(88,"geo.lon")["vehicle_measured_at"] is None
+        late_co.handle_catalog([{"device_id":88}])
+        late_co.handle_catalog([])
+        assert not late_tracker.available and not late_engine.available
+        late_co.handle_disconnect()
+        await late._disconnect()
+        print("PASS: real HA entities preserve ordered split phase/engine and do not invent session timer")
         # The exact-runtime Docker test deliberately does not start HA networking.
         # Only the injected HTTP session is fake; the provider projection and entities are real.
         with patch("custom_components.rak_car.provider_clients.async_get_clientsession", return_value=object()):

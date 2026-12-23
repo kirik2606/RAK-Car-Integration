@@ -21,6 +21,21 @@ def merge_state(previous, patch):
     return result
 
 
+def coherent_location(observed, measured, packets):
+    """Two published coordinates must describe one fix, not just one vehicle."""
+    paths = ("geo.lat", "geo.lon")
+    times = tuple(measured.get(k) for k in paths)
+    if any(t is not None for t in times) and (times[0] is None or times[0] != times[1]):
+        return False
+    source = tuple(packets.get(k, (None, None))[0] for k in paths)
+    if any(t is not None for t in source):
+        return source[0] is not None and source[0] == source[1]
+    if times[0] is not None:
+        return True
+    receipt = tuple(observed.get(k) for k in paths)
+    return receipt[0] is not None and receipt[0] == receipt[1]
+
+
 def nested_value(state, path):
     value = state
     for key in path.split("."):

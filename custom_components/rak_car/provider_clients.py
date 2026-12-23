@@ -17,10 +17,11 @@ from time import monotonic, time
 import aiohttp
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .state_model import merge_state
 from .http_transport import AccessDenied, CloudError, CloudHTTP, InvalidCredentials, TokenRejected, retry_delay
 from .provider_auth import STAR_API, ZONT_API, StarlineAuth, star_code
 from .provider_model import (
-    COMMANDS, PROVIDERS, extension_allowed, latest_zont_gps, latest_zont_voltage, pandora_state,
+    COMMANDS, PROVIDERS, extension_allowed, latest_zont_gps, latest_zont_voltage_sample, pandora_state,
     starline_activity, starline_activity_fresh, starline_boolean, starline_command_payloads,
     starline_new_timer_sample, starline_obd_v3, starline_state, starline_status,
     starline_timer_sample, with_lock_fallback, zont_command, zont_heater_allowed, zont_start_blocked, zont_state,
@@ -110,11 +111,15 @@ class ExternalClient:
 
     def record(self, source_id, name, model, state, commands, source):
         key = self.device_key(source_id)
-        if "central_lock" in state:
+        if state.get("central_lock_source") == "derived_from_guard":
+            state = {name: value for name, value in state.items()
+                     if name not in ("central_lock", "central_lock_source")}
+        elif "central_lock" in state:
             self._native_locks.add(key)
         state = with_lock_fallback(state, key in self._native_locks)
-        return key, ({"device_id": key, "name": str(name or "Vehicle"),
-                      "model": str(model or "Unknown"), "manufacturer": self.manufacturer},
+        prior_info = self.records.get(key, ({},))[0]
+        return key, ({"device_id": key, "name": str(name or prior_info.get("name") or "Vehicle"),
+                      "model": str(model or prior_info.get("model") or "Unknown"), "manufacturer": self.manufacturer},
                      state, frozenset(commands) & COMMANDS, source)
 
     async def authenticate(self):
@@ -154,6 +159,17 @@ class ExternalClient:
                         or authorize() is not True):
                     return
                 before = {key: dict(fields) for key, fields in self.field_measured_at.items()}
+                # Refresh builds a candidate and updates provider-local source
+                # clocks/caches before final scope validation. A rejected
+                # candidate must not fence a later authorized observation.
+                cache_names = ("_native_locks", "_star_field_activity", "_star_activity",
+                               "_star_guard_activity", "_star_exact_watermarks", "_star_field_packets",
+                               "_star_future_packets", "_star_controls", "_star_control_catalog",
+                               "_star_control_catalog_until", "_obd", "_obd_v3", "_star_timers",
+                               "_star_timer_history", "_gps_watermarks", "_voltage_watermarks",
+                               "fresh_paths")
+                prior_cache = {name: deepcopy(getattr(self, name)) for name in cache_names
+                               if self.provider in {"starline", "zont"} and hasattr(self, name)}
                 self._manual_telemetry_authorize = lambda: (
                     self.vehicle_refresh_supported(device_id) and authorize() is True
                 )
@@ -168,10 +184,16 @@ class ExternalClient:
                     published = True
                 finally:
                     self._manual_telemetry_authorize = None
-                    if not published and self.provider in {"starline", "zont"}:
-                        # These pollers hold this lock for all telemetry. Do
-                        # not disturb independently received Pandora push data.
+                    if (not published and self.provider in {"starline", "zont"}
+                            and self._running and self._ready):
+                        # These pollers hold the lock for all telemetry.
+                        # Leave cooldowns/Retry-After intact: I/O really happened.
+                        # Never restore cached data across explicit disconnect.
                         self.field_measured_at = before
+                        for name, value in prior_cache.items():
+                            setattr(self, name, value)
+                        if "fresh_paths" not in prior_cache and hasattr(self, "fresh_paths"):
+                            del self.fresh_paths
                     self._telemetry_not_before = monotonic() + self.interval
         except _VehicleReadScopeExpired:
             pass  # An already submitted HTTP request cannot be unsent.
@@ -699,6 +721,12 @@ class StarlineClient(ExternalClient):
         self._star_control_catalog_until = {}
         self._star_activity = {}
         self._star_guard_activity = {}
+        self._star_field_activity = {}
+        # Separate exact state-packet clocks from account activity. The
+        # latter orders display values but cannot establish command proof.
+        self._star_exact_watermarks = {}
+        self._star_field_packets = {}
+        self._star_future_packets = {}
 
     async def _authenticate(self):
         session = self.data["starline_session"]
@@ -760,6 +788,142 @@ class StarlineClient(ExternalClient):
         self._star_control_catalog_until[device_id] = now + 3600
         return fallback
 
+    def _star_merge(self, raw_id, raw, values):
+        """Apply each reported field independently; activity is ordering, not measurement."""
+        key = self.device_key(raw_id)
+        old = self.device_states.get(key, {})
+        stamp = starline_activity(raw)
+        clocks = self._star_field_activity.setdefault(raw_id, {})
+        valid = starline_activity_fresh(raw, time(), self.max_observation_age)
+        car = raw.get("car_state")
+        car = car if isinstance(car, dict) else {}
+        explicit = {"run": "ignition_switch", "ign": "engine_running", "r_start": "remote_start",
+                    "neutral": "program_neutral", "arm": "guard", "hood": "hood",
+                    "trunk": "trunk", "door": "doors", "alarm": "alarm",
+                    "hbrake": "parking_brake"}
+        by_field = {field: wire for wire, field in explicit.items()}
+        exact_clock = starline_activity({"ts_activity": car.get("ts")})
+        exact_watermarks = self._star_exact_watermarks.setdefault(raw_id,{})
+        packets = self._star_field_packets.setdefault(raw_id,{})
+        future = self._star_future_packets.setdefault(raw_id,{})
+        receipt = time()
+        patch = dict(values)
+        if "car_state" in raw and raw["car_state"] is None:
+            for field in explicit.values():
+                patch[field] = None
+        for wire, field in explicit.items():
+            if wire in car and car[wire] is None and field not in patch:
+                patch[field] = None
+        for wire, field in (("battery", "accum_voltage"), ("ctemp", "inside_temp"),
+                            ("etemp", "engine_temp"), ("gsm_lvl", "gsm_level")):
+            if wire in raw and raw[wire] is None:
+                patch[field] = None
+        if "ctemp" not in raw and "mayak_temp" in raw and raw["mayak_temp"] is None:
+            patch["inside_temp"] = None
+        if "status" in raw and raw["status"] is None:
+            patch["connection_state"] = None
+        if "position" in raw and raw["position"] is None:
+            patch.update(geo=None, geo_ext=None)
+        if "balance" in raw:
+            active = (raw["balance"].get("active") if isinstance(raw["balance"], dict) else None)
+            if raw["balance"] is None or (isinstance(raw["balance"], dict)
+                                          and "active" in raw["balance"] and active is None):
+                patch["balance"] = None
+        # Independently supplied balance/cell attributes have separate clocks;
+        # GPS coordinates are a single coherent fix.
+        for group in ("balance", "geo_ext"):
+            if isinstance(patch.get(group), dict):
+                parts = patch.pop(group)
+                for sub, value in parts.items():
+                    patch[group+"."+sub] = value
+        accepted = {}
+        fresh = set()
+        old_parts = leaves(old)
+        for field, value in patch.items():
+            if field == "connection_state":
+                accepted[field] = value
+                if field not in old or old[field] != value:
+                    fresh.add(field)
+                continue
+            # A malformed or future clock must never fence a valid later reading.
+            previous = clocks.get(field)
+            if "." in field:
+                previous = max(previous or 0, clocks.get(field.split(".", 1)[0], 0)) or None
+            elif field in ("balance", "geo_ext") and value is None:
+                previous = max([previous or 0] + [stamp for path, stamp in clocks.items()
+                                                 if path.startswith(field+".")]) or None
+            if field == "guard":
+                previous = max(previous or 0, self._star_guard_activity.get(raw_id, 0)) or None
+            # Only the actual reported car_state field owns state.ts.
+            # Unrelated temperature/activity cannot replace this clock.
+            packet_stamp = exact_clock if by_field.get(field) in car else None
+            last_exact = exact_watermarks.get(field)
+            bad = future.setdefault(field, set())
+            bad.intersection_update({value for value in bad
+                                     if value >= receipt - self.max_observation_age})
+            if packet_stamp is not None and packet_stamp > receipt:
+                # Quarantine first-received impossible future stamps. A
+                # later replay is still not proof; do not make those
+                # stamps an ordering watermark for valid earlier samples.
+                bad.add(packet_stamp)
+                continue
+            if packet_stamp is not None and packet_stamp in bad:
+                continue
+            exact_valid = packet_stamp is not None and packet_stamp <= receipt
+            exact_recent = exact_valid and receipt - packet_stamp <= self.max_observation_age
+            if packet_stamp is not None and last_exact is not None and packet_stamp < last_exact:
+                continue
+            if not valid and not exact_recent:
+                if field in self._STATUS_FIELDS or previous is not None or (stamp is not None and stamp > receipt + 30):
+                    continue
+            if (previous is not None and (stamp is None or stamp < previous)
+                    and not (exact_valid and (last_exact is None or packet_stamp > last_exact))):
+                continue
+            accepted[field] = value
+            if valid:
+                clocks[field] = max(clocks.get(field,0), stamp)
+            advanced = (exact_valid and
+                        (last_exact is not None and packet_stamp > last_exact
+                         or last_exact is None and (previous is None or packet_stamp > previous)))
+            if exact_valid:
+                exact_watermarks[field] = packet_stamp
+            compared = old_parts if "." in field else old
+            # New account activity alone is not a new dated observation;
+            # never renew an unchanged exact state packet's receipt.
+            activity_advanced = (not exact_valid and last_exact is None and valid
+                                 and (previous is None or stamp > previous))
+            changed = field not in compared or value != compared.get(field) or advanced or activity_advanced
+            if changed:
+                fresh.update(leaves({field: value}))
+                if by_field.get(field) in car:
+                    packets[field] = packet_stamp if exact_valid else None
+                elif field in by_field:
+                    packets[field] = None
+            elif exact_valid and field not in packets:
+                # Learning a clock on an identical cache replay does not
+                # invent a new receipt.
+                packets[field] = packet_stamp
+            elif (not exact_valid and by_field.get(field) in car and valid
+                  and previous is not None and stamp > previous):
+                # Newly reported undated value may be useful for display,
+                # but cannot transfer an earlier field's proof clock.
+                packets[field] = None
+        expanded = {}
+        for path, value in accepted.items():
+            if "." in path:
+                group, sub = path.split(".", 1)
+                expanded.setdefault(group, {})[sub] = value
+            else:
+                expanded[path] = value
+        state = merge_state(old, expanded)
+        for field, value in expanded.items():
+            if value is None:
+                state.pop(field, None)
+        if "guard" in accepted and key not in self._native_locks:
+            state.pop("central_lock", None)
+            state.pop("central_lock_source", None)
+        return state, fresh
+
     async def refresh(self):
         from starline import StarlineDevice
 
@@ -787,34 +951,48 @@ class StarlineClient(ExternalClient):
                 now = time()
                 timer = starline_timer_sample(detail, raw_id, now, self.max_observation_age,
                                              previous=self._star_timer_history.get(raw_id))
-                if starline_new_timer_sample(self._star_timer_history.get(raw_id), timer):
+                history_sample = self._star_timer_history.get(raw_id)
+                new_session = (self.device_states.get(self.device_key(raw_id), {}).get("remote_start") is False
+                               and timer is not None and history_sample is not None
+                               and timer[0] > history_sample[0])
+                if starline_new_timer_sample(history_sample, timer) or new_session:
                     self._star_timer_history[raw_id] = self._star_timers[raw_id] = timer
                     fresh_timer = raw_id
-                elif timer is None:
+                elif (isinstance(detail.get("data"), dict)
+                      and str(detail["data"].get("device_id")) == raw_id
+                      and isinstance(detail["data"].get("state"), dict)
+                      and detail["data"]["state"].get("r_start") is False
+                      and type(detail["data"]["state"].get("ts")) in (int, float)
+                      and 0 <= now - detail["data"]["state"]["ts"] <= self.max_observation_age
+                      and (raw_id not in self._star_timer_history
+                           or detail["data"]["state"]["ts"] >= self._star_timer_history[raw_id][0])):
                     self._star_timers.pop(raw_id, None)
                 projected = starline_obd_v3(detail, raw_id, now)
                 if projected is not None:
-                    self._obd_v3[raw_id] = projected
-                    self._obd.pop(raw_id, None)
+                    values, stamp = projected
+                    samples = self._obd_v3.setdefault(raw_id, {})
+                    obd_wire = detail["data"]["obd"]
+                    for wire, path in (("fuel_litres","fuel_level"), ("fuel_percent","fuel_percent"),
+                                       ("mileage","route")):
+                        if wire in obd_wire and obd_wire[wire] is None:
+                            values[path] = None
+                    for path, value in values.items():
+                        if path not in samples or stamp > samples[path][1]:
+                            samples[path] = (value, stamp)
                     fresh_obd = raw_id
                 else:
-                    self._obd_v3.pop(raw_id, None)
                     obd = await self._request("GET", "v1/device/" + raw_id + "/obd_params")
                     if isinstance(obd.get("obd_params"), dict):
                         self._obd[raw_id] = obd["obd_params"]
                         fresh_obd = raw_id
-                    else:
-                        self._obd.pop(raw_id, None)
             except (InvalidCredentials, TokenRejected, AccessDenied):
                 raise
             except CloudError as exc:
                 if exc.retry_after:
                     self._respect_provider_cooldown(exc.retry_after)
                     optional_deferred = True
-                # Missing OBD never invalidates the completed user_info read.
-                self._obd.pop(raw_id, None)
-                self._obd_v3.pop(raw_id, None)
-                self._star_timers.pop(raw_id, None)
+                # A failed optional read is not a report that previous readings vanished.
+                # Preserve their original receipt and source clocks.
         records, fresh_paths, payloads, activity = {}, {}, {}, {}
         measured = {}
         seen = set()
@@ -825,37 +1003,60 @@ class StarlineClient(ExternalClient):
             if raw_id in seen:
                 continue
             seen.add(raw_id)
-            if raw.get("status") not in (0, 1, "0", "1"):
-                continue
+            status_valid = raw.get("status") in (0, 1, "0", "1")
+            key = self.device_key(raw_id)
             device = StarlineDevice()
-            device.update({**raw, "balance": raw.get("balance") or {},
+            device.update({**raw, "status": raw.get("status") if status_valid else 0,
+                           "balance": raw.get("balance") or {},
                            "functions": raw.get("functions") or [],
                            "car_state": raw.get("car_state") or {}})
+            # Primary telemetry and optional cached OBD have different clocks.
+            primary = starline_state(device)
+            if not status_valid:
+                primary.pop("connection_state", None)
+                if "gsm_lvl" in raw:
+                    # An unknown connection does not authorize a new online
+                    # GSM projection. Keep the prior reading unless explicit null.
+                    primary.pop("gsm_level", None)
+            legacy_projection = {}
             if raw_id in self._obd:
                 device.update_obd(self._obd[raw_id])
-            state = starline_state(device)
+                legacy_projection = starline_state(device)
+            key = self.device_key(raw_id)
             source_activity = {"ts_activity": raw.get("ts_activity")}
             old_activity = self._star_activity.get(raw_id, {})
             old_stamp, new_stamp = starline_activity(old_activity), starline_activity(source_activity)
-            source_newer = new_stamp is not None and (old_stamp is None or new_stamp > old_stamp)
-            fresh_activity = starline_activity_fresh(source_activity, time(), self.max_observation_age)
-            regressed = old_stamp is not None and (new_stamp is None or new_stamp < old_stamp)
-            if regressed or not fresh_activity:
-                # A stale account packet cannot replace/re-age distinct facts.
-                old = self.device_states.get(self.device_key(raw_id), {})
-                for field in self._STATUS_FIELDS:
-                    state.pop(field, None)
-                    if field in old:
-                        state[field] = old[field]
-            if not fresh_activity or regressed or state.get("remote_start") is not True:
+            source_valid = starline_activity_fresh(source_activity, time(), self.max_observation_age)
+            state, new_paths = self._star_merge(raw_id, raw, primary)
+            if state.get("remote_start") is not True:
                 self._star_timers.pop(raw_id, None)
             timer = self._star_timers.get(raw_id)
             if timer is not None:
                 state[self._TIMER_FIELD] = timer[1]
-            projection = self._obd_v3.get(raw_id)
-            if projection is not None:
-                values, stamp = projection
-                state.update(values)
+                if fresh_timer == raw_id:
+                    new_paths.add(self._TIMER_FIELD)
+            else:
+                state.pop(self._TIMER_FIELD, None)
+            previous_measurements = self.field_measured_at.get(key, {})
+            measurements = {}
+            projection = self._obd_v3.get(raw_id, {})
+            for path, (value, stamp) in projection.items():
+                sample = datetime.fromtimestamp(stamp, timezone.utc)
+                old_sample = previous_measurements.get(path)
+                if old_sample is not None and sample < old_sample:
+                    state[path] = self.device_states[key][path]
+                    measurements[path] = old_sample
+                    new_paths.discard(path)
+                    continue
+                if value is None:
+                    state.pop(path, None)
+                    continue
+                state[path] = value
+                measurements[path] = sample
+                if old_sample is None or sample > old_sample:
+                    new_paths.add(path)
+                else:
+                    new_paths.discard(path)
             command_source = raw
             functions = raw.get("functions")
             if not optional_deferred and is_owned and isinstance(functions, list) and "state" in functions:
@@ -872,32 +1073,44 @@ class StarlineClient(ExternalClient):
                     command_source = {**raw, "controls": controls}
             commands = starline_command_payloads(command_source, is_owned)
             payloads[raw_id] = commands
-            activity[raw_id] = old_activity if regressed else source_activity
-            key, record = self.record(raw_id, device.name, device.typename, state, commands, raw_id)
-            records[key] = record
-            if projection is not None:
-                measured[key] = {field: datetime.fromtimestamp(stamp, timezone.utc) for field in values}
-            elif raw_id in self._obd:
+            activity[raw_id] = (source_activity if source_valid and
+                                (old_stamp is None or new_stamp >= old_stamp) else old_activity)
+            if raw_id in self._obd:
                 cached = self._obd[raw_id]
-                samples = {}
                 for field, raw_field in (("fuel_level", "fuel"), ("fuel_percent", "fuel"), ("route", "mileage")):
                     sample = cached.get(raw_field)
                     ts = sample.get("ts") if isinstance(sample, dict) else None
-                    if field in state and type(ts) in (float, int) and 0 < ts < 4102444800 and ts <= time() + 30:
-                        samples[field] = datetime.fromtimestamp(ts, timezone.utc)
-                measured[key] = samples
-            fresh_paths[key] = set(leaves(state))
-            if fresh_obd != raw_id:
-                fresh_paths[key] -= {"route", "fuel_level", "fuel_percent"}
-            if not (source_newer and fresh_activity):
-                fresh_paths[key] -= self._STATUS_FIELDS
-            if fresh_timer != raw_id:
-                fresh_paths[key].discard(self._TIMER_FIELD)
+                    if field in legacy_projection and field not in projection and type(ts) in (float, int) and 0 < ts < 4102444800 and ts <= time() + 30:
+                        sample_at = datetime.fromtimestamp(ts, timezone.utc)
+                        previous = previous_measurements.get(field)
+                        if previous is not None and sample_at <= previous:
+                            if field in self.device_states.get(key, {}):
+                                state[field] = self.device_states[key][field]
+                                measurements[field] = previous
+                                new_paths.discard(field)
+                        else:
+                            state[field] = legacy_projection[field]
+                            measurements[field] = sample_at
+                            new_paths.add(field)
+            measured[key] = {field: stamp for field, stamp in previous_measurements.items()
+                             if field in state and field not in new_paths}
+            measured[key].update(measurements)
+            if state.get("central_lock_source") == "derived_from_guard" and "guard" in new_paths:
+                new_paths.add("central_lock")
+            if "guard" in new_paths:
+                new_paths.add("central_lock")
+            key, record = self.record(raw_id, device.name, device.typename, state, commands, raw_id)
+            records[key] = record
+            fresh_paths[key] = new_paths
         # Removed vehicles cannot inherit a countdown from an older catalog.
         for raw_id in self._star_timers.keys() - activity.keys():
             self._star_timers.pop(raw_id, None)
         for raw_id in self._star_timer_history.keys() - activity.keys():
             self._star_timer_history.pop(raw_id, None)
+        for table in (self._star_field_activity,self._star_exact_watermarks,
+                      self._star_field_packets,self._star_future_packets):
+            for removed in table.keys()-activity.keys():
+                table.pop(removed)
         if optional_deferred:
             # Partial catalog: publish telemetry only for this batch. Restore
             # commands only on a successful later read, never on a timer.
@@ -911,6 +1124,51 @@ class StarlineClient(ExternalClient):
                                      if key in activity}
         self.fresh_paths = fresh_paths
         return records
+
+    def _schedule_guard_refresh(self, source_id, command, *, sent_at=None):
+        super()._schedule_guard_refresh(source_id, command, sent_at=sent_at)
+        pending = self._guard_refresh_pending[self.device_key(source_id)]
+        pending["sent_wall"] = time() - max(0, monotonic()-pending["sent"])
+        pending["source_baseline"] = self._star_field_packets.get(str(source_id),{}).get(pending["field"])
+
+    def _guard_confirmed(self, key, pending):
+        if not super()._guard_confirmed(key,pending):
+            return False
+        field = pending.get("field")
+        if field is None:
+            return True
+        record = self.records.get(key)
+        packet = self._star_field_packets.get(str(record[3]),{}).get(field) if record is not None else None
+        sent = pending.get("sent_wall")
+        baseline = pending.get("source_baseline")
+        return (packet is not None and sent is not None and packet > sent
+                and (baseline is None or packet > baseline))
+
+    def packet_provenance(self, device_id):
+        """Additive ordering evidence, not physical measurement or completion."""
+        record = self.records.get(device_id)
+        if record is None:
+            return {}
+        clocks = self._star_field_packets.get(str(record[3]),{})
+        received = self.field_observed_at.get(device_id,{})
+        state = self.device_states.get(device_id,{})
+        result = {}
+        for path, receipt in received.items():
+            source_path = ("guard" if path=="central_lock"
+                           and state.get("central_lock_source")=="derived_from_guard" else path)
+            stamp = clocks.get(source_path)
+            result[path] = (datetime.fromtimestamp(stamp,timezone.utc) if stamp is not None else None,
+                            receipt)
+        return result
+
+    def split_display_clocks(self, device_id, observed, received):
+        # Bound UI age by an accepted exact source-packet time if known;
+        # packet_provenance still contains the original receipt separately.
+        for path,(stamp,actual) in self.packet_provenance(device_id).items():
+            if stamp is not None and path in received and stamp < actual:
+                observed[path] = stamp
+                # Preserve actual receipt for the coordinator's connection-
+                # epoch checks. Source age is separate packet provenance.
 
     def command_availability_reason(self, device_id, command):
         reason = super().command_availability_reason(device_id, command)
@@ -927,47 +1185,65 @@ class StarlineClient(ExternalClient):
             if not isinstance(raw, dict):
                 continue
             key = self.device_key(raw.get("device_id"))
-            if key not in targets or monotonic() >= targets[key]["deadline"]:
+            if key not in targets or monotonic() >= targets[key]["deadline"] or key not in self.records:
                 continue
-            if not starline_activity_fresh(raw, time()):
-                continue
-            if key not in self.records or str(self.records[key][3]) != str(raw.get("device_id")):
+            activity_valid = starline_activity_fresh(raw, time())
+            exact_car = raw.get("car_state")
+            exact_stamp = (starline_activity({"ts_activity":exact_car.get("ts")})
+                           if isinstance(exact_car,dict) else None)
+            exact_valid = exact_stamp is not None and 0 <= time()-exact_stamp <= self.max_observation_age
+            if not activity_valid and not exact_valid:
                 continue
             raw_id = str(raw["device_id"])
-            old_stamp = starline_activity(self._star_activity.get(raw_id, {}))
-            stamp = starline_activity(raw)
-            if old_stamp is not None and stamp is not None and stamp < old_stamp:
+            info, old, commands, source = self.records[key]
+            if str(source) != raw_id:
                 continue
+            stamp = starline_activity(raw)
+            old_stamp = starline_activity(self._star_activity.get(raw_id, {}))
+            clocks = self._star_field_activity.setdefault(raw_id, {})
+            if not clocks and old_stamp is not None:
+                for existing in old:
+                    clocks.setdefault(existing, old_stamp)
             car = raw.get("car_state")
             if not isinstance(car, dict):
                 continue
-            if targets[key].get("field", "guard") == "guard":
-                arm = starline_boolean(car.get("arm"))
-                if arm is None or stamp is None:
-                    continue
-                guard = "SafeGuardOn" if arm else "SafeGuardOff"
-                latest = max(old_stamp or 0, self._star_guard_activity.get(raw_id, 0))
-                # An identical cached account packet is not a new guard
-                # observation. Do not update the clocks of any other fields.
-                if stamp < latest or (stamp == latest and self.device_states[key].get("guard") == guard):
-                    continue
-                if self._apply_guard_read(key, guard, before):
-                    self._star_guard_activity[raw_id] = stamp
-            else:
-                values = starline_status(car)
-                for field in ("trunk", "hood"):
-                    value = starline_boolean(car.get(field))
-                    if value is not None:
-                        values[field] = "Open" if value else "Close"
-                clear = set()
-                if values.get("remote_start") is False:
-                    clear.add(self._TIMER_FIELD)
-                    self._star_timers.pop(raw_id, None)
-                # Same packet may change a status but repeated unchanged values
-                # must not turn an acknowledgement into fresh observation.
-                fresh = set(values) if old_stamp is None or stamp > old_stamp else set()
-                self._apply_command_read(key, values, set(values), before, targets[key],
-                                         clear=clear, fresh_paths=fresh)
+            values = starline_status(car)
+            arm = starline_boolean(car.get("arm"))
+            if arm is not None:
+                values["guard"] = "SafeGuardOn" if arm else "SafeGuardOff"
+            for path, wire in (("trunk","trunk"), ("hood","hood"), ("doors","door"),
+                               ("alarm","alarm"), ("parking_brake","hbrake")):
+                value = starline_boolean(car.get(wire))
+                if value is not None:
+                    values[path] = value if path == "doors" else (
+                        ("Open" if value else "Close") if path in ("trunk","hood") else ("On" if value else "Off"))
+            # A normal user_info row also has additional telemetry. Model it
+            # through the same projector, not through a target-specific slice.
+            if activity_valid and raw.get("status") in (0, 1, "0", "1"):
+                from starline import StarlineDevice
+                device = StarlineDevice()
+                device.update({**raw, "balance": raw.get("balance") or {},
+                               "functions": raw.get("functions") or [], "car_state": car})
+                values = {**starline_state(device), **values}
+            field = targets[key].get("field", "guard")
+            if field is not None and self.field_observed_monotonic.get(key, {}).get(field) != before[key]:
+                values.pop(field, None)
+                # Absence here means skip this target, not an explicit unknown.
+                wire = {"guard":"arm", "engine_running":"ign", "remote_start":"r_start"}.get(field)
+                if wire is not None:
+                    car = {k:v for k,v in car.items() if k != wire}
+            state, fresh = self._star_merge(raw_id, {**raw, "car_state": car}, values)
+            if state.get("remote_start") is False:
+                state.pop(self._TIMER_FIELD, None)
+                self._star_timers.pop(raw_id, None)
+            state = with_lock_fallback(state, key in self._native_locks)
+            if "guard" in fresh and state.get("central_lock_source") == "derived_from_guard":
+                fresh.add("central_lock")
+            self._publish_one(key, (info, state, commands, source), fresh=fresh)
+            # Guard-only requests cannot renew the account/permission clock.
+            if activity_valid and field == "guard" and "guard" in fresh:
+                self._star_guard_activity[raw_id] = stamp
+            elif activity_valid and field != "guard" and (old_stamp is None or stamp >= old_stamp):
                 self._star_activity[raw_id] = {"ts_activity": stamp}
 
     def _lost(self):
@@ -978,6 +1254,10 @@ class StarlineClient(ExternalClient):
         self._star_controls.clear()
         self._star_activity.clear()
         self._star_guard_activity.clear()
+        self._star_field_activity.clear()
+        self._star_exact_watermarks.clear()
+        self._star_field_packets.clear()
+        self._star_future_packets.clear()
         super()._lost()
 
     async def send_command(self, device_id, command, timeout=20.0, *, _gateway_authorize=None):
@@ -1040,14 +1320,17 @@ class ZontClient(ExternalClient):
         super().__init__(*args, **kwargs)
         self.location_device_visible = lambda _key: False  # Configured HA entry only.
         self._gps_watermarks = {}  # Source UTC clocks only, not a route or positions.
+        self._voltage_watermarks = {}  # Includes explicit unavailable tombstones.
 
     def _lost(self):
         self._gps_watermarks.clear()
+        self._voltage_watermarks.clear()
         super()._lost()
 
     def publish(self, records, *, fresh=None):
-        for key in self._gps_watermarks.keys() - records.keys():
-            self._gps_watermarks.pop(key)
+        for watermarks in (self._gps_watermarks, self._voltage_watermarks):
+            for key in watermarks.keys() - records.keys():
+                watermarks.pop(key)
         super().publish(records, fresh=fresh)
 
     def _publish_one(self, key, record, *, fresh=None):
@@ -1105,13 +1388,60 @@ class ZontClient(ExternalClient):
             raise CloudError("ZONT request rejected")
         return result
 
+    def _merge_zont_io(self, key, raw, values):
+        old = self.device_states.get(key, {})
+        io = raw.get("io")
+        io = io if isinstance(io, dict) else {}
+        patch = dict(values)
+        mapping = {"guard-state": "guard", "engine-state": "engine_running",
+                   "ignition-state": "ignition_switch", "doors": "doors", "hood": "hood",
+                   "trunk": "trunk", "siren": "siren", "balance-value": "balance"}
+        clear = {field for wire, field in mapping.items() if wire in io and field not in patch}
+        assignments = (raw.get("temperature_conf") or {}).get("assignments") or []
+        temperature = {"cabin":"inside_temp", "engine":"engine_temp", "outside":"outside_temp"}
+        for assignment, sample in zip(assignments, io.get("temperature") or []):
+            if assignment in temperature and temperature[assignment] not in patch:
+                clear.add(temperature[assignment])
+        gsm = io.get("gsm-state")
+        if isinstance(gsm, dict):
+            for wire, field in (("operator", "sim_1_vendor"), ("level", "gsm_level")):
+                if wire in gsm and field not in patch:
+                    clear.add(field)
+        auto = io.get("auto-ignition")
+        if "auto-ignition" in io:
+            if auto is None or (isinstance(auto, dict) and auto.get("available") is False):
+                clear.update({"zont_autostart_idle", "remote_start", "remote_start_phase",
+                              "remote_until", "remote_start_until", "zont_heater_session",
+                              "zont_combined_supported", "zont_heater_port"})
+            elif isinstance(auto, dict):
+                if "remote_start_phase" in patch and patch["remote_start_phase"] != "on":
+                    clear.update({"remote_until", "remote_start_until"})
+                if "until" in auto and "remote_until" not in patch:
+                    clear.update({"remote_until", "remote_start_until"})
+                config = auto.get("configuration")
+                if auto.get("available") is True and isinstance(config, dict) and config.get("engine") is True:
+                    clear.update({"remote_start_readiness", "remote_start_reason"})
+        state = merge_state({field: value for field, value in old.items()
+                             if field not in clear and field not in {"geo", "accum_voltage"}}, patch)
+        if "guard" in patch or "guard" in clear:
+            if key not in self._native_locks:
+                state.pop("central_lock", None)
+                state.pop("central_lock_source", None)
+        old_leaves = leaves(old)
+        fresh = {path for path, value in leaves(patch).items()
+                 if path not in old_leaves or old_leaves[path] != value}
+        if "guard" in fresh:
+            fresh.add("central_lock")
+        return state, fresh
+
     async def refresh(self):
         modern = await self._request("GET", "widget/v3/devices")
         legacy = await self._request("POST", "devices", json={"load_io": True})
         if not isinstance(modern.get("devices"), list) or not isinstance(legacy.get("devices"), list):
             raise CloudError("Invalid ZONT device list")
         metadata = {str(item.get("id")): item for item in modern["devices"] if isinstance(item, dict)}
-        records = {}
+        records, fresh_paths = {}, {}
+        previous_measurements = self.field_measured_at
         for raw in legacy["devices"]:
             if not isinstance(raw, dict):
                 continue
@@ -1122,9 +1452,16 @@ class ZontClient(ExternalClient):
             info = current.get("device_info") or {}
             model = info.get("model") or raw.get("devtype")
             widget = info.get("widget_type") or raw.get("widget_type")
+            prior = self.records.get(self.device_key(raw_id))
+            if model is None and widget is None and prior is not None:
+                model = prior[0].get("model")
             if widget != "ztc" and not (isinstance(model, str) and model.upper().startswith("ZTC-")):
                 continue  # never import a home/boiler security zone as a vehicle
-            state = zont_state(raw, current.get("online"))
+            key = self.device_key(raw_id)
+            state, fresh = self._merge_zont_io(key, raw, zont_state(raw, current.get("online")))
+            if "online" in current and type(current["online"]) is not bool:
+                state.pop("connection_state", None)
+            fresh_paths[key] = fresh
             io = raw.get("io") or {}
             commands = set()
             if io.get("guard-state") in ("enabled", "disabled"):
@@ -1166,6 +1503,21 @@ class ZontClient(ExternalClient):
                     if self.location_device_visible(key) and record[3] in metadata and old is not None and stamp and 0 <= now - stamp.timestamp() < self.max_observation_age:
                         record[1]["geo"] = dict(old)
                         self.field_measured_at[key] = {"geo.lat": stamp, "geo.lon": stamp}
+            # A missing history slot or temporary refusal does not erase the previous
+            # accepted measurement. Location still requires current visibility.
+            for key, record in records.items():
+                old = self.device_states.get(key, {})
+                measurement = previous_measurements.get(key, {})
+                stamp = measurement.get("accum_voltage")
+                if stamp is not None and "accum_voltage" in old:
+                    record[1]["accum_voltage"] = old["accum_voltage"]
+                    self.field_measured_at.setdefault(key, {})["accum_voltage"] = stamp
+                stamp = measurement.get("geo.lat")
+                if (self.location_device_visible(key) and record[3] in metadata
+                        and "geo" in old and stamp is not None
+                        and 0 <= now - stamp.timestamp() < self.max_observation_age):
+                    record[1]["geo"] = dict(old["geo"])
+                    self.field_measured_at.setdefault(key, {}).update({"geo.lat": stamp, "geo.lon": stamp})
             try:
                 history = await self._request("POST", "load_data", json={"requests": requests})
             except (InvalidCredentials, TokenRejected, AccessDenied):
@@ -1175,52 +1527,81 @@ class ZontClient(ExternalClient):
                     self._respect_provider_cooldown(exc.retry_after)
             else:
                 responses = history["responses"]
-                by_id = {str(item.get("device_id")): item for item in responses
-                         if isinstance(item, dict) and "ztc_state" in item}
+                by_id = {}
+                for item in responses:
+                    if not isinstance(item, dict) or "ztc_state" not in item:
+                        continue
+                    sample = latest_zont_voltage_sample(item, now, self.max_observation_age)
+                    raw_id = str(item.get("device_id"))
+                    if sample is not None and (raw_id not in by_id or sample[0] > by_id[raw_id][0]):
+                        by_id[raw_id] = sample
                 for key, record in records.items():
-                    measurement = latest_zont_voltage(by_id.get(record[3]), now, self.max_observation_age)
+                    measurement = by_id.get(record[3])
                     if measurement is not None:
                         stamp, voltage = measurement
-                        record[1]["accum_voltage"] = voltage
-                        self.field_measured_at.setdefault(key, {})["accum_voltage"] = datetime.fromtimestamp(stamp, timezone.utc)
+                        sample = datetime.fromtimestamp(stamp, timezone.utc)
+                        previous = self._voltage_watermarks.get(key) or self.field_measured_at.get(key, {}).get("accum_voltage")
+                        if previous is None or sample > previous:
+                            self._voltage_watermarks[key] = sample
+                            if voltage is None:
+                                record[1].pop("accum_voltage", None)
+                                self.field_measured_at.get(key, {}).pop("accum_voltage", None)
+                            else:
+                                record[1]["accum_voltage"] = voltage
+                                self.field_measured_at.setdefault(key, {})["accum_voltage"] = sample
+                                fresh_paths[key].add("accum_voltage")
                     if key not in gps_slots or not self.location_device_visible(key) or len(responses) != len(requests):
                         continue
                     # Documented positional response AND exact selected numeric ID.
                     row = responses[gps_slots[key]]
                     if not isinstance(row, dict) or type(row.get("device_id")) is not int or row["device_id"] != int(record[3]):
+                        # Cross-device identity violation: fail closed for map display.
+                        record[1].pop("geo", None)
+                        self.field_measured_at.get(key, {}).pop("geo.lat", None)
+                        self.field_measured_at.get(key, {}).pop("geo.lon", None)
                         continue
                     fix = latest_zont_gps(row, now, self.max_observation_age)
                     if fix is not None:
                         seconds, lat, lon = fix
                         stamp = datetime.fromtimestamp(seconds, timezone.utc)
-                        record[1]["geo"] = {"lat": lat, "lon": lon}
-                        self.field_measured_at.setdefault(key, {}).update({"geo.lat": stamp, "geo.lon": stamp})
+                        previous = self._gps_watermarks.get(key)
+                        if previous is None or stamp > previous:
+                            record[1]["geo"] = {"lat": lat, "lon": lon}
+                            self.field_measured_at.setdefault(key, {}).update({"geo.lat": stamp, "geo.lon": stamp})
+                            fresh_paths[key].update({"geo.lat", "geo.lon"})
+        self.fresh_paths = fresh_paths
         return records
 
     async def _read_guard_state(self, targets, before):
-        # Only the existing read-only v1 IO query, not history/catalog.
+        # The existing account IO read also contains independent useful fields.
         result = await self._request("POST", "devices", json={"load_io": True})
         for raw in result.get("devices") or []:
             if not isinstance(raw, dict):
                 continue
             key = self.device_key(raw.get("id", raw.get("device_id")))
-            if key not in targets or monotonic() >= targets[key]["deadline"]:
+            if key not in targets or monotonic() >= targets[key]["deadline"] or key not in self.records:
                 continue
-            guard = (raw.get("io") or {}).get("guard-state")
-            if targets[key].get("field", "guard") == "guard":
-                if guard in ("enabled", "disabled"):
-                    self._apply_guard_read(key, "SafeGuardOn" if guard == "enabled" else "SafeGuardOff", before)
-            else:
-                values = zont_state(raw, None)
-                fields = {"engine_running", "ignition_switch", "trunk", "hood",
-                          "zont_heater_session", "siren"}
-                autostart_fields = {"remote_start", "remote_start_phase", "remote_until",
-                                    "remote_start_until", "remote_start_readiness",
-                                    "remote_start_reason", "zont_autostart_idle"}
-                clear = autostart_fields if "auto-ignition" in (raw.get("io") or {}) else set()
-                self._apply_command_read(key, values, fields | autostart_fields,
-                                         before, targets[key], clear=clear)
-
+            info, old, commands, source = self.records[key]
+            if str(raw.get("id", raw.get("device_id"))) != str(source):
+                continue
+            values = zont_state(raw, None)
+            field = targets[key].get("field", "guard")
+            if field is not None and self.field_observed_monotonic.get(key, {}).get(field) != before[key]:
+                values.pop(field, None)
+                wire = {"guard":"guard-state", "remote_start":"auto-ignition",
+                        "engine_running":"engine-state"}.get(field)
+                if wire is not None:
+                    raw = {**raw, "io": {k:v for k,v in (raw.get("io") or {}).items() if k != wire}}
+                if field == "remote_start":
+                    for related in ("remote_start_phase", "remote_until", "remote_start_until",
+                                    "remote_start_readiness", "remote_start_reason", "zont_autostart_idle"):
+                        values.pop(related, None)
+            state, fresh = self._merge_zont_io(key, raw, values)
+            for path in ("accum_voltage", "geo"):
+                if path in old:
+                    state[path] = old[path]
+            state = with_lock_fallback(state, key in self._native_locks)
+            self._publish_one(key, (info, state, commands, source), fresh=fresh)
     async def _send(self, source, command):
         if command in ("AutolaunchExtend", "HeaterOn", "HeaterOff", "AutolaunchCombined", "SirenOn", "SirenOff"):
             state = self.device_states.get(self.device_key(source), {})
@@ -1267,6 +1648,158 @@ def pandora_v5_frame(frame):
     return {**frame, "data": data}
 
 
+class PandoraStateMergeAccountMixin:
+    """Preserve the pinned SDK's per-field clocks across attrs.evolve.
+
+    SDK 0.0.16 initializes every last_updated entry from the newest packet
+    in __attrs_post_init__, even for attributes absent from that packet.
+    The transport can deliver independent REST and WS observations.
+    """
+    @staticmethod
+    def _partial_sdk_update(device, args, *, rest=False):
+        from pandora_cas.data import CurrentState
+        from attr import fields
+
+        old = device.state
+        clocks = dict(old.last_updated) if old is not None else {}
+        next_clocks = dict(clocks)
+        accepted = dict(args)
+        now = time()
+        # The SDK normally derives UTC with its device offset. Validate the
+        # exact candidate UTC clock before it can enter the state object.
+        stamps = {}
+        for prefix in ("state", "online"):
+            local = prefix + "_timestamp"
+            utc = local + "_utc"
+            candidate = args.get(utc)
+            if candidate is None and type(args.get(local)) in (int, float):
+                candidate = args[local] - device.utc_offset
+            valid = (type(candidate) in (int, float)
+                     and 0 < candidate < 4102444800 and candidate <= now + 30)
+            stamps[utc] = candidate if valid else None
+            if (utc in args or local in args) and not valid:
+                accepted.pop(local, None)
+                accepted.pop(utc, None)
+
+        # The pinned SDK's metadata declares the clock for every state
+        # attribute. Keep independent clocks rather than a global watermark.
+        for attr_field in fields(CurrentState):
+            field = attr_field.alias
+            if field not in args:
+                continue
+            clock_key = attr_field.metadata.get("timestamp_source_attribute")
+            if clock_key is None:
+                continue
+            raw_clock = args.get(clock_key)
+            candidate = stamps.get(clock_key, raw_clock)
+            if (type(candidate) not in (int, float)
+                    or not 0 < candidate < 4102444800 or candidate > now + 30):
+                candidate = None
+            bad = raw_clock is not None and candidate is None
+            previous = clocks.get(field, -1)
+            if (bad or (candidate is None and previous > 0)
+                    or (candidate is not None and (candidate < previous or (rest and candidate == previous)))):
+                accepted.pop(field, None)
+                continue
+            if candidate is not None:
+                next_clocks[field] = candidate
+            elif field not in next_clocks:
+                next_clocks[field] = -1
+        # SDK timestamps without validity cannot be proof of new data.
+        # An impossible supplied future timestamp must not be transformed
+        # into a harmless unstamped observation of any dependent field.
+        for prefix in ("state", "online"):
+            local, utc = prefix + "_timestamp", prefix + "_timestamp_utc"
+            if (args.get(local) is not None or args.get(utc) is not None) and stamps[utc] is None:
+                for attr_field in fields(CurrentState):
+                    if attr_field.metadata.get("timestamp_source_attribute") == utc:
+                        accepted.pop(attr_field.alias, None)
+                        if attr_field.alias not in clocks:
+                            next_clocks.pop(attr_field.alias, None)
+        # Do not let an invalid numeric coordinate poison the SDK clock.
+        # A single valid axis is still a genuine independent observation.
+        for axis, bound in (("latitude", 90), ("longitude", 180)):
+            if axis in accepted and accepted[axis] is not None:
+                try:
+                    valid_axis = (type(accepted[axis]) is not bool
+                                  and -bound <= float(accepted[axis]) <= bound)
+                except (ValueError, TypeError, OverflowError):
+                    valid_axis = False
+                if not valid_axis:
+                    accepted.pop(axis)
+                    next_clocks.pop(axis, None)
+        if not accepted and old is not None:
+            return old, {}
+        snapshot, changes = device.update_current_state(**accepted)
+        # attrs.evolve creates a new Frozen CurrentState and its post-init
+        # overwrites the provided last_updated mapping. Restore the accepted
+        # per-field evidence, never the global frame timestamp. Preserve
+        # absent fields as unknown even when a different attribute is dated.
+        corrected = {path: clocks.get(path, -1) for path in snapshot.last_updated}
+        corrected.update({path: stamp for path, stamp in next_clocks.items()
+                          if path in changes})
+        object.__setattr__(snapshot, "_last_updated", corrected)
+        # Keep the aggregate SDK clock monotonic without substituting it for
+        # independent field clocks. Older packets can still update their own fields.
+        if old is not None:
+            for stamp in ("state_timestamp", "state_timestamp_utc",
+                          "online_timestamp", "online_timestamp_utc"):
+                previous = getattr(old, stamp)
+                current = getattr(snapshot, stamp)
+                if previous is not None and (current is None or current < previous):
+                    object.__setattr__(snapshot, stamp, previous)
+        return snapshot, changes
+
+    @staticmethod
+    def _matching_device(device, data):
+        if not isinstance(data, dict):
+            return True
+        return all(str(data[key]) == str(device.device_id)
+                   for key in ("dev_id", "id") if key in data)
+
+    def _process_http_state(self, device, data_stats=None, data_time=None):
+        from pandora_cas.data import CurrentState
+        if not self._matching_device(device, data_stats) or not self._matching_device(device, data_time):
+            return device.state, {}
+        args = {}
+        if data_stats:
+            args.update(CurrentState.get_http_state_args(
+                pandora_timed_data(data_stats), identifier=device.device_id))
+            if "online" in data_stats:
+                value = data_stats["online"]
+                args["is_online"] = bool(value) if type(value) in (int, bool) else None
+        if data_time:
+            for raw, field in (("onlined", "online_timestamp"), ("online", "online_timestamp_utc"),
+                               ("command", "command_timestamp_utc"), ("setting", "settings_timestamp_utc")):
+                if raw in data_time:
+                    args[field] = data_time[raw]
+        return self._partial_sdk_update(device, args, rest=True)
+
+    def _process_ws_state(self, device, data):
+        from pandora_cas.data import CurrentState
+        if not self._matching_device(device, data):
+            return device.state, {}
+        return self._partial_sdk_update(device, CurrentState.get_ws_state_args(data, identifier=device.device_id))
+
+    def _process_ws_initial_state(self, device, data):
+        return self._process_ws_state(device, data)
+
+    def _process_ws_point(self, device, data):
+        # Let the pinned SDK parse the point without letting its global
+        # clock discard or overwrite independent measurements first.
+        from types import SimpleNamespace
+        from pandora_cas.data import CurrentState
+        point, _, _ = super()._process_ws_point(SimpleNamespace(device_id=device.device_id, state=None), data)
+        stamp = data.get("dtime")
+        if not self._matching_device(device, data):
+            return point, device.state, {}
+        if type(stamp) not in (int, float) or not 0 < stamp - device.utc_offset <= time() + 30:
+            return point, device.state, {}
+        args = CurrentState.get_ws_point_args(data, identifier=device.device_id, state_timestamp=stamp)
+        state, changes = self._partial_sdk_update(device, args)
+        return point, state, changes
+
+
 class PandoraClient(ExternalClient):
     """Existing Pandora Connect community API library, cloud WebSocket updates."""
 
@@ -1277,9 +1810,23 @@ class PandoraClient(ExternalClient):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._session_min_timer_at = {}
+        self._geo_source_clocks = {}
+
+    def publish(self, records, *, fresh=None):
+        for key in self._geo_source_clocks.keys() - records.keys():
+            self._geo_source_clocks.pop(key)
+        super().publish(records, fresh=fresh)
 
     def _lost(self):
         self._session_min_timer_at.clear()
+        self._geo_source_clocks.clear()
+        account = getattr(self, "account", None)
+        if account is not None:
+            for device in getattr(account, "devices", {}).values():
+                # Exact pinned SDK internal storage; setting state=None via
+                # its public setter is unsupported and could release a command future.
+                if hasattr(device, "_current_state"):
+                    device._current_state = None
         super()._lost()
 
     def _schedule_guard_refresh(self, source_id, command, *, sent_at=None):
@@ -1306,7 +1853,7 @@ class PandoraClient(ExternalClient):
             return None
         return float(value)
 
-    _OBSERVATION_FIELDS = {"guard": "bit_state", "central_lock": "bit_state",
+    _OBSERVATION_FIELDS = {"connection_state": "is_online", "guard": "bit_state", "central_lock": "bit_state",
                            "remote_start": "bit_state", "engine_running": "bit_state",
                            "remote_start_remaining_minutes": "engine_remains",
                            "rpm": "engine_rpm", "speed": "speed", "accum_voltage": "voltage",
@@ -1326,29 +1873,101 @@ class PandoraClient(ExternalClient):
         previous_values = leaves(self.device_states.get(key, {}))
         measured = {}
         now = time()
+        old_state = self.device_states.get(key, {})
+        frozen = set()
+        geo_paths = {"geo.lat", "geo.lon"}
+        # Retain/reject each axis independently, including a dated explicit
+        # unavailable observation. Rejecting a longitude must not discard a
+        # genuinely newer latitude. The tracker checks coherent source time.
+        axis_clocks = self._geo_source_clocks.setdefault(key, {})
+        info, fields, commands, source = record
+        fields = dict(fields)
+        incoming_geo = fields.get("geo")
+        geo = dict(incoming_geo) if isinstance(incoming_geo, dict) else {}
+        for path, bound in (("geo.lat", 90), ("geo.lon", 180)):
+            axis = path.split(".", 1)[1]
+            attr = self._OBSERVATION_FIELDS[path]
+            reported = fresh is None or path in fresh
+            raw_stamp = last.get(attr)
+            stamp = (datetime.fromtimestamp(raw_stamp, timezone.utc)
+                     if type(raw_stamp) in (int, float) and 0 < raw_stamp < 4102444800
+                     and raw_stamp <= now + 30 else None)
+            old_stamp = axis_clocks.get(path) or previous_measurements.get(path)
+            previous_present = path in previous_values
+            raw_axis = geo.get(axis)
+            explicit_null = raw_axis is None and getattr(state, attr, None) is None
+            valid_axis = type(raw_axis) in (int, float) and -bound <= raw_axis <= bound
+            reject = (not reported or not (valid_axis or explicit_null)
+                      or (type(raw_stamp) in (int, float) and raw_stamp > now + 30)
+                      or (old_stamp is not None and (stamp is None or stamp < old_stamp
+                          or (stamp == old_stamp and not previous_present and valid_axis))))
+            if reject:
+                if previous_present:
+                    geo[axis] = previous_values[path]
+                    if path in previous_measurements:
+                        measured[path] = previous_measurements[path]
+                else:
+                    geo.pop(axis, None)
+                frozen.add(path)
+                continue
+            if stamp is not None:
+                axis_clocks[path] = stamp
+            if explicit_null:
+                geo.pop(axis, None)
+        if geo:
+            fields["geo"] = geo
+        else:
+            fields.pop("geo", None)
+        record = (info, fields, commands, source)
+        normalized = leaves(fields)
         for path, attr in self._OBSERVATION_FIELDS.items():
+            if path in frozen:
+                continue
             if path not in normalized:
                 continue
             if fresh is not None and path not in fresh:
                 # SDK records are merged snapshots. A push for a different
                 # field must not replace the clock of a cached measurement.
-                if path in previous_measurements and previous_values.get(path) == normalized[path]:
-                    measured[path] = previous_measurements[path]
+                if path in previous_values:
+                    if previous_values[path] != normalized[path]:
+                        info, fields, commands, source = record
+                        top = path.split(".", 1)[0]
+                        fields = {**fields, top: old_state[top]}
+                        record = (info, fields, commands, source)
+                        normalized = leaves(fields)
+                    if path in previous_measurements:
+                        measured[path] = previous_measurements[path]
                 continue
             value = last.get(attr)
             stamp = (datetime.fromtimestamp(value, timezone.utc)
                      if type(value) in (int, float) and 0 < value < 4102444800 and value <= now + 30
                      else None)
             old = previous_measurements.get(path)
+            clearly_future = type(value) in (int, float) and value > now + 30
+            if (old is not None and (stamp is None or stamp < old)) or clearly_future:
+                info, fields, commands, source = record
+                previous_state = self.device_states.get(key, {})
+                # Independent axes were reconciled above, before publication.
+                top = path.split(".", 1)[0]
+                if top in previous_state:
+                    fields = {**fields, top: previous_state[top]}
+                else:
+                    fields = {name: item for name, item in fields.items() if name != top}
+                record = (info, fields, commands, source)
+                normalized = leaves(fields)
+                if old is not None:
+                    measured[path] = old
+                continue
             if old is not None and (stamp is None or stamp <= old) and previous_values.get(path) == normalized[path]:
                 measured[path] = old
             elif stamp is not None:
                 measured[path] = stamp
-        if fresh is not None:
-            # A same-value replay must not renew this field's receipt. An
-            # actual change is still picked up by ExternalClient._publish_one.
-            fresh = {path for path in fresh if path in measured and
-                     (path not in previous_measurements or measured[path] > previous_measurements[path])}
+        # Also apply this to ordinary polling/reconnect snapshots where no
+        # explicit fresh mask was supplied. A same-value replay must not
+        # renew receipt just because the SDK returned an accumulated state.
+        candidates = set(normalized) if fresh is None else set(fresh)
+        fresh = {path for path in candidates if path in measured and path not in frozen and
+                 (path not in previous_measurements or measured[path] > previous_measurements[path])}
         previous = self.device_states.get(key, {})
         timer = self._TIMER_FIELD
         remote = record[1].get("remote_start")
@@ -1438,9 +2057,12 @@ class PandoraClient(ExternalClient):
         from pandora_cas.errors import AuthenticationError
 
         owner = self
-        class PandoraV5Account(PandoraOnlineAccount):
+        class PandoraV5Account(PandoraStateMergeAccountMixin, PandoraOnlineAccount):
             def _process_http_state(self, device, data_stats=None, data_time=None):
-                return super()._process_http_state(device, pandora_timed_data(data_stats), data_time)
+                # Prevent a completed revoked manual response from entering
+                # the SDK's shared live-state cache before final publication.
+                owner._require_manual_telemetry_scope()
+                return super()._process_http_state(device, data_stats, data_time)
 
             async def _iterate_websockets(self, effective_read_timeout=None):
                 # Reuse the library's message dispatch and device state merge, not its v4 URL.
@@ -1565,12 +2187,13 @@ class PandoraClient(ExternalClient):
             key = self.device_key(device_id)
             pending = targets.get(key)
             if (pending is None or self._guard_refresh_pending.get(key) is not pending
-                    or monotonic() >= pending["deadline"] or not ({"bit_state", "engine_rpm"} & set(changes))):
+                    or monotonic() >= pending["deadline"]):
                 continue
-            if self.field_observed_monotonic.get(key, {}).get(pending.get("field", "guard")) != before[key]:
-                continue  # prefer a newer WS observation
             device = self.account.devices.get(device_id)
             if device is not None:
+                # The SDK merge protects individual fields. Do not ignore a
+                # valid temperature/voltage update just because this read was
+                # triggered by a command about another field.
                 self._state_changed(device, device.state, changes)
 
     async def run(self):

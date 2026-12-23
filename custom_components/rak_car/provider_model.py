@@ -202,12 +202,13 @@ def starline_state(device):
     put(out, "parking_brake", boolean(car.get("hbrake"), "On", "Off"))
     if device.position:
         coordinates(out, device.position.get("x"), device.position.get("y"))
-        put(out, "geo_ext", {"gnss_sat_used": num(device.position.get("sat_qty"))})
+        if "sat_qty" in device.position:
+            put(out, "geo_ext", {"gnss_sat_used": num(device.position.get("sat_qty"))})
     if device.mileage:
         put(out, "route", num(device.mileage.get("val")))
     if device.balance:
-        put(out, "balance", {"value": device.balance.get("value"),
-                             "currency": device.balance.get("currency")})
+        put(out, "balance", {key: device.balance[key] for key in ("value", "currency")
+                             if key in device.balance})
     gsm = num(device.gsm_level_percent) if device.online else None
     if gsm is not None and 0 <= gsm <= 100:
         out["gsm_level"] = gsm / 10
@@ -230,7 +231,15 @@ def pandora_state(device, flags):
                       "outside_temp": "exterior_temperature", "engine_temp": "engine_temperature",
                       "rpm": "engine_rpm", "speed": "speed", "route": "mileage"}.items():
         put(out, key, num(getattr(state, attr, None)))
-    coordinates(out, state.latitude, state.longitude)
+    # Latitude and longitude are separate measured SDK attributes.
+    # Presentation of a coherent map fix is a downstream concern.
+    axes = {}
+    for key, raw, bound in (("lat", state.latitude, 90), ("lon", state.longitude, 180)):
+        value = num(raw)
+        if value is not None and -bound <= value <= bound:
+            axes[key] = value
+    if axes:
+        out["geo"] = axes
     fuel = num(state.fuel)
     if fuel is not None and 0 <= fuel <= 100:
         out["fuel_percent"] = fuel
@@ -368,7 +377,7 @@ def latest_zont_gps(response, now, max_age):
     return latest if latest and now - latest[0] < max_age else None
 
 
-def latest_zont_voltage(response, now, max_age=660):
+def latest_zont_voltage_sample(response, now, max_age=660):
     """Decode the documented ztc_state.voltage Delta-time Array.
 
     Reject malformed or out-of-window observations instead of inventing a
@@ -398,10 +407,18 @@ def latest_zont_voltage(response, now, max_age=660):
             return None
         stamp = current
         voltage = num(raw)
-        latest = (stamp, voltage) if voltage is not None and voltage >= 0 else None
+        # A dated explicit null is an unavailable sample, not absent history.
+        latest = ((stamp, None) if raw is None else
+                  (stamp, voltage) if voltage is not None and voltage >= 0 else None)
     if latest is None or not 0 <= now - latest[0] <= max_age:
         return None
     return latest
+
+
+def latest_zont_voltage(response, now, max_age=660):
+    """Compatibility projection: unknown voltage is not a numeric reading."""
+    sample = latest_zont_voltage_sample(response, now, max_age)
+    return sample if sample is not None and sample[1] is not None else None
 
 
 def extension_allowed(state, provider, now):

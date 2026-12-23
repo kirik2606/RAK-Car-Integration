@@ -630,6 +630,15 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             if provider == "pandora":
                 self.assertFalse(client._guard_confirmed(key, pending))
                 client.field_measured_at[key] = {field: datetime.fromtimestamp(pending["sent_wall"] + 1, timezone.utc)}
+            elif provider == "starline":
+                self.assertFalse(client._guard_confirmed(key, pending))
+                source_time = int(pending["sent_wall"]) + 1
+                with patch.object(clients,"time",return_value=source_time+1), patch.object(
+                        clients,"monotonic",return_value=pending["sent"]+2):
+                    snapshot, fresh = client._star_merge("12", {"ts_activity":source_time,
+                        "car_state":{"r_start":True,"ts":source_time}}, {field:True})
+                    _, record = client.record("12","Synthetic","Test",snapshot,set(),"12")
+                    client._publish_one(key,record,fresh=fresh)
             self.assertTrue(client._guard_confirmed(key, pending))
             client._schedule_guard_refresh(12, "HeaterOn")
             pending = client._guard_refresh_pending[key]
@@ -644,42 +653,73 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         package.__path__ = []
         client = clients.PandoraClient(None, {"provider": "pandora", "_account": "owner"},
                                        lambda *_: None)
-        client.guard_refresh_delay = .01
-        client.guard_refresh_min_interval = .02
-        client.guard_refresh_window = .14
-        client.guard_refresh_timeout = .01
+        # Drive real production retry scheduling with an explicit logical
+        # clock and synchronization. CPU scheduling must not consume the
+        # simulated command's 20s observation window.
+        clock = [100.0]
+        reads = asyncio.Queue()
         key, record = client.record(12, "Synthetic", "Test",
             {"guard": "SafeGuardOff", "connection_state": "Connected"}, {"GuardOn"}, 12)
-        client.publish({key: record})
         client._running = True
         device = SimpleNamespace(device_id=12, state=None)
-        async def read(**kwargs):
+
+        async def read_then_confirm(**kwargs):
+            reads.put_nowait(clock[0])
             if client.account.async_request_updates.await_count == 2:
                 return {12: {"bit_state": 1}}, []
             return {}, []
+
+        async def read_without_confirmation(**kwargs):
+            reads.put_nowait(clock[0])
+            return {}, []
+
         client.account = SimpleNamespace(devices={12: device},
-            async_request_updates=AsyncMock(side_effect=read))
+            async_request_updates=AsyncMock(side_effect=read_then_confirm))
+
         def update(device, state, changes):
             _, new = client.record(12, "Synthetic", "Test",
                 {"guard": "SafeGuardOn", "connection_state": "Connected"}, {"GuardOn"}, 12)
             client._publish_one(key, new, fresh={"guard", "central_lock"})
             pending = client._guard_refresh_pending[key]
             client.field_measured_at[key] = {"guard": datetime.fromtimestamp(pending["sent_wall"] + 1, timezone.utc)}
+
+        async def advance_to(expected):
+            clock[0] = expected
+            client._guard_refresh_event.set()
+            # Timeout is a watchdog for a genuinely stalled worker, not a
+            # fixed delay that decides whether a retry fits in the window.
+            self.assertEqual(await asyncio.wait_for(reads.get(), 10), expected)
+
+        async def await_completion():
+            async with asyncio.timeout(10):
+                while client._guard_refresh_pending:
+                    await asyncio.sleep(0)
+
         client._state_changed = update
-        with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}):
+        with patch.dict(sys.modules, {"pandora_cas": package, "pandora_cas.errors": errors}), patch.object(clients, "monotonic", side_effect=lambda: clock[0]):
+            client.publish({key: record})
             worker = asyncio.create_task(client._guard_refresh_loop())
             try:
                 client._schedule_guard_refresh(12, "GuardOn")
-                await asyncio.sleep(.17)
+                await advance_to(101.0)
+                await advance_to(106.0)
+                await await_completion()
                 self.assertEqual(client.account.async_request_updates.await_count, 2)
                 self.assertEqual(client.device_states[key]["central_lock"], "Close")
                 self.assertFalse(client._guard_refresh_pending)
-                client.account.async_request_updates = AsyncMock(return_value=({}, []))
+                # The next command starts after the previous observation
+                # window/cooldown; it receives all three permitted reads.
+                clock[0] = 130.0
+                client.account.async_request_updates = AsyncMock(side_effect=read_without_confirmation)
                 client._schedule_guard_refresh(12, "GuardOff")
-                await asyncio.sleep(.17)
+                await advance_to(131.0)
+                await advance_to(136.0)
+                await advance_to(141.0)
+                await await_completion()
                 self.assertEqual(client.account.async_request_updates.await_count, 3)
                 self.assertEqual(client.device_states[key]["central_lock"], "Close")
                 self.assertFalse(client._guard_refresh_pending)
+                self.assertTrue(reads.empty())
             finally:
                 client.stop()
                 worker.cancel()
