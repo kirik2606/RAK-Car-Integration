@@ -1,0 +1,158 @@
+{
+  "repo": "kirik2606/RAK-Car-Integration",
+  "prior_latest": "v2.0.12",
+  "prior_id": 494155101,
+  "prior_sha": "fc5f2ce7585b20dec8da1d5e6b477df5f1c4f503",
+  "tag": "v2.0.13",
+  "version": "2.0.13",
+  "title": "RAK Car Integration 2.0.13",
+  "branch": "release/tecel-post-command-2.0.13",
+  "head_sha": "61279942824810b2a7b5119ab13373ddb5d6b300",
+  "asset": "rak_car.zip",
+  "asset_size": 132299,
+  "asset_sha256": "9cdfeffeecc8807ae1703d17abd49ae41cdd58c41842832c5fd188805b9b24e0",
+  "draft_id": 494333400,
+  "assets": [
+    {
+      "id": 927095017,
+      "name": "rak_car.zip",
+      "size": 132299,
+      "sha256": "9cdfeffeecc8807ae1703d17abd49ae41cdd58c41842832c5fd188805b9b24e0"
+    },
+    {
+      "id": 927095093,
+      "name": "rak_car.zip.sha256",
+      "size": 78,
+      "sha256": "936b6bc2b97e95845f3fadfc7d79e64f2df42261873a3c131bcc0f06245a3893"
+    }
+  ],
+  "release_notes": "Призрак: после отправки команды обычные события приходят сразу. Если после принятия команды подходящее новое состояние ещё не пришло, читаем кэш **только выбранной машины** на 5-й и, при необходимости, на 15-й секунде. Одно наблюдение длится не более 20 секунд от отправки; между реальными чтениями кэша одного автомобиля минимум 10 секунд. Поздний ответ сервера сдвигает первое чтение, но не продлевает окно. Подтверждение приёма само по себе не означает выполнения команды. Повторных команд автомобилю нет.\n\nВ Home Assistant это распространяется на штатные кнопки, разрешённые вызовы шлюза и автоматизаций. Выбран экономичный режим подписки. Правила разрешения команд, остальные поставщики и шлюз RAK HA Integration 2.0.13 не менялись. Проверка — синтетические данные без команд реальному автомобилю.\n",
+  "launcher_branch": "audit/go-stable-2.0.13-postcmd",
+  "release_gate": "EXACT-STABLE-v2.0.13-494333400",
+  "gates": [
+    {
+      "id": 51298670750,
+      "workflow_id": 465205804,
+      "check_suite_id": 138601862351,
+      "path": ".github/workflows/validate-stable-2.0.13.yml",
+      "sha": "61279942824810b2a7b5119ab13373ddb5d6b300",
+      "branch": "release/tecel-post-command-2.0.13",
+      "conclusion": "success",
+      "run_attempt": 1,
+      "summary_clock": [
+        "2026-12-23T09:31:43Z",
+        "2026-12-23T09:31:43Z",
+        "2026-12-23T09:32:57Z"
+      ],
+      "tree": "e49b38daf53259a59cb4502d9da6bb7093249ba8",
+      "parents": [
+        "bc0d55ce7675cf313c06f6642a39fd079cf50aeb"
+      ],
+      "launcher_paths": [],
+      "jobs": {
+        "core": [
+          158467826569,
+          "success"
+        ],
+        "package": [
+          158467826882,
+          "success"
+        ],
+        "dependencies": [
+          158467826994,
+          "success"
+        ],
+        "gateway-location (fa4e0c8305a3b344c302753fe6942665beae9eac)": [
+          158467827042,
+          "success"
+        ],
+        "validation": [
+          158467827085,
+          "success"
+        ],
+        "gateway-location (eb46bbaa8c35e9adea39109a93acd18bf2084c84)": [
+          158467827281,
+          "success"
+        ]
+      }
+    },
+    {
+      "id": 51300088725,
+      "workflow_id": 465217017,
+      "check_suite_id": 138605703961,
+      "path": ".github/workflows/stage-draft-2.0.13.yml",
+      "sha": "15fcb02426c4390b69473e0c8ce4b1f688052dc8",
+      "branch": "audit/draft-2.0.13-postcmd-exact",
+      "conclusion": "success",
+      "run_attempt": 1,
+      "summary_clock": [
+        "2026-12-23T09:39:08Z",
+        "2026-12-23T09:39:08Z",
+        "2026-12-23T09:39:40Z"
+      ],
+      "tree": "9bfd63925d366fb3338b8fd70efda876e557ac49",
+      "parents": [
+        "61279942824810b2a7b5119ab13373ddb5d6b300"
+      ],
+      "launcher_paths": [
+        [
+          ".github/rak_draft_inputs.json",
+          "added",
+          "9cf5b1888e60c09eb348b56e1eb4e52ea772d7c2"
+        ],
+        [
+          ".github/rak_draft_release.py",
+          "added",
+          "d39e0f59ba4e65a18ac235aa1640d0fb51ee164a"
+        ],
+        [
+          ".github/workflows/stage-draft-2.0.13.yml",
+          "added",
+          "fcf8086c442bb44628bc3ec24fb1daca973c85f3"
+        ]
+      ],
+      "jobs": {
+        "preflight": [
+          158472657026,
+          "success"
+        ],
+        "stage-private-draft": [
+          158472770554,
+          "success"
+        ]
+      }
+    }
+  ],
+  "requires_public": {
+    "repo": "kirik2606/RAK-HA-Integration",
+    "tag": "v2.0.13",
+    "draft_id": 492389409,
+    "head_sha": "eb46bbaa8c35e9adea39109a93acd18bf2084c84",
+    "assets": [
+      {
+        "id": 920122529,
+        "name": "rak_ha-2.0.13.zip",
+        "size": 113920,
+        "sha256": "359282fde2f3b3e5c73226b01c7180411b6d11550c965bf193ae2bf1d20cfe2d"
+      },
+      {
+        "id": 920122606,
+        "name": "rak_ha-2.0.13.zip.sha256",
+        "size": 84,
+        "sha256": "84f95c2c8bd20974b65c9d8a0541acb0736a14bfb124801153b60067046f9577"
+      }
+    ]
+  },
+  "exact_package": {
+    "id": 17648291322,
+    "name": "rak-car-2.0.13-validated-package",
+    "outer_sha": "80ad30fc4d9f462e97550e3d231a3291dc3cc87f150aa2306ad5804f7dd5af27",
+    "outer_size": 105731,
+    "producing_run": 51298670750,
+    "launcher_sha": "61279942824810b2a7b5119ab13373ddb5d6b300",
+    "branch": "release/tecel-post-command-2.0.13",
+    "manifest": "manifest.json",
+    "domain": "rak_car",
+    "files": 47
+  }
+}
