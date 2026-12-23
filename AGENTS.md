@@ -41,3 +41,7 @@
 ## Tecel: guidance for the next candidate (2026-12-16)
 
 Owner-approved migration: see [docs/TECEL_API_CONTRACT.md](docs/TECEL_API_CONTRACT.md). Confirmed provider endpoints, distinct Type and optional ClientData take priority over historical protocol observations; unknowns remain provisional. Follow transport security, load limits, release gates and scope in that document. No stable release or main merge without separate owner approval after candidate testing and clarification. Do not broaden compatibility claims.
+
+## Единое руководство по независимому QA
+
+Для функциональных проверок и выпуска использовать [RAK — руководство по независимому тестированию агентами](https://github.com/kirik2606/RAK-HA/blob/main/docs/QA_AGENT_PLAYBOOK.md). Это каноническая инструкция для всех трёх репозиториев и мобильных вариантов Full/SE; не создавать отдельную расходящуюся копию. Проверять весь пользовательский сценарий от настройки источника и выбора автомобиля до команд, их подтверждения или отказа и последующего отображения состояния. Сливать только доставленные валидные поля с собственными метками; сохранять права владельца и ограничения поставщика. Использовать синтетические данные и отдельно сообщать о непроверенных физических автомобилях/устройствах. Правила этого репозитория и требования к точному проверенному кандидату сохраняются.
