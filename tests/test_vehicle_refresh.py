@@ -149,19 +149,20 @@ class TecelRefresh(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client._disconnect()
 
-    async def test_same_watch_scope_offline_mode_and_no_cached_freshness_or_acks(self):
+    async def test_single_device_cached_read_preserves_push_and_never_forges_freshness(self):
         client = self.client
         event = [{"device_id": 1, "device_state": {"accum_voltage": 12.4, "geo": {"lat": 51}}}]
         client.handle_event_object(event)
         before = client.field_observed_monotonic[1].copy()
         self.assertEqual(await client.async_request_vehicle_refresh(1, lambda: True), "accepted")
-        self.assertEqual(await client.async_request_vehicle_refresh(2, lambda: True), "reused")
+        self.assertEqual(await client.async_request_vehicle_refresh(1, lambda: True), "reused")
+        self.assertEqual(await client.async_request_vehicle_refresh(2, lambda: True), "deferred")
         self.assertEqual(await client.async_request_vehicle_refresh(3, lambda: True), "unavailable")
         await client._manual_watch_task
         self.assertEqual(len(self.socket.sent), 1)
         request = self.socket.sent[0]
-        self.assertEqual(request["target"], "WatchDevice")
-        self.assertEqual(request["arguments"], [{"device_ids": [1, 2], "keep_offline": True}])
+        self.assertEqual(request["target"], "RequestCachedState")
+        self.assertEqual(request["arguments"], [{"device_id": 1}])
         await client._handle_record({"type": 3, "invocationId": request["invocationId"], "result": True})
         client.handle_event_object(event)
         self.assertEqual(len(self.events), 1)
@@ -170,6 +171,14 @@ class TecelRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.events[-1], (1, {"accum_voltage": 12.6, "geo": {"lat": 51}}))
         self.assertEqual(client.field_observed_monotonic[1]["geo.lat"], before["geo.lat"])
         self.assertEqual(await client.async_request_vehicle_refresh(1, lambda: True), "deferred")
+
+    async def test_delayed_older_cache_does_not_replace_newer_state(self):
+        c = self.client
+        self.assertEqual(await c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await c._manual_watch_task
+        c.handle_event_object([{"device_id": 1, "device_state": {"last_device_exchange_time": "2026-01-01T10:01:00Z", "guard": "SafeGuardOn"}}])
+        c.handle_event_object([{"device_id": 1, "device_state": {"last_device_exchange_time": "2026-01-01T10:00:00Z", "guard": "SafeGuardOff"}}])
+        self.assertEqual(c.device_states[1]["guard"], "SafeGuardOn")
 
     async def test_revoked_after_admission_never_reasserts_subscription(self):
         allowed = True

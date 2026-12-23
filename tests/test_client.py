@@ -182,6 +182,19 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                   if item.get("field") == "connected"]
         self.assertEqual(states, ["true", "false", "<unknown>"])
 
+    async def test_provider_notices_do_not_resolve_an_attempt_or_fake_state(self):
+        waiter = asyncio.get_running_loop().create_future()
+        self.c.pending_invocations["example"] = waiter
+        for device in (99, 1):
+            self.c.handle_event_object([{"device_id": device, "command_state": {"command": "GuardOn", "text": "PRIVATE"},
+                                         "command_completion": {"command": "GuardOn", "result": "completed"}}])
+        self.assertFalse(waiter.done())
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.c.device_states, {})
+        safe = self.c.event_log.report()
+        self.assertEqual([e["event"] for e in safe], ["provider_command_completed", "provider_command_event"])
+        self.assertNotIn("PRIVATE", str(safe))
+
     async def test_old_session_and_unknown_device_are_ignored(self):
         self.c._session_discovered = False
         self.c.handle_event_object([{"device_id": 1, "device_state": {"speed": 0}}])
@@ -217,17 +230,15 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.pending_invocations, {})
         self.assertFalse(self.c.command_available(1, "GuardOn"))
 
-    async def test_post_command_watch_preserves_economy_and_never_replays_command(self):
+    async def test_post_command_read_is_only_for_selected_car_and_never_replays_command(self):
         self.c.devices.append({"device_id": 2})
-        self.c._command_refresh_targets[1] = ("GuardOn", monotonic())
-        async def no_wait(_):
-            return
-        with patch.object(client_module.asyncio, "sleep", no_wait):
-            await self.c._refresh_after_command(self.ws)
+        plan=self.c._begin_post(1,"GuardOn",monotonic()-5)
+        plan.accepted=True
+        await self.c._read_post(1,plan)
         # An omitted keep_offline is not explicitly an economical subscription;
         # never rely on a later Watch call to reverse an earlier active mode.
         self.assertEqual([(frame["target"], frame["arguments"]) for frame in self.ws.sent],
-                         [("WatchDevice", [{"device_ids": [1, 2], "keep_offline": True}])])
+                         [("RequestCachedState", [{"device_id": 1}])])
         await self.c._handle_record({"type": 3, "invocationId": self.ws.sent[0]["invocationId"],
                                      "result": {"success": False}})
         self.assertTrue(self.c.watch_confirmed)
@@ -235,16 +246,15 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_post_command_watch_keeps_observing_two_cars_without_late_restore(self):
         self.c.devices.append({"device_id": 2})
-        self.c._command_refresh_targets[1] = ("GuardOn", monotonic())
-        self.c._command_refresh_targets[2] = ("GuardOff", monotonic())
-        async def advance(_):
-            if self.ws.sent:  # Existing receive path remains live during the 20s window.
-                for device, speed in ((1, 0), (2, 20)):
-                    self.c.handle_event_object([{"device_id": device, "device_state": {"speed": speed}}])
-        with patch.object(client_module.asyncio, "sleep", advance):
-            await self.c._refresh_after_command(self.ws)
+        for device,key in ((1,"GuardOn"),(2,"GuardOff")):
+            plan=self.c._begin_post(device,key,monotonic()-5)
+            plan.accepted=True
+            await self.c._read_post(device,plan)
+        for device, speed in ((1, 0), (2, 20)):
+            self.c.handle_event_object([{"device_id":device,"device_state":{"speed":speed}}])
         self.assertEqual([(id_, state["speed"]) for id_, state in self.events], [(1, 0), (2, 20)])
-        self.assertEqual([frame["target"] for frame in self.ws.sent], ["WatchDevice"])
+        self.assertEqual([(frame["target"], frame["arguments"]) for frame in self.ws.sent],
+                         [("RequestCachedState", [{"device_id": d}]) for d in (1, 2)])
 
     async def test_tecel_engine_event_is_independent_of_old_rpm(self):
         self.c.handle_event_object([{"device_id": 1, "device_state": {"rpm": 0, "ignition_switch": "EngineOffNoKey"}}])

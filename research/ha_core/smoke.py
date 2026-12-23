@@ -97,6 +97,19 @@ async def run():
         assert frame["target"] == "AutolaunchOn" and frame["arguments"] == [{"device_id": 42}]
         await manual._handle_record({"type": 3, "invocationId": frame["invocationId"], "result": True})
         await press
+        # Actual HA native button, actual per-vehicle post-command scheduling, fake socket.
+        async with asyncio.timeout(8):
+            while manual.websocket.send.await_count < 2:
+                await asyncio.sleep(.05)
+        wire = [json.loads(c.args[0].rstrip("\x1e")) for c in manual.websocket.send.await_args_list]
+        assert [x["target"] for x in wire] == ["AutolaunchOn","RequestCachedState"]
+        assert wire[-1]["arguments"] == [{"device_id":42}]
+        stamp = datetime.now(timezone.utc)
+        manual.handle_event_object([{"device_id":42,"device_state":{"autolaunch":"EnabledStarted","last_device_exchange_time":stamp.isoformat()}}])
+        receipt = manual.field_observed_monotonic[42]["autolaunch"]
+        manual.handle_event_object([{"device_id":42,"device_state":{"autolaunch":"EnabledNormalStop","last_device_exchange_time":(stamp-timedelta(seconds=2)).isoformat()}}])
+        assert manual.device_states[42]["autolaunch"] == "EnabledStarted" and manual.field_observed_monotonic[42]["autolaunch"] == receipt
+        assert 42 not in manual._post, "target push should cancel second read"
         await manual._disconnect()
         print("PASS: native HA Tecel Start, authentic direct user only, no preread on ConnectFailed")
         # The real native HA button uses the same exact, read-only coordinator
@@ -119,7 +132,7 @@ async def run():
         await client._manual_watch_task
         client.websocket.send.assert_awaited_once()
         transport = json.loads(client.websocket.send.call_args.args[0].rstrip("\x1e"))
-        assert transport["target"] == "WatchDevice" and transport["arguments"] == [{"device_ids": [1], "keep_offline": True}]
+        assert transport["target"] == "RequestCachedState" and transport["arguments"] == [{"device_id": 1}]
         assert sensor.extra_state_attributes["field_observed_at"] == old_receipt
         await client._handle_record({"type": 3, "invocationId": transport["invocationId"], "result": True})
         try:
@@ -128,7 +141,7 @@ async def run():
             assert error.translation_key == "vehicle_refresh_deferred"
         else:
             raise AssertionError("Native button did not report deferred")
-        client._manual_watch_replay_until = 0  # Below: independent fixture events.
+        client._cache_windows.pop(1, None)  # Below: independent fixture events.
         print("PASS: real HA refresh button, exact target, reuse, deferred, no fabricated freshness")
         # Low-priority updates coalesce without resetting the trailing deadline.
         client.field_observed_at[1]["accum_voltage"] = now
@@ -163,14 +176,15 @@ async def run():
         coordinator._flush(1)
         # HA subscribers must receive measurement expiry even when the receipt
         # clock stays fresh (e.g. delayed cloud data not fresh on the vehicle).
-        older_measurement = now - timedelta(seconds=115)
+        age_probe_now = datetime.now(timezone.utc)
+        older_measurement = age_probe_now - timedelta(seconds=115)
         client.field_measured_at[1]["accum_voltage"] = older_measurement
         coordinator.handle_device_update(1, voltage_state)
         coordinator._flush(1)
         assert voltage.extra_state_attributes["quality"] == "unverified"
         before_age_event = len(seen)
         with patch("custom_components.rak_car.coordinator.dt_util.utcnow",
-                   return_value=now + timedelta(seconds=6)):
+                   return_value=age_probe_now + timedelta(seconds=6)):
             coordinator._age_timer.cancel()
             coordinator._check_age()
             assert len(seen) == before_age_event + 1
