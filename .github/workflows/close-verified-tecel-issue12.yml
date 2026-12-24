@@ -1,0 +1,27 @@
+name: Close resolved Tecel issue 12 after verified release
+on:
+  push:
+    branches: ['maintenance/close-tecel-issue12-2018']
+permissions: {}
+concurrency:
+  group: tecel-issue12-closure
+  cancel-in-progress: false
+jobs:
+  close-resolved:
+    if: github.repository == 'kirik2606/RAK-Car-Integration' && github.ref == 'refs/heads/maintenance/close-tecel-issue12-2018' && github.event_name == 'push' && github.actor == 'kirik2606' && github.triggering_actor == 'kirik2606' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {contents: read, issues: write}
+    steps:
+      - name: Confirm exact public release and posted thanks, then close issue 12
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=kirik2606/RAK-Car-Integration
+          gh api "repos/$repo/releases/latest" | jq -e '.id == 496136342 and .tag_name == "v2.0.18" and .draft == false and .prerelease == false'
+          gh api "repos/$repo/commits/v2.0.18" | jq -e '.sha == "a59414133fc3d9b9a84d0e94355b0eeb0f0f6614"'
+          gh api "repos/$repo/issues/12" | jq -e '.number == 12 and .state == "open" and .title == "TECEL. Изменение keepOffline внутри соединения."'
+          gh api "repos/$repo/issues/comments/8034157605" | jq -e '.id == 8034157605 and (.issue_url | endswith("/issues/12")) and (.body | contains("v2.0.18")) and (.body | contains("Спасибо"))'
+          gh api --method PATCH "repos/$repo/issues/12" -f state=closed -f state_reason=completed | jq -e '.number == 12 and .state == "closed" and .state_reason == "completed"'
+          gh api "repos/$repo/issues/12" | jq -e '.state == "closed" and .state_reason == "completed"'
