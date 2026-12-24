@@ -1220,7 +1220,16 @@ class RakCarClient:
         # An on-demand cache read can replay an identical snapshot. Tecel
         # does not expose a trusted per-field clock for these EventObject fields;
         # do not change last-known clocks merely because a cache replay arrived.
-        manual_replay = received < self._cache_windows.get(device_id, (0, None))[0]
+        cache_until, cache_requested_at = self._cache_windows.get(device_id, (0, None))
+        manual_replay = received < cache_until
+        def post_read_field(path):
+            # split.live has already admitted a strictly newer, valid packet
+            # for this exact path. Preserve the receipt only for replay;
+            # unchanged values in a genuinely new exchange are observations.
+            source_path = "ignition_switch" if path == "engine_running" else path
+            return (source_at is not None and cache_requested_at is not None
+                    and cache_requested_at.replace(microsecond=0) <= source_at <= now
+                    and split.provenance.get(source_path, (None,))[0] == source_at)
         learned = False
         for key, value in patch.items():
             if isinstance(value, dict):
@@ -1230,14 +1239,16 @@ class RakCarClient:
                 for sub in value:
                     path = f"{key}.{sub}"
                     if (manual_replay and path in observed and isinstance(previous_parts, dict)
-                            and sub in previous_parts and previous_parts[sub] == value[sub]):
+                            and sub in previous_parts and previous_parts[sub] == value[sub]
+                            and not post_read_field(path)):
                         continue
                     observed[path] = now
                     monotonic[path] = received
                     learned = True
             else:
                 if (manual_replay and key not in {"remote_start", "remote_start_phase"}
-                        and key in observed and key in previous and previous[key] == value):
+                        and key in observed and key in previous and previous[key] == value
+                        and not post_read_field(key)):
                     continue
                 for old in list(observed):
                     if old.startswith(key + "."):

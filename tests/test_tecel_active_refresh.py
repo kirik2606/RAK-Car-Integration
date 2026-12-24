@@ -169,12 +169,25 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.active_frames()), 1)
 
     async def test_genuine_new_exchange_with_unchanged_values_avoids_active_watch(self):
+        self.event(1, inside_temp=12, geo_ext={"gnss_sat_used":4, "gnss_height":10},
+                   last_device_exchange_time=(datetime.now(timezone.utc)-timedelta(seconds=5)).isoformat())
+        before = self.c.field_observed_at[1].copy()
         self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
         await self.c._manual_watch_task
         stamp = datetime.now(timezone.utc).isoformat()
-        self.event(1, guard="SafeGuardOn", accum_voltage=12.1, last_device_exchange_time=stamp)
+        self.event(1, guard="SafeGuardOn", accum_voltage=12.1, geo_ext={"gnss_sat_used":4},
+                   last_device_exchange_time=stamp)
         await asyncio.sleep(.025)
         self.assertFalse(self.active_frames())
         self.assertEqual(self.c.device_states[1]["last_device_exchange_time"], stamp)
         self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")
         self.assertEqual(self.c.device_states[1]["accum_voltage"], 12.1)
+        receipts = self.c.field_observed_at[1].copy()
+        for key in ("guard", "accum_voltage", "geo_ext.gnss_sat_used"):
+            self.assertGreater(receipts[key], before[key])
+            self.assertLessEqual(self.c.packet_provenance(1)[key][0], receipts[key])
+        for key in ("inside_temp", "geo_ext.gnss_height"):
+            self.assertEqual(receipts[key], before[key])
+        self.event(1, guard="SafeGuardOn", accum_voltage=12.1, geo_ext={"gnss_sat_used":4},
+                   last_device_exchange_time=stamp)
+        self.assertEqual(self.c.field_observed_at[1], receipts)

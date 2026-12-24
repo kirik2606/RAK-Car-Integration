@@ -67,6 +67,17 @@ class TecelRefreshGateway(SourceProjection):
                 disabled_by=None, device_id="device", config_entry_id="source")
             fields = self.state(42)
             self.assertIs(fields["guard"]["value"], False)
+            first = fields["guard"]["ha_observed_at"]
+            untouched = client.field_observed_at[42]["ignition_switch"]
+            # The next packet actually contains the same guard value with a
+            # later source stamp. Gateway must expose that renewed receipt,
+            # without renewing the omitted ignition field.
+            event(guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+            self.hass.states.async_set(guard.entity_id, "off", guard.extra_state_attributes)
+            fields = self.state(42)
+            self.assertIs(fields["guard"]["value"], False)
+            self.assertGreater(fields["guard"]["ha_observed_at"], first)
+            self.assertEqual(client.field_observed_at[42]["ignition_switch"], untouched)
         client.running = False
         await client._disconnect()
 
