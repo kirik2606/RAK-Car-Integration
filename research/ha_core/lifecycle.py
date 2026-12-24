@@ -14,9 +14,10 @@ class FakeClient:
     instances = []
     def __init__(self, email, password, state_callback, disconnect_callback, *,
                  session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False,
-                 client_data=None):
+                 client_data=None, rotation_callback=None):
         self.callback = state_callback
         self.disconnect = disconnect_callback
+        self.rotation = rotation_callback
         self.catalog_callback = catalog_callback
         self.devices_ready = asyncio.Event()
         self.devices = [{"device_id": 101 if email.startswith("first") else 202,
