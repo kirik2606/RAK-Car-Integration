@@ -415,8 +415,12 @@ class RakCarClient:
                         or device_id in self._post or self.watch_invocation_id is not None
                         or self._busy_devices or authorize() is not True):
                     return
-                # The fast path remains a scoped read. Only an old/missing
-                # exchange clock after the grace period can request an active watch.
+                # The fast path remains a scoped read. Judge subsequent
+                # provider evidence against this request, not the age of the
+                # previous snapshot. Even a ten-second-old cache can be wrong
+                # when the user has just operated the car outside HA.
+                requested_at = datetime.now(timezone.utc).replace(microsecond=0)
+                baseline = tecel_exchange(self.device_states.get(device_id, {}).get("last_device_exchange_time"))
                 self.invocation_counter += 1
                 invocation = str(self.invocation_counter)
                 self._manual_watch_invocation = invocation
@@ -432,10 +436,14 @@ class RakCarClient:
                     await socket.send(json.dumps(request) + "\x1e")
                 def still_needed():
                     stamp = tecel_exchange(self.device_states.get(device_id, {}).get("last_device_exchange_time"))
-                    age = (datetime.now(timezone.utc) - stamp).total_seconds() if stamp else float("inf")
+                    # A strictly newer physical-exchange packet dating to
+                    # this request may make the fallback redundant. Replays
+                    # and receipt-only clocks never count; no two-minute gate.
+                    updated = (stamp is not None and requested_at <= stamp <= datetime.now(timezone.utc)
+                               and (baseline is None or stamp > baseline))
                     return (authorize() is True and not self._manual_cache_failed
                             and watched == tuple(d["device_id"] for d in self.devices)
-                            and age >= TECEL_PHASE_AGE and device_id not in self._post)
+                            and not updated and device_id not in self._post)
                 self._queue_active_refresh(device_id, socket, still_needed)
         except (TimeoutError, OSError, CloudError, ConnectionClosed):
             self._manual_watch_invocation = None

@@ -21,7 +21,7 @@ class TecelRefreshGateway(SourceProjection):
         self.bind(client, 42)
         client.devices = [{"device_id": 42}]
         client._session_discovered = client.watch_confirmed = client.running = True
-        old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+        old = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
 
         def event(**fields):
             client.handle_event_object([{"device_id": 42, "device_state": fields}])

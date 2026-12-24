@@ -148,3 +148,22 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(2, self.c.device_states)
         self.assertNotIn(2, self.c.field_observed_at)
         self.assertEqual(self.c.websocket.sent[0]["arguments"], [{"device_ids": [1], "keep_offline": True}])
+
+    async def test_recent_but_unchanged_cache_still_activates(self):
+        recent = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        self.event(1, guard="SafeGuardOn", last_device_exchange_time=recent)
+        await self.manual()
+        self.assertEqual(len(self.active_frames()), 1)
+        self.assertEqual(self.c.device_states[1]["last_device_exchange_time"], recent)
+
+    async def test_initial_cache_only_is_not_a_post_request_packet(self):
+        # A first-open request might have no accepted per-car snapshot yet.
+        for table in (self.c.device_states, self.c.field_observed_at,
+                      self.c.field_observed_monotonic, self.c._split):
+            table.pop(1, None)
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        self.event(1, guard="SafeGuardOn", last_device_exchange_time=self.old)
+        await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"]})
+        await asyncio.sleep(.025)
+        self.assertEqual(len(self.active_frames()), 1)
