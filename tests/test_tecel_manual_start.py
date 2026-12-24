@@ -147,6 +147,12 @@ class ManualStartTests(IsolatedAsyncioTestCase):
         self.assertFalse(await self.client.send_manual_tecel_start(42, first))
         self.assertEqual(len(self.socket.sent), 1)
         self.assertFalse(await self.dispatch(second, response={"error":"timeout"}))
-        self.monotonic_now += 300
         self.assertIsNone(self.client.manual_tecel_start_generation(42))
+        self.monotonic_now += 300
+        # Unknown outcome is never automatically repeated. A separately
+        # confirmed new intent after the wait window receives a different UUID.
+        third = self.client.manual_tecel_start_generation(42)
+        self.assertIsNotNone(third)
+        self.assertNotEqual(second, third)
+        self.assertFalse(await self.client.send_manual_tecel_start(42,second))
         self.assertEqual(len(self.socket.sent), 2)

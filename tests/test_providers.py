@@ -444,6 +444,10 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                        "controls": [{"type": "arm"}, {"type": "ign"}]}
                 client._star_controls["12"] = model.starline_command_payloads(raw, True)
                 client._star_activity["12"] = {"ts_activity": time()}
+                key, record = client.record("12", "Synthetic", "Test",
+                    {"connection_state": "Connected", "engine_running": False},
+                    set(client._star_controls["12"]), "12")
+                client.publish({key: record})
             for command in ("GuardOn", "GuardOff", "AutolaunchOn", "AutolaunchOff"):
                 client._request.reset_mock()
                 if provider == "starline":

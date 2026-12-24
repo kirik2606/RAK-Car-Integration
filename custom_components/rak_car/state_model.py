@@ -160,6 +160,7 @@ class TecelRetainedAttempt:
     physical_on_at: datetime | None = None
     fresh_off_at: float = 0
     provider_first: bool = False
+    human_retry_at: float = 0.0  # monotonic; never releases the ordinary/automation lane
 
 
 def tecel_manual_start_veto_updates(patch):
@@ -182,8 +183,9 @@ def tecel_manual_start_veto_updates(patch):
     readiness = patch.get("autolaunch_ready")
     if readiness in ("On", "Off") or type(readiness) is bool:
         facts["readiness"] = "remote_start_not_ready" if readiness == "Off" or readiness is False else None
-    if patch.get("autolaunch_not_ready_code") == "NotReady":
-        facts["readiness"] = "remote_start_not_ready"
+    code = patch.get("autolaunch_not_ready_code")
+    if code == "NotReady" or code == "":
+        facts["reason"] = "remote_start_not_ready" if code else None
     return facts
 
 

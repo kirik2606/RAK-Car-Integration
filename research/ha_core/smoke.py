@@ -22,7 +22,7 @@ from homeassistant.exceptions import HomeAssistantError
 from unittest.mock import AsyncMock
 from custom_components.rak_car.config_flow import ConfigFlow
 from custom_components.rak_car.client import RakCarClient
-from custom_components.rak_car.provider_clients import ZontClient
+from custom_components.rak_car.provider_clients import PandoraClient, StarlineClient, ZontClient
 from custom_components.rak_car.provider_model import zont_state
 from custom_components.rak_car.http_transport import CloudHTTP
 from custom_components.rak_car.diagnostics import async_get_config_entry_diagnostics
@@ -388,6 +388,43 @@ async def run():
         assert "remote_start_readiness" not in zont_co.devices[zont_id]
         zont_co.handle_disconnect()
         print("PASS: ZONT engine-target transition, synchronized observations and guarded Start")
+
+        # Native entity boundary for the other three providers: actual HA button
+        # and provider admission logic, synthetic state and mocked send only.
+        for provider, client_type in (("starline", StarlineClient), ("pandora", PandoraClient),
+                                      ("zont", ZontClient)):
+            with patch("custom_components.rak_car.provider_clients.async_get_clientsession",
+                       return_value=object()):
+                external = client_type(hass, {"provider":provider, "_account":"synthetic"},
+                                       lambda *_:None)
+            co = RakCarDataUpdateCoordinator(hass, external)
+            source = (SimpleNamespace(device_id=12, is_online=False, state=None)
+                      if provider == "pandora" else "12")
+            key, record = external.record("12", "Synthetic", "Test", {}, {"AutolaunchOn"}, source)
+            external.publish({key:record})
+            external.last_seen[key] = monotonic() - external.max_observation_age - 1
+            start = RakCarButton(co, key, "Synthetic", "Test", "autolaunch_on",
+                                 "Start", "AutolaunchOn", "mdi:engine")
+            start.async_set_context(Context(user_id="synthetic"))
+            external._send = AsyncMock(return_value=True)
+            assert start.available, provider
+            await start.async_press()
+            external._send.assert_awaited_once_with(source, "AutolaunchOn")
+            _, veto = external.record("12", "Synthetic", "Test", {"engine_running":True},
+                                     {"AutolaunchOn"}, source)
+            external.publish({key:veto})
+            assert not start.available, provider
+            try:
+                await start.async_press()
+            except HomeAssistantError:
+                pass
+            else:
+                raise AssertionError("Running engine did not veto Start: " + provider)
+            _, revoked = external.record("12", "Synthetic", "Test", {}, set(), source)
+            external.publish({key:revoked})
+            assert not start.available, provider
+            external._send.assert_awaited_once()
+        print("PASS: native HA button Start for StarLine, Pandora and ZONT, stale/missing telemetry, veto and authority")
         assert hasattr(connect, "process_redirect")
         print("PASS: real HA imports, coordinator transitions, units, unknown, tracker, disconnect, diagnostics")
 

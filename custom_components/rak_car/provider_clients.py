@@ -329,7 +329,20 @@ class ExternalClient:
             return "unavailable"
         if monotonic() < self._provider_not_before:
             return "rate_limited"
-        if self.device_states.get(device_id, {}).get("connection_state") != "Connected":
+        return self._command_observation_reason(device_id, command)
+
+    def _command_observation_reason(self, device_id, command):
+        state = self.device_states.get(device_id, {})
+        if command == "AutolaunchOn":
+            # The authenticated catalog grants the native command. Absence,
+            # age and vehicle connectivity telemetry do not revoke that grant.
+            # Only an actual observed contradiction is a local Start veto.
+            if (state.get("engine_running") is True or state.get("remote_start") is True
+                    or state.get("remote_start_phase") in ("starting", "on")
+                    or state.get("remote_start_readiness") == "blocked"):
+                return "remote_start_not_available"
+            return "available"
+        if state.get("connection_state") != "Connected":
             return "vehicle_offline"
         if monotonic() - self.last_seen.get(device_id, 0) > self.max_observation_age:
             return "stale"
@@ -432,8 +445,7 @@ class ExternalClient:
                 # Revalidate after acquiring the account I/O lock. Do not retry.
                 record = self.records.get(device_id)
                 if (not self._ready or record is None or command not in record[2]
-                        or record[1].get("connection_state") != "Connected"
-                        or monotonic() - self.last_seen.get(device_id, 0) > self.max_observation_age):
+                        or self._command_observation_reason(device_id, command) != "available"):
                     return False
                 if monotonic() < self._provider_not_before:
                     return False
@@ -1231,7 +1243,7 @@ class StarlineClient(ExternalClient):
     def command_availability_reason(self, device_id, command):
         reason = super().command_availability_reason(device_id, command)
         record = self.records.get(device_id)
-        if reason == "available" and (record is None or not starline_activity_fresh(self._star_activity.get(record[3], {}), time())):
+        if command != "AutolaunchOn" and reason == "available" and (record is None or not starline_activity_fresh(self._star_activity.get(record[3], {}), time())):
             return "stale"
         return reason
 
@@ -1347,12 +1359,22 @@ class StarlineClient(ExternalClient):
 
     async def _send(self, source, command, *, _still_allowed=None):
         payload = self._star_controls.get(source, {}).get(command)
-        if payload is None or not starline_activity_fresh(self._star_activity.get(source, {}), time()):
+        if payload is None or (command != "AutolaunchOn"
+                               and not starline_activity_fresh(self._star_activity.get(source, {}), time())):
             return False
         await self._renew()
         if _still_allowed is not None and _still_allowed() is not True:
             return None  # The locked gateway check declined; no device write occurred.
-        if not starline_activity_fresh(self._star_activity.get(source, {}), time()):
+        if command == "AutolaunchOn":
+            key = self.device_key(source)
+            if (not self._ready or not self.supports_command(key, command)
+                    or self._command_observation_reason(key, command) != "available"
+                    or monotonic() < self._provider_not_before):
+                return False
+            payload = self._star_controls.get(source, {}).get(command)
+            if payload is None:
+                return False
+        elif not starline_activity_fresh(self._star_activity.get(source, {}), time()):
             return False
         payload = {"type": payload["type"], "value": payload[payload["type"]]}
         path = "v2/device/" + source + "/async"
@@ -1534,6 +1556,12 @@ class ZontClient(ExternalClient):
             if io.get("guard-state") in ("enabled", "disabled"):
                 commands.update(("GuardOn", "GuardOff"))
             autostart = io.get("auto-ignition")
+            if isinstance(autostart, dict) and "available" not in autostart:
+                # A partial auto-ignition object does not replace the exact
+                # prior grant. Missing port in this full catalog, null/false,
+                # or device removal must not preserve old command authority.
+                if self.supports_command(key, "AutolaunchOn"):
+                    commands.add("AutolaunchOn")
             if isinstance(autostart, dict) and autostart.get("available") is True:
                 commands.update(("AutolaunchOn", "AutolaunchOff"))
                 if state.get("zont_firmware_build", -1) >= 236:
@@ -2076,7 +2104,7 @@ class PandoraClient(ExternalClient):
 
     def command_availability_reason(self, device_id, command):
         reason = super().command_availability_reason(device_id, command)
-        if reason == "available":
+        if command != "AutolaunchOn" and reason == "available":
             record = self.records.get(device_id)
             stamp = self._state_sample_time(record[3]) if record is not None else None
             if stamp is None or not -30 <= time() - stamp <= self.max_observation_age:
@@ -2202,11 +2230,14 @@ class PandoraClient(ExternalClient):
             return None
         state = pandora_state(device, BitStatus)
         commands = set()
+        features = device.features
+        has_autostart = features is not None and Features.AUTOSTART in features and Features.NO_AUTORUN not in features
+        if has_autostart:
+            commands.add("AutolaunchOn")
         if device.state is not None and device.state.bit_state is not None:
             commands.update(("GuardOn", "GuardOff"))
-            features = device.features
-            if features is not None and Features.AUTOSTART in features and Features.NO_AUTORUN not in features:
-                commands.update(("AutolaunchOn", "AutolaunchOff", "AutolaunchExtend"))
+            if has_autostart:
+                commands.update(("AutolaunchOff", "AutolaunchExtend"))
             commands.add("SearchOn")  # momentary horn on alarm devices, as in upstream
             if features is not None and Features.TRUNK in features:
                 commands.add("TrunkOpen")
@@ -2396,7 +2427,7 @@ class PandoraClient(ExternalClient):
                    "AutolaunchExtend": CommandID.START_ENGINE, "TrunkOpen": CommandID.TRIGGER_TRUNK,
                    "SearchOn": CommandID.TRIGGER_HORN, "HeaterOn": CommandID.TURN_ON_BLOCK_HEATER,
                    "HeaterOff": CommandID.TURN_OFF_BLOCK_HEATER}
-        if not source.is_online:
+        if command != "AutolaunchOn" and not source.is_online:
             return False
         # Same endpoint and payload as the upstream library. Use bounded
         # transport because upstream conflates HTTP 400..403 and can obscure 429.

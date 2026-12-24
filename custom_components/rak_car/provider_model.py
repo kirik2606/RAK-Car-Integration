@@ -115,7 +115,7 @@ def starline_command_payloads(raw, owned):
     if not owned or not isinstance(raw, dict):
         return {}
     functions, controls, car = raw.get("functions"), raw.get("controls"), raw.get("car_state")
-    if not isinstance(functions, list) or "state" not in functions or not isinstance(car, dict):
+    if not isinstance(functions, list) or "state" not in functions:
         return {}
     if isinstance(controls, list):
         types = {c if isinstance(c, str) else c["type"] for c in controls if isinstance(c, str) or isinstance(c, dict) and isinstance(c.get("type"), str)}
@@ -124,10 +124,17 @@ def starline_command_payloads(raw, owned):
     else:
         return {}
     result = {}
+    # Start has an explicitly advertised directional or toggle control;
+    # neither its presence nor its wire body depends on car_state telemetry.
+    if "ign" in types:
+        result["AutolaunchOn"] = {"type": "ign", "ign": 1}
+    elif "ign_start" in types:
+        result["AutolaunchOn"] = {"type": "ign_start", "ign_start": 1}
+    if not isinstance(car, dict):
+        return result
     for action, toggle, directional, field, on in (
         ("GuardOn", "arm", "arm_start", "arm", True),
         ("GuardOff", "arm", "arm_stop", "arm", False),
-        ("AutolaunchOn", "ign", "ign_start", "r_start", True),
         ("AutolaunchOff", "ign", "ign_stop", "r_start", False),
     ):
         # Advertised directional capabilities remain available for older

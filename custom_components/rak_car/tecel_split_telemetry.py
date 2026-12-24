@@ -36,6 +36,8 @@ def known_value(key, value):
         return True  # Explicit tombstone; omission is handled by the iterator.
     if isinstance(value, str) and value.lower() in _UNSET:
         return True
+    if key == "autolaunch_not_ready_code" and value == "":
+        return True  # Explicit empty diagnostic clears this code; not unknown readiness.
     if key == "autolaunch":
         # Preserve provider-specific raw enum tokens; only PHASE may prove a session.
         return (type(value) is str and 0 < len(value) <= 80 and value.isascii()

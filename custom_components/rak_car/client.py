@@ -54,7 +54,7 @@ class RakCarClient:
         state_callback: Callable[[int, Dict[str, Any]], None],
         disconnect_callback: Callable[[], None] | None = None,
         *, session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False,
-        client_data=None,
+        client_data=None, availability_callback=None,
     ):
         """Initialize the client.
 
@@ -98,6 +98,9 @@ class RakCarClient:
         # Explicit telemetry vetoes live beyond repaint/receipt expiry and
         # reconnects within this same provider account binding.
         self._manual_start_safety = {}
+        self._manual_veto_clock = {}
+        self._availability_callback = availability_callback
+        self._availability_ticks = {}
         self._manual_start_watermark = {}
         self._manual_start_generation = {}
         self._manual_start_retry_at = {}
@@ -634,9 +637,8 @@ class RakCarClient:
     def manual_tecel_start_reason(self, device_id):
         if not self.vehicle_refresh_supported(device_id) or not self.allow_commands:
             return "manual_start_cloud_unavailable"
-        split = self._split.get(device_id)
-        if split and (veto := split.contradiction("AutolaunchOn")):
-            return veto
+        # Unlike autonomous paths, this lane consumes each explicit veto in
+        # its own stamped ledger, also for delayed independent fragments.
         if device_id in self._busy_devices:
             return "busy"
         device = next(d for d in self.devices if d["device_id"] == device_id)
@@ -651,12 +653,29 @@ class RakCarClient:
         if not retained_primary_start_policy(
                 device, capability_status(device.get("possible_commands"), "AutolaunchOn")):
             return "retained_capability_unconfirmed"
-        if device_id in self._retained_start_attempts:
-            return "retained_start_already_attempted"
+        # A previous send suppresses double taps, not a NEW human request forever.
+        # The receipt remains intact for ordinary/automated requests. No network
+        # I/O or command replay happens on expiry; generation is minted on demand.
+        attempt = self._retained_start_attempts.get(device_id)
+        if attempt is not None and time.monotonic() < attempt.human_retry_at:
+            return "manual_start_in_progress"
         if time.monotonic() < self._manual_start_retry_at.get(device_id, 0):
             return "manual_start_cooldown"
         facts = self._manual_start_safety.get(device_id, {})
         return next(iter(facts.values()), "manual_start_provider_authorized")
+
+    def _notify_human_availability(self, device_id, deadline):
+        """One local UI redraw at the existing wait deadline, never a provider request."""
+        if self._availability_callback is None:
+            return
+        old = self._availability_ticks.pop(device_id, None)
+        if old is not None:
+            old.cancel()
+        def finish():
+            self._availability_ticks.pop(device_id, None)
+            self._availability_callback()
+        self._availability_ticks[device_id] = asyncio.get_running_loop().call_later(
+            max(0, deadline - time.monotonic()), finish)
 
     def manual_tecel_start_generation(self, device_id):
         """For an explicit human action only; return a local, device-bound generation."""
@@ -1092,7 +1111,9 @@ class RakCarClient:
         self._busy_devices.add(device_id)
         attempt = None
         if provider_first or reason == "allowed_retained_start":
-            attempt = TecelRetainedAttempt(datetime.now(timezone.utc), provider_first=provider_first)
+            attempt = TecelRetainedAttempt(datetime.now(timezone.utc), provider_first=provider_first,
+                                           human_retry_at=time.monotonic() + 20)
+            self._notify_human_availability(device_id, attempt.human_retry_at)
             self._retained_start_attempts[device_id] = attempt
             self._manual_start_generation.pop(device_id, None)
             self._retained_start_baseline.pop(device_id, None)
@@ -1135,6 +1156,7 @@ class RakCarClient:
             if provider_first and result.get("typed_rejection") and self._retained_start_attempts.get(device_id) is attempt:
                 self._retained_start_attempts.pop(device_id, None)
                 self._manual_start_retry_at[device_id] = time.monotonic() + 10
+                self._notify_human_availability(device_id, self._manual_start_retry_at[device_id])
             if acknowledged and not rejected and self._post_live(device_id, plan):
                 plan.accepted = True
                 self._arm_post(device_id, plan)
@@ -1239,8 +1261,23 @@ class RakCarClient:
             if group:
                 group.cancel()
             return
+        # Equal-time conflicts on the same field can add a veto, even if an
+        # unrelated newer field has already advanced the device exchange.
+        if source_at is not None:
+            conflicts = {k: v for k, v in patch.items()
+                         if split.clocks.get(k) == source_at and split.values.get(k) != v}
+            self._observe_manual_start_safety(device_id, conflicts, source_at, now,
+                                              time.monotonic(), veto_only=True)
         if source_at is not None and previous_at is not None and source_at < previous_at:
+            before = dict(split.clocks)
             if previous_at <= now and split.recover(patch, source_at, now, time.monotonic()):
+                accepted = {k: value for k, (value, stamp, _) in split.late.items()
+                            if stamp == source_at and (k not in before or before[k] < stamp)
+                            and k not in split.historical}
+                # These observations are not command proof, but they are real,
+                # independent provider data for the human-only interlock.
+                self._observe_manual_start_safety(device_id, accepted, source_at,
+                                                  now, time.monotonic())
                 if any(split.late.get(k, (None, None))[:2] == (False, source_at)
                        for k in ("sim_2_is_plugged", "is_dual_sim")):
                     split.remove_sim2(source_at)
@@ -1268,20 +1305,6 @@ class RakCarClient:
             patch = {key:value for key,value in patch.items() if key != guard[0]}
             if not patch:
                 return
-        # A conflicting same-instant value cannot rewind the display, but an
-        # explicit interlock at that instant still blocks the human Start lane.
-        if source_at is not None:
-            conflicts = {k: v for k, v in patch.items()
-                         if split.clocks.get(k) == source_at and split.values.get(k) != v}
-            if "ignition_switch" in conflicts:
-                conflicts["engine_running"] = tecel_engine_running(conflicts["ignition_switch"])
-            if "autolaunch" in conflicts:
-                conflicts["remote_start_phase"] = {"EnabledStarted": "on", "EnabledStarting": "starting"}.get(
-                    conflicts["autolaunch"]) if isinstance(conflicts["autolaunch"], str) else None
-            for key, veto in tecel_manual_start_veto_updates(conflicts).items():
-                if veto:
-                    self._manual_start_safety.setdefault(device_id, {})[key] = veto
-                    self._manual_start_generation.pop(device_id, None)
         # Diagnostics inventory the received shape, not just accepted telemetry.
         # Never pass arbitrary raw values into the journal.
         self.schema_evidence.observe_patch(patch)
@@ -1380,7 +1403,9 @@ class RakCarClient:
                 monotonic[key] = received
                 learned = True
         snapshot = merge_state(previous, patch)
-        self._observe_manual_start_safety(device_id, patch, exchange, now, received)
+        # Use the clock actually present on this wire fragment, even if split.live()
+        # removes its duplicate clock field while accepting other, independent fields.
+        self._observe_manual_start_safety(device_id, patch, source_at, now, received)
         self._observe_retained_attempt(device_id, patch, snapshot, exchange, now, received)
         if snapshot.get("sim_2_is_plugged") is False or snapshot.get("is_dual_sim") is False:
             for key in ("sim_2_vendor", "balance_sim2", "gsm_level_sim2"):
@@ -1488,21 +1513,58 @@ class RakCarClient:
     def _manual_start_replay_window(self, device_id, received):
         return received < max(self._initial_watch_not_before, self._cache_windows.get(device_id, (0, None))[0])
 
-    def _observe_manual_start_safety(self, device_id, patch, exchange, now, received):
-        prior = self._manual_start_watermark.get(device_id)
-        if "last_device_exchange_time" in patch and (
-                exchange is None or exchange > now or (prior is not None and exchange < prior)):
+    def _observe_manual_start_safety(self, device_id, patch, exchange, now, received, *, veto_only=False):
+        if exchange is not None and exchange > now:
             return
         if exchange is not None:
-            self._manual_start_watermark[device_id] = exchange
+            # Keep the whole-device watermark for retained command proof ONLY.
+            prior = self._manual_start_watermark.get(device_id)
+            self._manual_start_watermark[device_id] = max(prior, exchange) if prior else exchange
         facts = self._manual_start_safety.setdefault(device_id, {})
-        may_clear = not self._manual_start_replay_window(device_id, received) and (exchange is None or prior != exchange)
-        for key, veto in tecel_manual_start_veto_updates(patch).items():
+        clocks = self._manual_veto_clock.setdefault(device_id, {})
+        replay = self._manual_start_replay_window(device_id, received)
+        cache_requested_at = self._cache_windows.get(device_id, (0, None))[1]
+        stamped_after_read = exchange is not None and cache_requested_at is not None and exchange >= cache_requested_at
+        at = exchange or now
+        # Interpret only fixed on-wire enums; never accept wire aliases for
+        # derived physical state or remote-start phase.
+        recognized = dict(patch)
+        recognized.pop("engine_running", None)
+        recognized.pop("remote_start_phase", None)
+        if "ignition_switch" in patch:
+            recognized["engine_running"] = tecel_engine_running(patch["ignition_switch"])
+        if isinstance(patch.get("autolaunch"), str):
+            recognized["remote_start_phase"] = {
+                "EnabledStarted": "on", "EnabledStarting": "starting",
+                "EnabledNormalStop": "off"}.get(patch["autolaunch"])
+        updates = tecel_manual_start_veto_updates(recognized)
+        ready_update = False
+        for key, veto in updates.items():
+            previous = clocks.get(key)
+            if previous is not None and at < previous:
+                continue
             if veto:
                 facts[key] = veto
+                clocks[key] = at
                 self._manual_start_generation.pop(device_id, None)
-            elif may_clear:
-                facts.pop(key, None)
+                continue
+            # A same-time contradiction cannot be cleared. Cache/reconnect
+            # replay cannot renew data; a newer real post-request exchange can.
+            if (veto_only or (key in facts and previous is not None and at <= previous)
+                    or (replay and not stamped_after_read)):
+                continue
+            facts.pop(key, None)
+            clocks[key] = at
+            if key == "readiness":
+                ready_update = True
+        if ready_update:
+            # An affirmative provider-ready observation explicitly supersedes
+            # older readiness-specific reasons. This is NOT a synthesized
+            # neutral telemetry value, and cannot erase a physical interlock.
+            for key in ("neutral", "reason"):
+                if key not in clocks or at > clocks[key]:
+                    facts.pop(key, None)
+                    clocks[key] = at
 
     def _observe_retained_baseline(self, device_id, patch, exchange, now, received):
         baseline = self._retained_start_baseline.get(device_id)
@@ -1621,11 +1683,14 @@ class RakCarClient:
             removed = {d["device_id"] for d in self.devices} - current_ids
             for key in removed:
                 self._cancel_post(key)
+                tick = self._availability_ticks.pop(key, None)
+                if tick is not None:
+                    tick.cancel()
                 for table in (self.device_states, self.field_observed_at, self.field_observed_monotonic,
                               self._split, self._cache_windows, self._tecel_timer_observed,
                               self._tecel_autostart, self._post_guards, self._retained_start_attempts,
                               self._retained_start_baseline, self._retained_start_groups,
-                              self._retained_start_veto, self._manual_start_safety, self._manual_start_watermark,
+                              self._retained_start_veto, self._manual_start_safety, self._manual_veto_clock, self._manual_start_watermark,
                               self._manual_start_generation, self._manual_start_retry_at, self._active_timers,
                               self._pending_timers):
                     table.pop(key, None)
@@ -1835,5 +1900,8 @@ class RakCarClient:
     def stop(self):
         self._stopped = True
         self.running = False
+        for tick in self._availability_ticks.values():
+            tick.cancel()
+        self._availability_ticks.clear()
         for device_id in tuple(self._post):
             self._cancel_post(device_id)

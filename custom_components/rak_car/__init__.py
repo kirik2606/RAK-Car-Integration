@@ -69,6 +69,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             session=async_get_clientsession(hass),
             auth_failed_callback=lambda: entry.async_start_reauth(hass),
             catalog_callback=coordinator.handle_catalog,
+            availability_callback=coordinator.async_update_listeners,
             allow_commands=True,
             client_data=await async_tecel_client_data(hass),
         )
