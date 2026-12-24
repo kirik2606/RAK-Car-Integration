@@ -1,0 +1,64 @@
+{
+  "actual_car_adapter_replay": {
+    "metrics": {
+      "pandora_field_assertions": 1319,
+      "reordered_or_replayed": 374,
+      "starline_field_assertions": 1319,
+      "synthetic_deliveries": 660,
+      "zont_field_assertions": 1319
+    },
+    "pandora_conflicting_same_second": [
+      [
+        false,
+        1699999999,
+        120
+      ],
+      [
+        true,
+        1699999999,
+        121
+      ],
+      [
+        false,
+        1699999999,
+        122
+      ]
+    ],
+    "source_files_sha256": {
+      "custom_components/rak_car/provider_auth.py": "5122cdeea40894ecf79c68f415b79e17d43b4da7085e5c751f929070dd5fd2d3",
+      "custom_components/rak_car/provider_clients.py": "46b9da5240bcd4e47bdd7214f3056a6ffd6643e57687b1785d32c64f532dd3ba",
+      "custom_components/rak_car/provider_model.py": "c77de909241af30030fe9a6a9f5b54cadf70c7c1195eaf3ae178018254206afb",
+      "tests/test_providers.py": "c832660cd91e188583958f5d8a472a6a886a8928703848413aaba32ff020f125"
+    }
+  },
+  "adapter_replay_requested": true,
+  "deliberately_faulty_comparator": {
+    "after_revoke_responses_applied": 510,
+    "duplicate_dispatches": 500,
+    "field_clock_regressions": 1024,
+    "independent_reads_suppressed": 2048,
+    "initial_dispatches": 1024,
+    "measured_success": 174,
+    "not_confirmed_by_deadline": 64,
+    "reads_admitted": 1024,
+    "retired_responses_applied": 1534,
+    "revoked_before_confirmation": 0,
+    "unsupported_success": 786
+  },
+  "origin_samples": 500,
+  "paired_traces": 1024,
+  "reference_policy": {
+    "after_revoke_responses_applied": 0,
+    "duplicate_dispatches": 0,
+    "field_clock_regressions": 0,
+    "independent_reads_suppressed": 0,
+    "initial_dispatches": 1024,
+    "measured_success": 685,
+    "not_confirmed_by_deadline": 105,
+    "reads_admitted": 3072,
+    "retired_responses_applied": 0,
+    "revoked_before_confirmation": 234,
+    "unsupported_success": 0
+  },
+  "seed": 9876
+}
