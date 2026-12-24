@@ -11,7 +11,8 @@ EVENTS = frozenset({
     "reconnect_scheduled", "access_denied", "reauth_required",
     "command_not_sent", "command_sent", "command_accepted", "command_rejected",
     "manual_watch_rejected", "manual_watch_ack", "command_refresh_rejected", "command_refresh_ack",
-    "command_refresh_sent", "provider_command_completed", "provider_command_event",
+    "command_refresh_sent", "active_refresh_sent", "active_refresh_ack",
+    "active_refresh_rejected", "active_refresh_uncertain", "active_refresh_rotation", "provider_command_completed", "provider_command_event",
     "command_unknown", "command_acknowledged", "state_transition", "http_status", "cooldown", "setup_failed",
 })
 STAGES = frozenset({"version", "check_login", "authorization", "negotiate",

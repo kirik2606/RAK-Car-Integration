@@ -1,0 +1,63 @@
+"""Existing Gateway vehicle.refresh admission -> native Car -> provider fixture."""
+import asyncio
+from datetime import datetime, timezone, timedelta
+import json
+from types import SimpleNamespace
+from unittest import main
+from unittest.mock import patch
+
+from test_bound_car_projection import SourceProjection
+from custom_components.rak_car import client as car
+from custom_components.rak_ha.refresh import VehicleRefresh
+
+
+class TecelRefreshGateway(SourceProjection):
+    async def test_native_gateway_refresh_active_fallback(self):
+        frames = []
+        client = car.RakCarClient("fixture@example.invalid", "synthetic",
+                                  lambda key, data: self.coordinator.handle_device_update(key, data))
+        self.bind(client, 42)
+        client.devices = [{"device_id": 42}]
+        client._session_discovered = client.watch_confirmed = client.running = True
+        old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+
+        def event(**fields):
+            client.handle_event_object([{"device_id": 42, "device_state": fields}])
+
+        async def send(raw):
+            frame = json.loads(raw.rstrip("\x1e"))
+            frames.append(frame)
+            if frame["target"] == "RequestCachedState":
+                event(guard="SafeGuardOn", last_device_exchange_time=old)
+            elif frame["target"] == "WatchDevice":
+                assert frame["arguments"] == [{"device_ids": [42], "keep_offline": False}]
+                event(guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+            else:
+                raise AssertionError(frame["target"])
+
+        async def close():
+            pass
+
+        client.websocket = SimpleNamespace(send=send, close=close)
+        event(guard="SafeGuardOn", ignition_switch="EngineOffNoKey", connection_state="Connected",
+              last_device_exchange_time=old)
+        self.state(42)
+        auth = SimpleNamespace(authorized_entry=lambda name: "gateway")
+        with patch("custom_components.rak_ha.refresh.active_binding", return_value=True), patch.multiple(
+                car, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=.1, ACTIVE_REFRESH_DRAIN=.03):
+            adapter = VehicleRefresh(self.hass)
+            self.assertTrue(adapter.available(auth))
+            self.assertEqual(await adapter.request(auth), "accepted")
+            self.assertEqual(await adapter.request(auth), "deferred")
+            async with asyncio.timeout(2):
+                while len(frames) < 2:
+                    await asyncio.sleep(.01)
+            self.assertEqual([frame["target"] for frame in frames], ["RequestCachedState", "WatchDevice"])
+            fields = self.state(42)
+            self.assertIs(fields["guard"]["value"], False)
+        client.running = False
+        await client._disconnect()
+
+
+if __name__ == "__main__":
+    main()

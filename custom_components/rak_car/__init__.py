@@ -66,6 +66,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry.data[CONF_PASSWORD],
             state_update_callback,
             coordinator.handle_disconnect,
+            rotation_callback=coordinator.handle_transport_rotation,
             session=async_get_clientsession(hass),
             auth_failed_callback=lambda: entry.async_start_reauth(hass),
             catalog_callback=coordinator.handle_catalog,

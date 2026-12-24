@@ -1,0 +1,150 @@
+"""Reproduce the parked Tecel case without a live provider or real car."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+import unittest
+from unittest.mock import patch
+
+from test_client import Client, FakeSocket, client_module
+
+
+class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.events = []
+        self.disconnects = []
+        self.c = Client("test@example.invalid", "synthetic",
+                        lambda d, data: self.events.append((d, data)),
+                        lambda: self.disconnects.append(True), allow_commands=True)
+        self.s = self.c.websocket = FakeSocket()
+        self.c.devices = [{"device_id": n, "possible_commands": ["GuardOn", "GuardOff"]} for n in (1, 2)]
+        self.c.watch_confirmed = self.c._session_discovered = self.c.running = True
+        self.old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+        self.event(1, guard="SafeGuardOn", accum_voltage=12.1, last_device_exchange_time=self.old)
+        self.event(2, guard="SafeGuardOn", last_device_exchange_time=self.old)
+        self.settings = patch.multiple(client_module, ACTIVE_REFRESH_GRACE=.01,
+                                       ACTIVE_REFRESH_SECONDS=.05, ACTIVE_REFRESH_DRAIN=.03,
+                                       create=True)
+        self.settings.start()
+
+    async def asyncTearDown(self):
+        self.c.running = False
+        await self.c._disconnect()
+        self.settings.stop()
+
+    def event(self, device, **fields):
+        self.c.handle_event_object([{"device_id": device, "device_state": fields}])
+
+    def active_frames(self):
+        return [f for f in self.s.sent if f["target"] == "WatchDevice"
+                and f["arguments"][0].get("keep_offline") is False]
+
+    async def manual(self, authorize=lambda: True):
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, authorize), "accepted")
+        await self.c._manual_watch_task
+        self.assertEqual(self.s.sent[0]["target"], "RequestCachedState")
+        await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"]})
+        await asyncio.sleep(.025)
+
+    async def test_stale_cache_promotes_only_selected_vehicle_and_rotates_with_retained_fields(self):
+        old_receipt = self.c.field_observed_at[1]["accum_voltage"]
+        await self.manual()
+        self.assertEqual([f["arguments"] for f in self.active_frames()],
+                         [[{"device_ids": [1], "keep_offline": False}]])
+        await self.c._handle_record({"type": 3, "invocationId": self.active_frames()[0]["invocationId"]})
+        self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")  # ACK is not data
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "reused")
+        self.assertEqual(await self.c.async_request_vehicle_refresh(2, lambda: True), "deferred")
+        new = datetime.now(timezone.utc).isoformat()
+        self.event(1, guard="SafeGuardOff", last_device_exchange_time=new)
+        await asyncio.sleep(.08)
+        self.assertTrue(self.c._planned_rotation.is_set())
+        await self.c._disconnect(preserve_telemetry=True)
+        self.assertTrue(self.s.closed)
+        self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOff")
+        self.assertEqual(self.c.field_observed_at[1]["accum_voltage"], old_receipt)
+        self.assertEqual(self.c.device_states[2]["guard"], "SafeGuardOn")
+        self.assertFalse(self.disconnects)
+        new_socket = self.c.websocket = FakeSocket()
+        self.c.get_devices_invocation_id = "discovery"
+        await self.c._handle_record({"type": 3, "invocationId": "discovery",
+                                     "result": {"data": {"devices": self.c.devices}}})
+        self.assertEqual(new_socket.sent[0]["arguments"],
+                         [{"device_ids": [1, 2], "keep_offline": True}])
+        self.event(1, guard="SafeGuardOn", last_device_exchange_time=self.old)
+        self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOff")
+        await self.c._handle_record({"type": 3, "invocationId": new_socket.sent[0]["invocationId"]})
+        self.assertEqual(self.c.field_observed_at[1]["accum_voltage"], old_receipt)
+
+    async def test_manual_refresh_does_not_activate_when_fresh_packet_or_revoked(self):
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+        await asyncio.sleep(.025)
+        self.assertFalse(self.active_frames())
+
+    async def test_accepted_command_without_new_state_activates_without_repeating_actuator(self):
+        command = asyncio.create_task(self.c.send_command(1, "GuardOff"))
+        await asyncio.sleep(0)
+        await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"],
+                                     "result": {"success": True}})
+        self.assertTrue(await command)
+        plan = self.c._post[1]
+        plan.handle.cancel()
+        plan.started -= 5
+        await self.c._read_post(1, plan)
+        await asyncio.sleep(.025)
+        self.assertEqual([f["target"] for f in self.s.sent],
+                         ["GuardOff", "RequestCachedState", "WatchDevice"])
+        self.assertEqual(self.active_frames()[0]["arguments"], [{"device_ids": [1], "keep_offline": False}])
+
+    async def test_revocation_before_fallback_prevents_active_watch(self):
+        allowed = True
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: allowed), "accepted")
+        await self.c._manual_watch_task
+        allowed = False
+        await asyncio.sleep(.025)
+        self.assertFalse(self.active_frames())
+
+    async def test_rate_limit_on_cache_never_escalates(self):
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"],
+                                     "result": {"statusCode": 429}})
+        await asyncio.sleep(.025)
+        self.assertFalse(self.active_frames())
+        self.assertFalse(self.c._planned_rotation.is_set())
+
+    async def test_active_denial_leaves_economy_and_disables_repeat(self):
+        await self.manual()
+        await self.c._handle_record({"type": 3, "invocationId": self.active_frames()[0]["invocationId"],
+                                     "result": {"statusCode": 403}})
+        await asyncio.sleep(.08)
+        self.assertFalse(self.c._planned_rotation.is_set())
+        self.assertTrue(self.c.watch_confirmed)
+        self.assertTrue(self.c._active_denied)
+        self.assertFalse(self.s.closed)
+
+    async def test_command_push_after_read_before_active_cancels_fallback(self):
+        task = asyncio.create_task(self.c.send_command(1, "GuardOff"))
+        await asyncio.sleep(0)
+        await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"],"result":True})
+        self.assertTrue(await task)
+        plan = self.c._post[1]
+        plan.handle.cancel()
+        plan.started -= 5
+        await self.c._read_post(1, plan)
+        self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+        await asyncio.sleep(.025)
+        self.assertFalse(self.active_frames())
+        self.assertNotIn(1, self.c._post)
+
+    async def test_reconnect_removes_car_revoked_during_active_window(self):
+        await self.manual()
+        await asyncio.sleep(.08)
+        await self.c._disconnect(preserve_telemetry=True)
+        self.c.websocket = FakeSocket()
+        self.c.get_devices_invocation_id = "discovery"
+        await self.c._handle_record({"type": 3, "invocationId": "discovery",
+                                     "result": {"data": {"devices": [self.c.devices[0]]}}})
+        self.assertNotIn(2, self.c.device_states)
+        self.assertNotIn(2, self.c.field_observed_at)
+        self.assertEqual(self.c.websocket.sent[0]["arguments"], [{"device_ids": [1], "keep_offline": True}])
