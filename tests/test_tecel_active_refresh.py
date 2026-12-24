@@ -167,3 +167,14 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"]})
         await asyncio.sleep(.025)
         self.assertEqual(len(self.active_frames()), 1)
+
+    async def test_genuine_new_exchange_with_unchanged_values_avoids_active_watch(self):
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        stamp = datetime.now(timezone.utc).isoformat()
+        self.event(1, guard="SafeGuardOn", accum_voltage=12.1, last_device_exchange_time=stamp)
+        await asyncio.sleep(.025)
+        self.assertFalse(self.active_frames())
+        self.assertEqual(self.c.device_states[1]["last_device_exchange_time"], stamp)
+        self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")
+        self.assertEqual(self.c.device_states[1]["accum_voltage"], 12.1)

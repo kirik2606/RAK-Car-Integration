@@ -96,6 +96,17 @@ class FieldOrder(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.active_timer_minutes(1),19)
 
     def test_stop_uses_only_current_coherent_phase_never_unrelated_or_manually_running_engine(self):
+        # Provider timestamps intentionally precede receipt by ~40 seconds.
+        # Runner uptime may be shorter than that; use a fixed, positive
+        # monotonic epoch so this tests field ordering, not machine startup.
+        from test_client import client_module
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from time import monotonic
+        origin = monotonic()
+        clock = patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: 1000 + monotonic() - origin))
+        clock.start()
+        self.addCleanup(clock.stop)
         self.f(-400, autolaunch="EnabledNormalStop", ignition_switch="EngineOffNoKey")
         self.f(7, accum_voltage=14)
         self.f(2, ignition_switch="EngineStarted")
