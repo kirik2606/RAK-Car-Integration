@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from test_bound_car_projection import SourceProjection
 from custom_components.rak_car import client as car
+from custom_components.rak_car.binary_sensor import RakCarBinarySensor
+from custom_components.rak_car.const import BINARY_SENSOR_TYPES
 from custom_components.rak_ha.refresh import VehicleRefresh
 
 
@@ -53,6 +55,16 @@ class TecelRefreshGateway(SourceProjection):
                 while len(frames) < 2:
                     await asyncio.sleep(.01)
             self.assertEqual([frame["target"] for frame in frames], ["RequestCachedState", "WatchDevice"])
+            # Older Gateway's shared SourceProjection fixture does not register
+            # guard at all. Register the real Car entity explicitly on both.
+            guard = RakCarBinarySensor(self.coordinator, 42, "Test vehicle", "Synthetic",
+                                       "guard", *BINARY_SENSOR_TYPES["guard"])
+            self.assertIs(guard.is_on, False)
+            self.assertTrue(guard.available)
+            self.hass.states.async_set(guard.entity_id, "off", guard.extra_state_attributes)
+            self.registry[guard.entity_id] = SimpleNamespace(
+                domain="binary_sensor", platform="rak_car", unique_id=guard.unique_id,
+                disabled_by=None, device_id="device", config_entry_id="source")
             fields = self.state(42)
             self.assertIs(fields["guard"]["value"], False)
         client.running = False
