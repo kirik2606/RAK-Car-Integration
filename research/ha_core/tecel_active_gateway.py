@@ -61,13 +61,13 @@ class TecelRefreshGateway(SourceProjection):
         self.state(42)
         auth = SimpleNamespace(authorized_entry=lambda name: "gateway")
         with patch("custom_components.rak_ha.refresh.active_binding", return_value=True), patch.multiple(
-                car, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=.1):
+                car, ACTIVE_REFRESH_SECONDS=.25, ACTIVE_REFRESH_CHECK=.01):
             adapter = VehicleRefresh(self.hass)
             self.assertTrue(adapter.available(auth))
             self.assertEqual(await adapter.request(auth), "accepted")
             self.assertEqual(await adapter.request(auth), "deferred")
             async with asyncio.timeout(2):
-                while not aux_targets:
+                while not aux_targets or not frames:
                     await asyncio.sleep(.01)
             self.assertEqual([frame["target"] for frame in frames], ["RequestCachedState"])
             self.assertEqual(aux_targets, ["WatchDevice"])

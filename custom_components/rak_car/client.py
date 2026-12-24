@@ -10,6 +10,7 @@ import hashlib
 import base64
 import random
 from datetime import datetime, timezone
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected, AccessDenied, retry_delay
@@ -30,10 +31,32 @@ from .event_log import EventLog
 _LOGGER = logging.getLogger(__name__)
 # Foreground-like subscription is only a bounded fallback, not polling.
 # Tecel #12: the first WatchDevice selects the mode for the socket lifetime.
-ACTIVE_REFRESH_GRACE = 3
-ACTIVE_REFRESH_SECONDS = 20
+ACTIVE_REFRESH_SECONDS = 30
 ACTIVE_ACK_TIMEOUT = 5
-ACTIVE_REFRESH_COOLDOWN = 45
+ACTIVE_SETUP_TIMEOUT = 10
+ACTIVE_REFRESH_CHECK = .25
+ACTIVE_RETRY_DELAY = 1
+ACTIVE_REFRESH_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class ActiveIntent:
+    deadline: float
+    permitted: Callable[[], bool]
+
+
+@dataclass
+class ActiveRefreshWindow:
+    """One selected car, one auxiliary transport, one explicit inactivity deadline."""
+    primary: object
+    watched: tuple
+    deadline: float
+    intents: dict = field(default_factory=dict)
+    task: asyncio.Task | None = None
+    auxiliary: object | None = None
+    acknowledged: bool = False
+    attempts: int = 0
+    reopen: bool = False
 
 
 class WatchSubscriptionDenied(ProtocolError):
@@ -156,8 +179,13 @@ class RakCarClient:
         self._cache_denied_devices = set()
         self._event_denied_commands = {}
         self._manual_watch_lock = asyncio.Lock()
-        self._active_refresh_task = None
-        self._active_refresh_device = None
+        # No arbitrary vehicle IDs: at most one auxiliary session per member
+        # of the authenticated catalog. Concurrent requests for A and B do
+        # not change each other's subscription or deadline.
+        self._active_refreshes = {}
+        # A sent command with an unresolved ACK owns only its own intent.
+        # Keep the invocation binding through its bounded wake deadline.
+        self._command_wake_receipts = {}
         self._manual_cache_failed = False
         self._active_retry_at = 0.0
         self._cache_rate_limit_until = 0.0
@@ -383,7 +411,7 @@ class RakCarClient:
         _LOGGER.debug("Cloud operation detail omitted")
 
     def vehicle_refresh_supported(self, device_id):
-        return (not self._stopped and type(device_id) is int and self.websocket is not None
+        return (not self._stopped and type(device_id) is int and self._transport_open(self.websocket)
                 and self.watch_confirmed and self._session_discovered and not self.access_denied
                 and any(d["device_id"] == device_id for d in self.devices))
 
@@ -395,20 +423,23 @@ class RakCarClient:
             return "unavailable"
         if now < self._cache_rate_limit_until:
             return "deferred"
-        if self._active_refresh_task is not None:
-            return "reused" if self._active_refresh_device == device_id else "deferred"
+        socket = self.websocket
+        watched = tuple(d["device_id"] for d in self.devices)
+
+        # The explicit action owns a wake window independent of the cache
+        # read gate; it must not wait for a cached response or a prior post
+        # command plan. Existing confirmed selected-car wakes just renew.
+        wake = self._queue_active_refresh(device_id, socket, authorize)
         if (self._manual_watch_task is not None or
                 (self._manual_watch_invocation is not None and now < self._manual_watch_replay_until)):
-            return "reused" if self._manual_cache_device == device_id else "deferred"
+            return wake or ("reused" if self._manual_cache_device == device_id else "deferred")
         if (now < max(self._cache_windows.get(device_id, (0,))[0], self._initial_watch_not_before)
                 or device_id in self._post
                 or self.watch_invocation_id is not None or self._busy_devices):
-            return "deferred"
-        socket = self.websocket
-        watched = tuple(d["device_id"] for d in self.devices)
+            return wake or "deferred"
         self._manual_cache_device = device_id
         self._manual_watch_task = asyncio.create_task(self._run_manual_watch(device_id, socket, watched, authorize))
-        return "accepted"
+        return wake or "accepted"
 
     async def _run_manual_watch(self, device_id, socket, watched, authorize):
         try:
@@ -420,12 +451,9 @@ class RakCarClient:
                         or device_id in self._post or self.watch_invocation_id is not None
                         or self._busy_devices or authorize() is not True):
                     return
-                # The fast path remains a scoped read. Judge subsequent
-                # provider evidence against this request, not the age of the
-                # previous snapshot. Even a ten-second-old cache can be wrong
-                # when the user has just operated the car outside HA.
-                requested_at = datetime.now(timezone.utc).replace(microsecond=0)
-                baseline = tecel_exchange(self.device_states.get(device_id, {}).get("last_device_exchange_time"))
+                # The fast path remains a separately bounded scoped read.
+                # Preserve the replay boundary even during the active window;
+                # a cache response is not evidence of a new vehicle state.
                 self.invocation_counter += 1
                 invocation = str(self.invocation_counter)
                 self._manual_watch_invocation = invocation
@@ -439,21 +467,6 @@ class RakCarClient:
                 # Use the same bounded socket send as the original watch.
                 async with asyncio.timeout(5):
                     await socket.send(json.dumps(request) + "\x1e")
-                def still_needed():
-                    # A receipt, timestamp-only update, malformed payload or
-                    # another vehicle's packet is not the selected car's data.
-                    # Compare accepted per-field provenance, not a local clock.
-                    wall_now = datetime.now(timezone.utc)
-                    updated = any(stamp is not None and requested_at <= stamp <= wall_now
-                                  and (baseline is None or stamp > baseline)
-                                  for stamp, _ in self.packet_provenance(device_id).values())
-                    return not updated
-
-                def permitted():
-                    return (authorize() is True and not self._manual_cache_failed
-                            and watched == tuple(d["device_id"] for d in self.devices))
-
-                self._queue_active_refresh(device_id, socket, still_needed, permitted)
         except (TimeoutError, OSError, CloudError, ConnectionClosed):
             self._manual_watch_invocation = None
         except Exception as exc:
@@ -462,120 +475,248 @@ class RakCarClient:
         finally:
             self._manual_watch_task = None
 
-    def _queue_active_refresh(self, device_id, socket, still_needed, permitted):
-        if (not self.running or self._active_denied or self._active_refresh_task is not None
-                or time.monotonic() < self._active_retry_at):
+    @staticmethod
+    def _transport_open(socket):
+        # websockets reports transport closure through state/close_code or
+        # recv() raising. Test doubles additionally expose a closed boolean.
+        return (socket is not None and getattr(socket, "closed", False) is not True
+                and getattr(socket, "close_code", None) is None
+                and getattr(getattr(socket, "state", None), "name", "OPEN") == "OPEN")
+
+    def _discard_active_intent(self, window, key):
+        window.intents.pop(key, None)
+        receipt = self._command_wake_receipts.get(key)
+        if (receipt is not None and receipt[1] is window
+                and time.monotonic() >= receipt[2]):
+            self._command_wake_receipts.pop(key, None)
+        # Keep a not-yet-expired invocation even when its wake failed or was
+        # closed. A late typed provider throttle still governs this account.
+
+    def _active_intents_live(self, window):
+        now = time.monotonic()
+        for key, intent in tuple(window.intents.items()):
+            try:
+                allowed = now < intent.deadline and intent.permitted() is True
+            except Exception:
+                allowed = False
+            if not allowed:
+                self._discard_active_intent(window, key)
+        if not window.intents:
+            return False
+        # The newest *remaining authorized* action owns the deadline. A
+        # refusal or revoked intent never erases an independent valid one.
+        window.deadline = max(intent.deadline for intent in window.intents.values())
+        return True
+
+    def _active_admitted(self, device_id, window):
+        return (self.running and self.websocket is window.primary and not self._active_denied
+                and self.watch_invocation_id is None and self.vehicle_refresh_supported(device_id)
+                and device_id not in self._cache_denied_devices
+                and tuple(d["device_id"] for d in self.devices) == window.watched
+                and time.monotonic() >= self._cache_rate_limit_until
+                and self._active_intents_live(window))
+
+    def _settle_command_wake(self, invocation, refused):
+        receipt = self._command_wake_receipts.pop(invocation, None)
+        if receipt is None:
             return
-        self._active_refresh_device = device_id
-        self._active_refresh_task = asyncio.create_task(
-            self._run_active_refresh(device_id, socket, still_needed, permitted))
+        device_id, window, expires = receipt
+        if (time.monotonic() >= expires or self._active_refreshes.get(device_id) is not window
+                or window.primary is not self.websocket):
+            return
+        intent = window.intents.pop(invocation, None)
+        if intent is not None and not refused:
+            # Successful or ambiguous ACK does not restart the idle timer.
+            # Collapse settled outcomes to the newest such original action.
+            old = window.intents.get("settled_command")
+            if old is None or old.deadline < intent.deadline:
+                window.intents["settled_command"] = intent
+        self._active_intents_live(window)
 
-    async def _run_active_refresh(self, device_id, socket, still_needed, permitted):
-        # Only the main session discovers cars, delivers EventObject, sends
-        # actuators and handles their completion. Never install this socket in
-        # self.websocket, reuse its invocation table or reauthenticate here.
-        auxiliary = None
-        acknowledged = False
+    def _record_active_intent(self, device_id, window, permitted, deadline, invocation):
+        key = invocation if invocation is not None else "manual"
+        window.intents[key] = ActiveIntent(deadline, permitted)
+        if invocation is not None:
+            self._command_wake_receipts[invocation] = device_id, window, deadline
+        self._active_intents_live(window)
 
-        def admitted(*, need_data=True):
-            return (self.running and self.websocket is socket and not self._active_denied
-                    and self.watch_invocation_id is None and self.vehicle_refresh_supported(device_id)
-                    and device_id not in self._cache_denied_devices
-                    and time.monotonic() >= self._cache_rate_limit_until and permitted()
-                    and (not need_data or still_needed()))
+    def _queue_active_refresh(self, device_id, socket, permitted, *, invocation=None):
+        if (not self.running or socket is not self.websocket or self._active_denied
+                or not self.vehicle_refresh_supported(device_id)
+                or self.watch_invocation_id is not None or device_id in self._cache_denied_devices
+                or time.monotonic() < self._cache_rate_limit_until
+                or not callable(permitted) or permitted() is not True):
+            return None
+        now = time.monotonic()
+        self._command_wake_receipts = {key: receipt for key, receipt in self._command_wake_receipts.items()
+                                       if receipt[2] > now and receipt[1].primary is socket}
+        watched = tuple(d["device_id"] for d in self.devices)
+        window = self._active_refreshes.get(device_id)
+        if window is not None and window.task is not None and not window.task.done():
+            # Never revive an expired, closing, differently bound socket by
+            # telling ourselves it is subscribed. Its worker closes before
+            # reconnecting. A genuine subscribed connection needs no new Watch.
+            if window.primary is not socket:
+                return None  # Fence the old primary. Its teardown owns this auxiliary socket.
+            window.reopen |= (not self._active_intents_live(window) or window.watched != watched)
+            if window.watched != watched:
+                for key in tuple(window.intents):
+                    self._discard_active_intent(window, key)
+                window.watched = watched
+            self._record_active_intent(device_id, window, permitted, now + ACTIVE_REFRESH_SECONDS, invocation)
+            window.attempts = 0
+            self.event_log.add("active_refresh_renewed")
+            return ("reused" if window.acknowledged and not window.reopen
+                    and self._transport_open(window.auxiliary) else "accepted")
+        if self._active_retry_at >= now + ACTIVE_REFRESH_SECONDS:
+            return None  # The provider's actual Retry-After outlives this explicit request.
+        window = ActiveRefreshWindow(socket, watched, now + ACTIVE_REFRESH_SECONDS)
+        self._active_refreshes[device_id] = window
+        self._record_active_intent(device_id, window, permitted, window.deadline, invocation)
+        window.task = asyncio.create_task(self._run_active_refresh(device_id, window))
+        return "accepted"
+
+    async def _run_active_refresh(self, device_id, window):
+        # All retry/renewal state is local to this exact selected car and
+        # original primary generation. Never process EventObject or send an actuator here.
         try:
-            await asyncio.sleep(ACTIVE_REFRESH_GRACE)
-            if not admitted() or self._busy_devices or time.monotonic() < self._active_retry_at:
-                return
-            self._active_retry_at = time.monotonic() + ACTIVE_REFRESH_COOLDOWN
-            # One absolute budget includes negotiation, upgrade, handshake,
-            # subscription and idle wait. No retries or extending on packets.
-            async with asyncio.timeout(ACTIVE_REFRESH_SECONDS):
+            while self._active_admitted(device_id, window) and window.attempts < ACTIVE_REFRESH_ATTEMPTS:
+                delay = self._active_retry_at - time.monotonic()
+                if delay > 0:
+                    # Only new connections are delayed by a temporary HTTP
+                    # failure; an unrelated already subscribed car stays live.
+                    await asyncio.sleep(min(delay, window.deadline-time.monotonic(), ACTIVE_REFRESH_CHECK))
+                    continue
+                window.reopen = False
+                window.attempts += 1
+                outcome = await self._active_connection(device_id, window)
+                if outcome == "refused" or not self._active_admitted(device_id, window):
+                    break
+                if window.attempts >= ACTIVE_REFRESH_ATTEMPTS:
+                    break
+                # A physically closed old socket is the prerequisite to any new one.
+                # This is bounded recovery of the subscription, not another user action.
+                self.event_log.add("active_refresh_retry", count=window.attempts)
+                remaining = window.deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(min(remaining, ACTIVE_RETRY_DELAY * max(1, window.attempts)))
+        finally:
+            for key in tuple(window.intents):
+                self._discard_active_intent(window, key)
+            if self._active_refreshes.get(device_id) is window:
+                self._active_refreshes.pop(device_id, None)
+
+    async def _active_connection(self, device_id, window):
+        auxiliary = None
+        outcome = "retry"
+        def admitted():
+            return not window.reopen and self._active_admitted(device_id, window)
+        def budget(limit=ACTIVE_ACK_TIMEOUT):
+            return min(limit, max(0, window.deadline-time.monotonic()))
+        try:
+            if not admitted():
+                return "ended"
+            async with asyncio.timeout(budget(ACTIVE_SETUP_TIMEOUT)):
                 token = await self._negotiate_token()
-                if not admitted():
-                    return
+                if not admitted() or time.monotonic() < self._active_retry_at:
+                    return "ended"
                 auxiliary = await self._open_socket(token)
-                parser = RecordParser()
-                async with asyncio.timeout(ACTIVE_ACK_TIMEOUT):
-                    if not admitted():
-                        return
-                    await auxiliary.send(json.dumps({"protocol": "json", "version": 1}) + "\x1e")
-                    records = []
-                    while not records:
-                        records = parser.feed(await auxiliary.recv())
-                    if records[0] != {} or any(r.get("type") == 7 for r in records[1:]):
-                        raise ProtocolError("Wake handshake failed")
-                if not admitted() or self._busy_devices:
-                    return
-                # Invocation IDs are scoped to one socket. Discard all early
-                # records: an ACK carried with handshake predates this send.
-                invocation = "1"
+            window.auxiliary = auxiliary
+            parser = RecordParser()
+            async with asyncio.timeout(budget()):
+                if not admitted():
+                    return "ended"
+                await auxiliary.send(json.dumps({"protocol": "json", "version": 1}) + "")
+                records = []
+                while not records:
+                    records = parser.feed(await auxiliary.recv())
+                if records[0] != {} or any(r.get("type") == 7 for r in records[1:]):
+                    raise ProtocolError("Wake handshake failed")
+            if not admitted() or not self._transport_open(auxiliary):
+                return "ended"
+            invocation = "1"  # This is a new, distinct socket.
+            async with asyncio.timeout(budget()):
                 self.event_log.add("active_refresh_sent")
                 await auxiliary.send(json.dumps({"type": 1, "invocationId": invocation,
                     "target": "WatchDevice", "arguments": [
-                        {"device_ids": [device_id], "keep_offline": False}]}) + "\x1e")
-                ack_due = asyncio.get_running_loop().time() + ACTIVE_ACK_TIMEOUT
-                # A primary packet may race this socket's refusal. Once sent,
-                # consume the bounded completion even if fresh data won, but
-                # still stop immediately on authorization or transport loss.
-                while admitted(need_data=acknowledged):
-                    left = ack_due - asyncio.get_running_loop().time()
-                    if not acknowledged and left <= 0:
-                        raise TimeoutError
-                    try:
-                        # Local cancellation check, not an outbound poll.
-                        async with asyncio.timeout(.25 if acknowledged else min(.25, left)):
-                            records = parser.feed(await auxiliary.recv())
-                    except TimeoutError:
-                        continue
-                    for frame in records:
-                        if frame.get("type") == 7:
-                            raise ProtocolError("Wake socket closed")
-                        if (not acknowledged and frame.get("type") == 3 and
-                                frame.get("invocationId") == invocation):
-                            result = frame.get("result")
-                            if self._reject_active_refresh(result, rpc_failed(result, frame.get("error"))):
-                                self.event_log.add("active_refresh_rejected")
-                                return
-                            acknowledged = True
-                            self.event_log.add("active_refresh_ack")
-                    # All other frames (including EventObject) are discarded.
+                        {"device_ids": [device_id], "keep_offline": False}]}) + "")
+            ack_due = asyncio.get_running_loop().time() + ACTIVE_ACK_TIMEOUT
+            next_ping = time.monotonic() + self.ping_interval
+            while admitted():
+                if not self._transport_open(auxiliary):
+                    raise OSError("Wake socket not open")
+                remaining = window.deadline - time.monotonic()
+                left = ack_due - asyncio.get_running_loop().time()
+                if not window.acknowledged and left <= 0:
+                    raise TimeoutError
+                if window.acknowledged and time.monotonic() >= next_ping:
+                    # SignalR keepalive only, needed when new actions extend
+                    # the connection beyond its usual 30s. Not a data request.
+                    async with asyncio.timeout(budget()):
+                        await auxiliary.send(json.dumps({"type": 6}) + "")
+                    next_ping = time.monotonic() + self.ping_interval
+                wait = min(ACTIVE_REFRESH_CHECK, remaining,
+                           left if not window.acknowledged else ACTIVE_REFRESH_CHECK)
+                if wait <= 0:
+                    break
+                try:
+                    async with asyncio.timeout(wait):
+                        records = parser.feed(await auxiliary.recv())
+                except TimeoutError:
+                    continue
+                for frame in records:
+                    if frame.get("type") == 7:
+                        if self._reject_active_refresh(frame, False) or frame.get("allowReconnect") is False:
+                            self.event_log.add("active_refresh_rejected")
+                            return "refused"
+                        raise ProtocolError("Wake socket closed")
+                    if (not window.acknowledged and frame.get("type") == 3
+                            and frame.get("invocationId") == invocation):
+                        result = frame.get("result")
+                        if self._reject_active_refresh(result, rpc_failed(result, frame.get("error"))):
+                            self.event_log.add("active_refresh_rejected")
+                            return "refused"
+                        window.acknowledged = True
+                        self.event_log.add("active_refresh_ack")
+                # All other frames (including EventObject) are discarded.
+            if time.monotonic() >= window.deadline:
+                self.event_log.add("active_refresh_expired")
+            outcome = "ended"
         except (TokenRejected, AccessDenied, InvalidCredentials):
             self._active_denied = True
             self.event_log.add("active_refresh_rejected")
+            outcome = "refused"
         except CloudError as exc:
             if exc.status in (401, 403, 429):
                 self._reject_active_refresh({"status": exc.status, "retryAfter": int(exc.retry_after)}, True)
                 self.event_log.add("active_refresh_rejected")
+                outcome = "refused"
             else:
                 self._active_retry_at = max(self._active_retry_at, time.monotonic() + exc.retry_after)
                 self.event_log.add("active_refresh_uncertain")
-        except TimeoutError:
-            self.event_log.add("active_refresh_expired" if acknowledged else "active_refresh_uncertain")
-        except (OSError, ProtocolError, ConnectionClosed):
+        except (TimeoutError, OSError, ProtocolError, ConnectionClosed):
             self.event_log.add("active_refresh_uncertain")
         except Exception as exc:
             _LOGGER.debug("Active refresh unavailable (%s)", type(exc).__name__)
+            self.event_log.add("active_refresh_uncertain")
         finally:
-            try:
-                if auxiliary is not None:
-                    try:
-                        await asyncio.wait_for(auxiliary.close(), 5)
-                    except (Exception, asyncio.CancelledError) as exc:
-                        # Never overlap another wake with a socket whose close
-                        # is uncertain. Act only on the auxiliary transport.
-                        self._active_denied = True
-                        transport = getattr(auxiliary, "transport", None)
-                        if transport is not None:
-                            transport.abort()
-                        self.event_log.add("active_refresh_uncertain")
-                        if isinstance(exc, asyncio.CancelledError):
-                            raise
-                    else:
-                        self.event_log.add("active_refresh_closed")
-            finally:
-                self._active_refresh_device = None
-                self._active_refresh_task = None
+            window.acknowledged = False
+            if auxiliary is not None:
+                try:
+                    await asyncio.wait_for(auxiliary.close(), 5)
+                except (Exception, asyncio.CancelledError) as exc:
+                    # An uncertain close fences all further auxiliary sockets.
+                    self._active_denied = True
+                    transport = getattr(auxiliary, "transport", None)
+                    if transport is not None:
+                        transport.abort()
+                    self.event_log.add("active_refresh_uncertain")
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                else:
+                    self.event_log.add("active_refresh_closed")
+            window.auxiliary = None
+        return outcome
 
     def _reject_active_refresh(self, result, failed, *, cache_device=None):
         """Do not escalate a cache or active subscription refusal."""
@@ -597,6 +738,7 @@ class RakCarClient:
 
     command_session_independent = True
     tecel_autostart_phase_supported = True
+    vehicle_refresh_resets_idle = True
 
     def command_availability_reason(self, device_id, command, *, manual=False, retained_start=False):
         if not self.allow_commands:
@@ -1013,10 +1155,6 @@ class RakCarClient:
             self._cancel_post(device_id, plan)
             return
         if self._post_live(device_id, plan):
-            if plan.count == 1:
-                self._queue_active_refresh(device_id, plan.socket,
-                    lambda: self._post_live(device_id, plan) and plan.accepted,
-                    lambda: self.allow_commands and not self.access_denied)
             self._arm_post(device_id, plan)
 
     def _observe_post(self, device_id, patch, exchange, now, received):
@@ -1137,7 +1275,14 @@ class RakCarClient:
             async with asyncio.timeout(timeout):
                 await self.websocket.send(json.dumps(request) + "\x1e")
                 self.event_log.add("command_sent", command=command)
+                # A physically sent command can affect the car even if its
+                # ACK is delayed or lost. Register exactly here, once, and
+                # never restart this window at ACK or cache/telemetry arrival.
+                self._queue_active_refresh(device_id, plan.socket,
+                    lambda: self.allow_commands and not self.access_denied, invocation=invocation_id)
                 result = await future
+                # A very fast completion may have arrived during send().
+                self._settle_command_wake(invocation_id, result.get("wake_refused") is True)
                 completed = result.get("success") is True
                 acknowledged = result.get("acknowledged") is True
                 rejected = result.get("rejected") is True
@@ -1626,9 +1771,24 @@ class RakCarClient:
         result, error = data.get("result"), data.get("error")
         failed = rpc_failed(result, error)
         future = self.pending_invocations.get(invocation_id)
-        if future is not None and not future.done():
-            self.schema_evidence.inventory.observe("command_result", result)
-            future.set_result(completion_outcome(result, error))
+        waiting_command = future is not None and not future.done()
+        receipt = self._command_wake_receipts.get(invocation_id)
+        live_receipt = (receipt is not None and receipt[1].primary is self.websocket
+                        and time.monotonic() < receipt[2])
+        if receipt is not None and not live_receipt:
+            self._command_wake_receipts.pop(invocation_id, None)
+        if waiting_command or live_receipt:
+            wake_refused = explicit_rpc_refusal(result)
+            if refusal_status(result) == "429":
+                # Honor an actual provider throttle even if the command's
+                # own ACK wait has expired. Never infer one from a timeout.
+                self._reject_active_refresh(result, True)
+            self._settle_command_wake(invocation_id, wake_refused)
+            if waiting_command:
+                self.schema_evidence.inventory.observe("command_result", result)
+                outcome = completion_outcome(result, error)
+                outcome["wake_refused"] = wake_refused
+                future.set_result(outcome)
         if invocation_id == self._manual_watch_invocation:
             self._manual_watch_invocation = None
             self._manual_cache_failed = self._reject_active_refresh(result, failed, cache_device=self._manual_cache_device)
@@ -1794,11 +1954,14 @@ class RakCarClient:
         # Revoke admission before the first await: auxiliary close can take
         # several seconds while the primary is already being torn down.
         self.watch_confirmed = self._session_discovered = False
-        active, self._active_refresh_task = self._active_refresh_task, None
-        if active is not None:
-            active.cancel()
-            await asyncio.gather(active, return_exceptions=True)
-        self._active_refresh_device = None
+        active = [window.task for window in self._active_refreshes.values()
+                  if window.task is not None]
+        for task in active:
+            task.cancel()
+        if active:
+            await asyncio.gather(*active, return_exceptions=True)
+        self._active_refreshes.clear()
+        self._command_wake_receipts.clear()
         manual, self._manual_watch_task = self._manual_watch_task, None
         if manual is not None:
             manual.cancel()

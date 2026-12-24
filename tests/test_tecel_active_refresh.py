@@ -26,6 +26,9 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         async def connect(*args, **kwargs):
             self.open_calls.append("connect")
             self.connects += 1
+            if self.aux.closed:
+                self.aux = FakeSocket()
+                self.aux.send = send
             return self.aux
         async def send(value):
             frame = json.loads(value.rstrip("\x1e"))
@@ -33,7 +36,7 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
             if "protocol" in frame:
                 if self.handshake is not None:
                     self.aux.messages.put_nowait(json.dumps(self.handshake)+"\x1e")
-            elif self.watch_reply is not None:
+            elif frame.get("target") == "WatchDevice" and self.watch_reply is not None:
                 self.aux.messages.put_nowait(json.dumps({"type":3, "invocationId":frame["invocationId"],
                                                         "result": self.watch_reply})+"\x1e")
         self.c.http.request = negotiate
@@ -45,9 +48,9 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
         self.event(1, guard="SafeGuardOn", accum_voltage=12.1, last_device_exchange_time=self.old)
         self.event(2, guard="SafeGuardOn", last_device_exchange_time=self.old)
-        self.settings = patch.multiple(client_module, ACTIVE_REFRESH_GRACE=.01,
-                                       ACTIVE_REFRESH_SECONDS=.06, ACTIVE_ACK_TIMEOUT=.035,
-                                       create=True)
+        self.settings = patch.multiple(client_module, ACTIVE_REFRESH_SECONDS=.06,
+                                       ACTIVE_ACK_TIMEOUT=.035, ACTIVE_REFRESH_CHECK=.005,
+                                       ACTIVE_RETRY_DELAY=.01)
         self.settings.start()
 
     async def asyncTearDown(self):
@@ -78,7 +81,8 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
                          [[{"device_ids": [1], "keep_offline": False}]])
         self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")  # ACK is not data
         self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "reused")
-        self.assertEqual(await self.c.async_request_vehicle_refresh(2, lambda: True), "deferred")
+        # Separate simultaneous cars are covered using distinct sockets in
+        # test_tecel_active_window rather than reusing this one-socket fixture.
         stamp = datetime.now(timezone.utc).isoformat()
         self.event(1, guard="SafeGuardOff", last_device_exchange_time=stamp)
         await asyncio.sleep(.08)
@@ -100,12 +104,13 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.active_frames()), 1)
         self.assertEqual(self.c.device_states[1]["accum_voltage"], 12.1)
 
-    async def test_manual_refresh_does_not_activate_when_fresh_packet_or_revoked(self):
+    async def test_manual_refresh_stays_active_with_fresh_packet(self):
         self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
         await self.c._manual_watch_task
         self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
         await asyncio.sleep(.025)
-        self.assertFalse(self.active_frames())
+        self.assertEqual(len(self.active_frames()), 1)
+        self.assertFalse(self.aux.closed)
 
     async def test_accepted_command_without_new_state_activates_without_repeating_actuator(self):
         command = asyncio.create_task(self.c.send_command(1, "GuardOff"))
@@ -125,16 +130,28 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
     async def test_revocation_before_fallback_prevents_active_watch(self):
         allowed = True
         self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: allowed), "accepted")
-        await self.c._manual_watch_task
+        # Revoke the grant before either queued operation executes.
         allowed = False
+        await self.c._manual_watch_task
         await asyncio.sleep(.025)
         self.assertFalse(self.active_frames())
 
     async def test_rate_limit_on_cache_never_escalates(self):
+        # The independent active negotiation may already be in progress when
+        # the primary cache refusal arrives. It must not send a Watch after it.
+        entered, release = asyncio.Event(), asyncio.Event()
+        negotiate = self.c.http.request
+        async def hold(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await negotiate(*args, **kwargs)
+        self.c.http.request = hold
         self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
         await self.c._manual_watch_task
+        await entered.wait()
         await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"],
                                      "result": {"statusCode": 429}})
+        release.set()
         await asyncio.sleep(.025)
         self.assertFalse(self.active_frames())
         self.assertFalse(self.s.closed)
@@ -148,7 +165,7 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.c._active_denied)
         self.assertFalse(self.s.closed)
 
-    async def test_command_push_after_read_before_active_cancels_fallback(self):
+    async def test_command_push_cancels_cache_plan_not_active_connection(self):
         task = asyncio.create_task(self.c.send_command(1, "GuardOff"))
         await asyncio.sleep(0)
         await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"],"result":True})
@@ -159,7 +176,8 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         await self.c._read_post(1, plan)
         self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
         await asyncio.sleep(.025)
-        self.assertFalse(self.active_frames())
+        self.assertEqual(len(self.active_frames()), 1)
+        self.assertFalse(self.aux.closed)
         self.assertNotIn(1, self.c._post)
 
     async def test_catalog_removal_during_wake_is_not_revived_by_auxiliary(self):
@@ -193,7 +211,7 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.025)
         self.assertEqual(len(self.active_frames()), 1)
 
-    async def test_genuine_new_exchange_with_unchanged_values_avoids_active_watch(self):
+    async def test_genuine_new_exchange_keeps_field_provenance_without_ending_watch(self):
         self.event(1, inside_temp=12, geo_ext={"gnss_sat_used":4, "gnss_height":10},
                    last_device_exchange_time=(datetime.now(timezone.utc)-timedelta(seconds=5)).isoformat())
         before = self.c.field_observed_at[1].copy()
@@ -203,7 +221,8 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.event(1, guard="SafeGuardOn", accum_voltage=12.1, geo_ext={"gnss_sat_used":4},
                    last_device_exchange_time=stamp)
         await asyncio.sleep(.025)
-        self.assertFalse(self.active_frames())
+        self.assertEqual(len(self.active_frames()), 1)
+        self.assertFalse(self.aux.closed)
         self.assertEqual(self.c.device_states[1]["last_device_exchange_time"], stamp)
         self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")
         self.assertEqual(self.c.device_states[1]["accum_voltage"], 12.1)
@@ -218,11 +237,10 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.field_observed_at[1], receipts)
 
     async def test_late_command_preserves_active_socket_for_both_reads(self):
-        # Field report: manual wake already active, command accepted just
-        # before its original expiry. Advance only the client clock for +5/+15.
         from types import SimpleNamespace
         now = 100.0
-        with patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: now)):
+        with patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: now)), \
+                patch.object(client_module, "ACTIVE_REFRESH_SECONDS", 30):
             await self.manual()
             now = 119.0
             task = asyncio.create_task(self.c.send_command(1, "GuardOff"))
@@ -231,46 +249,50 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
                                          "result": {}})
             self.assertTrue(await task)
             plan = self.c._post[1]
-            now = 120.0
-            await asyncio.sleep(.075)
-            self.assertFalse(self.s.closed, "accepted command lost its observation window")
-            self.assertTrue(self.c.watch_confirmed)
-            self.assertTrue(self.aux.closed, "wake lifetime independent of late command")
             for now in (124.0, 134.0):
+                await asyncio.sleep(.025)
+                self.assertFalse(self.s.closed)
+                self.assertFalse(self.aux.closed)
                 plan.handle.cancel()
                 await self.c._read_post(1, plan)
                 await self.c._handle_record({"type": 3, "invocationId": self.s.sent[-1]["invocationId"]})
             self.assertEqual([f["target"] for f in self.s.sent],
                              ["RequestCachedState", "GuardOff", "RequestCachedState", "RequestCachedState"])
-            # ACKs do not confirm the car. A stamped target state does.
-            self.assertIn(1, self.c._post)
             self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
             self.assertNotIn(1, self.c._post)
-            now = 135.0
-            await asyncio.sleep(.30)
+            now = 148.99
+            await asyncio.sleep(.025)
+            self.assertFalse(self.aux.closed)
+            now = 149.0
+            await asyncio.sleep(.025)
             self.assertFalse(self.s.closed)
             self.assertTrue(self.aux.closed)
             self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOff")
+            self.assertEqual(self.connects, 1)
 
     async def test_late_command_without_state_releases_at_its_deadline(self):
         from types import SimpleNamespace
         now = 100.0
-        with patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: now)):
+        with patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: now)), \
+                patch.object(client_module, "ACTIVE_REFRESH_SECONDS", 30):
             await self.manual()
             now = 119.0
             task = asyncio.create_task(self.c.send_command(1, "GuardOff"))
             await asyncio.sleep(0)
-            await self.c._handle_record({"type": 3, "invocationId": self.s.sent[-1]["invocationId"], "result": {}})
+            await self.c._handle_record({"type": 3, "invocationId": self.s.sent[-1]["invocationId"],
+                                         "result": {}})
             self.assertTrue(await task)
-            now = 138.9
-            await asyncio.sleep(.075)
+            now = 148.9
+            await asyncio.sleep(.025)
             self.assertFalse(self.s.closed)
-            now = 139.0
-            await asyncio.sleep(.30)
+            self.assertFalse(self.aux.closed)
+            now = 149.0
+            await asyncio.sleep(.025)
             self.assertFalse(self.s.closed)
             self.assertTrue(self.aux.closed)
             self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")
             self.assertEqual([f["target"] for f in self.s.sent].count("GuardOff"), 1)
+            self.assertEqual(self.connects, 1)
 
     async def test_unauthorized_upgrade_never_reauthenticates_or_changes_primary(self):
         async def denied(*args, **kwargs):
@@ -305,7 +327,7 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.active_frames())
         await self.c._disconnect()
         self.assertTrue(self.s.closed and self.aux.closed)
-        self.assertIsNone(self.c._active_refresh_task)
+        self.assertFalse(self.c._active_refreshes)
 
     async def test_secondary_alternate_refusals_do_not_become_ack(self):
         for result in ({"accepted":False}, {"status":"denied"}, {"success":False}):
@@ -315,8 +337,9 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
                 self.c._manual_watch_invocation = None
                 self.watch_reply = result
                 self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+                active = self.c._active_refreshes[1].task
                 await self.c._manual_watch_task
-                await self.c._active_refresh_task
+                await active
                 self.assertTrue(self.c.watch_confirmed)
                 self.assertFalse(self.s.closed)
                 self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")
@@ -358,8 +381,8 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOff")
 
     async def test_late_command_does_not_cancel_an_already_active_manual_wake_early(self):
-        # The command does not alter the auxiliary's original budget.
-        # It also must not close it while waiting for the first target frame.
+        # The accepted action resets the same auxiliary's idle deadline.
+        # Target telemetry never interrupts that explicit window.
         with patch.object(client_module, "ACTIVE_REFRESH_SECONDS", 1.0):
             await self.manual()
             command = asyncio.create_task(self.c.send_command(1, "GuardOff"))
@@ -371,4 +394,6 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.s.closed)
             self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
             await asyncio.sleep(.32)
+            self.assertFalse(self.aux.closed)
+            await asyncio.sleep(.45)
             self.assertTrue(self.aux.closed)

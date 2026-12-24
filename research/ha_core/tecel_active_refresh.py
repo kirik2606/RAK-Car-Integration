@@ -116,7 +116,7 @@ async def run(late_command=False):
                               "V", SensorDeviceClass.VOLTAGE, None, "accum_voltage",
                               SensorStateClass.MEASUREMENT)
         button = RakCarRefreshButton(coord, 1, "Fixture", "Test")
-        with patch.multiple(transport, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=20 if late_command else .06):
+        with patch.multiple(transport, ACTIVE_REFRESH_SECONDS=20 if late_command else 1.0, ACTIVE_REFRESH_CHECK=.01):
             worker = asyncio.create_task(c.run())
             try:
                 await until(lambda: c.watch_confirmed and 1 in coord.devices)
@@ -136,9 +136,10 @@ async def run(late_command=False):
                     await control.async_press()
                     assert coord.devices[1]["guard"] == "SafeGuardOn"
                     await asyncio.sleep(3)  # past original active expiry, before +5 cache
-                    assert len(sockets) == 2 and not sockets[0].closed and sockets[1].closed and c.watch_confirmed
+                    assert len(sockets) == 2 and not sockets[0].closed and not sockets[1].closed and c.watch_confirmed
                 await until(lambda: coord.devices.get(1, {}).get("guard") == "SafeGuardOff", timeout=22 if late_command else 4)
-                await until(lambda: sockets[1].closed)
+                assert not sockets[1].closed, "a genuine target update must not end the active window"
+                await until(lambda: sockets[1].closed, timeout=8 if late_command else 4)
                 assert order == [("watch", 1, True), ("watch", 2, False), ("closed", 2)], order
                 assert not sockets[0].closed and c.watch_confirmed
                 assert coord.devices[1]["guard"] == "SafeGuardOff", coord.devices[1]
