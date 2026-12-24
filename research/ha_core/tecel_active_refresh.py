@@ -18,7 +18,8 @@ from custom_components.rak_car.sensor import RakCarSensor
 
 async def run(late_command=False):
     old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
-    catalog = [{"device_id": 1}, {"device_id": 2}]
+    catalog = [{"device_id": n, "permissions": {"Control": True},
+                "possible_commands": ["GuardOn", "GuardOff"]} for n in (1, 2)]
     sockets = []
     order = []
 
@@ -123,6 +124,7 @@ async def run(late_command=False):
                     await asyncio.sleep(18)
                     control = RakCarButton(coord, 1, "Fixture", "Test", "guard_off",
                                            "Disarm", "GuardOff", "mdi:lock-open")
+                    assert control.available, c.command_availability_reason(1, "GuardOff")
                     await control.async_press()
                     assert coord.devices[1]["guard"] == "SafeGuardOn"
                     await asyncio.sleep(3)  # past original active expiry, before +5 cache
