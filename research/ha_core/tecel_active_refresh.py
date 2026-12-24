@@ -11,12 +11,12 @@ from unittest.mock import patch
 from homeassistant.core import HomeAssistant
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from custom_components.rak_car import client as transport
-from custom_components.rak_car.button import RakCarRefreshButton
+from custom_components.rak_car.button import RakCarRefreshButton, RakCarButton
 from custom_components.rak_car.coordinator import RakCarDataUpdateCoordinator
 from custom_components.rak_car.sensor import RakCarSensor
 
 
-async def run():
+async def run(late_command=False):
     old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
     catalog = [{"device_id": 1}, {"device_id": 2}]
     sockets = []
@@ -53,12 +53,22 @@ async def run():
                         self.event(n, last_device_exchange_time=old, guard="SafeGuardOn", accum_voltage=12.1)
                 else:
                     assert frame["arguments"] == [{"device_ids": [1], "keep_offline": False}]
-                    self.event(1, last_device_exchange_time=datetime.now(timezone.utc).isoformat(),
-                               guard="SafeGuardOff")
+                    if not late_command:
+                        self.event(1, last_device_exchange_time=datetime.now(timezone.utc).isoformat(),
+                                   guard="SafeGuardOff")
                 self.ack(frame)
             elif target == "RequestCachedState":
-                self.event(1, last_device_exchange_time=old, guard="SafeGuardOn", accum_voltage=12.1)
+                post = [f for f in self.sent if f["target"] == "GuardOff"]
+                reads = [f for f in self.sent if f["target"] == "RequestCachedState"]
+                if late_command and post and len(reads) == 3:
+                    self.event(1, last_device_exchange_time=datetime.now(timezone.utc).isoformat(),
+                               guard="SafeGuardOff")
+                else:
+                    self.event(1, last_device_exchange_time=old, guard="SafeGuardOn", accum_voltage=12.1)
                 self.ack(frame)
+            elif target == "GuardOff" and late_command:
+                assert frame["arguments"] == [{"device_id": 1}]
+                self.ack(frame, {})
             else:
                 raise AssertionError(f"Unexpected actuator or provider call: {target}")
         async def recv(self):
@@ -71,14 +81,15 @@ async def run():
             self.closed = True
             order.append(("closed", sockets.index(self) + 1))
 
-    async def until(predicate):
-        async with asyncio.timeout(4):
+    async def until(predicate, timeout=4):
+        async with asyncio.timeout(timeout):
             while not predicate():
                 await asyncio.sleep(.01)
 
     with tempfile.TemporaryDirectory() as tmp:
         hass = HomeAssistant(tmp)
-        c = transport.RakCarClient("synthetic@example.invalid", "synthetic", lambda *_: None)
+        c = transport.RakCarClient("synthetic@example.invalid", "synthetic", lambda *_: None,
+                                   allow_commands=late_command)
         coord = RakCarDataUpdateCoordinator(hass, c)
         c._state_callback = coord.handle_device_update
         c._catalog_callback = coord.handle_catalog
@@ -96,7 +107,7 @@ async def run():
                               "V", SensorDeviceClass.VOLTAGE, None, "accum_voltage",
                               SensorStateClass.MEASUREMENT)
         button = RakCarRefreshButton(coord, 1, "Fixture", "Test")
-        with patch.multiple(transport, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=.06,
+        with patch.multiple(transport, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=20 if late_command else .06,
                             ACTIVE_REFRESH_DRAIN=.03):
             worker = asyncio.create_task(c.run())
             try:
@@ -107,7 +118,16 @@ async def run():
                 # not a freshly admitted GetDevices subscription.
                 c._initial_watch_not_before = 0
                 await button.async_press()
-                await until(lambda: coord.devices.get(1, {}).get("guard") == "SafeGuardOff")
+                if late_command:
+                    await until(lambda: ("watch", 1, False) in order)
+                    await asyncio.sleep(18)
+                    control = RakCarButton(coord, 1, "Fixture", "Test", "guard_off",
+                                           "Disarm", "GuardOff", "mdi:lock-open")
+                    await control.async_press()
+                    assert coord.devices[1]["guard"] == "SafeGuardOn"
+                    await asyncio.sleep(3)  # past original active expiry, before +5 cache
+                    assert len(sockets) == 1 and not sockets[0].closed and c.watch_confirmed
+                await until(lambda: coord.devices.get(1, {}).get("guard") == "SafeGuardOff", timeout=22 if late_command else 4)
                 await until(lambda: len(sockets) == 2 and c.watch_confirmed)
                 assert order[:4] == [("watch", 1, True), ("watch", 1, False), ("closed", 1), ("watch", 2, True)], order
                 assert coord.devices[1]["guard"] == "SafeGuardOff", coord.devices[1]
@@ -116,8 +136,13 @@ async def run():
                 assert sensor.extra_state_attributes["field_observed_at"] == original["field_observed_at"]
                 assert sensor.extra_state_attributes["source_packet_at"] == original["source_packet_at"]
                 assert button.available
-                assert [f["target"] for f in sockets[0].sent] == ["GetDevices", "WatchDevice", "RequestCachedState", "WatchDevice"]
-                print("PASS: native HA button -> old cache -> selected active subscription -> real supervisor closes -> economy -> retained observations")
+                expected = ["GetDevices", "WatchDevice", "RequestCachedState", "WatchDevice"]
+                if late_command:
+                    expected += ["GuardOff", "RequestCachedState", "RequestCachedState"]
+                    assert any(e["event"] == "active_refresh_waiting_command" for e in c.event_log.report())
+                assert [f["target"] for f in sockets[0].sent] == expected
+                print("PASS: late native command -> both reads -> target state -> single socket rotates" if late_command else
+                      "PASS: native HA button -> old cache -> selected active subscription -> real supervisor closes -> economy -> retained observations")
             finally:
                 c.stop()
                 worker.cancel()
@@ -127,3 +152,4 @@ async def run():
 
 if __name__ == "__main__":
     asyncio.run(run())
+    asyncio.run(run(late_command=True))

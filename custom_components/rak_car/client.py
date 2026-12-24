@@ -483,11 +483,28 @@ class RakCarClient:
                     "target": "WatchDevice", "arguments": [
                         {"device_ids": [device_id], "keep_offline": False}]}) + "\x1e")
             await asyncio.sleep(max(0, started + ACTIVE_REFRESH_SECONDS - time.monotonic()))
-            # Do not deliberately interrupt a pending actuator RPC. The drain
-            # is strictly bounded; commands are never replayed on the next socket.
-            limit = time.monotonic() + ACTIVE_REFRESH_DRAIN
-            while self._busy_devices and time.monotonic() < limit and self.websocket is socket:
-                await asyncio.sleep(min(.25, max(0, limit - time.monotonic())))
+            # The RPC's ACK frees _busy_devices, but the post-command read
+            # window is still using this exact socket. Keep it until the last
+            # outstanding command is proved, rejected or reaches its original
+            # 20s deadline (including commands issued near the end of a manual
+            # active watch). A fresh user command alone can extend the window;
+            # cache reads, push packets and ACKs cannot reset any deadline.
+            drain_limit = time.monotonic() + ACTIVE_REFRESH_DRAIN
+            waiting_logged = False
+            while self.running and self.websocket is socket:
+                now = time.monotonic()
+                deadlines = [plan.started + 20 for owner, plan in self._post.items()
+                             if plan.socket is socket and self._post_live(owner, plan)
+                             and (plan.accepted or owner in self._busy_devices)]
+                deadline = max(deadlines, default=now)
+                if self._busy_devices:
+                    deadline = max(deadline, drain_limit)
+                if deadline <= now:
+                    break
+                if not waiting_logged:
+                    self.event_log.add("active_refresh_waiting_command")
+                    waiting_logged = True
+                await asyncio.sleep(min(.25, deadline - now))
         except asyncio.CancelledError:
             raise
         except (TimeoutError, OSError, CloudError, ConnectionClosed):

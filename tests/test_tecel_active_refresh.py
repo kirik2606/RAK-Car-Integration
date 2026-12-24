@@ -191,3 +191,56 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.event(1, guard="SafeGuardOn", accum_voltage=12.1, geo_ext={"gnss_sat_used":4},
                    last_device_exchange_time=stamp)
         self.assertEqual(self.c.field_observed_at[1], receipts)
+
+    async def test_late_command_preserves_active_socket_for_both_reads(self):
+        # Field report: manual wake already active, command accepted just
+        # before its original expiry. Advance only the client clock for +5/+15.
+        from types import SimpleNamespace
+        now = 100.0
+        with patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: now)):
+            await self.manual()
+            now = 119.0
+            task = asyncio.create_task(self.c.send_command(1, "GuardOff"))
+            await asyncio.sleep(0)
+            await self.c._handle_record({"type": 3, "invocationId": self.s.sent[-1]["invocationId"],
+                                         "result": {}})
+            self.assertTrue(await task)
+            plan = self.c._post[1]
+            now = 120.0
+            await asyncio.sleep(.075)
+            self.assertFalse(self.c._planned_rotation.is_set(), "accepted command lost its observation window")
+            self.assertTrue(self.c.watch_confirmed)
+            self.assertIn("active_refresh_waiting_command", [e["event"] for e in self.c.event_log.report()])
+            for now in (124.0, 134.0):
+                plan.handle.cancel()
+                await self.c._read_post(1, plan)
+                await self.c._handle_record({"type": 3, "invocationId": self.s.sent[-1]["invocationId"]})
+            self.assertEqual([f["target"] for f in self.s.sent],
+                             ["RequestCachedState", "WatchDevice", "GuardOff", "RequestCachedState", "RequestCachedState"])
+            # ACKs do not confirm the car. A stamped target state does.
+            self.assertIn(1, self.c._post)
+            self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+            self.assertNotIn(1, self.c._post)
+            now = 135.0
+            await asyncio.sleep(.30)
+            self.assertTrue(self.c._planned_rotation.is_set())
+            self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOff")
+
+    async def test_late_command_without_state_releases_at_its_deadline(self):
+        from types import SimpleNamespace
+        now = 100.0
+        with patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: now)):
+            await self.manual()
+            now = 119.0
+            task = asyncio.create_task(self.c.send_command(1, "GuardOff"))
+            await asyncio.sleep(0)
+            await self.c._handle_record({"type": 3, "invocationId": self.s.sent[-1]["invocationId"], "result": {}})
+            self.assertTrue(await task)
+            now = 138.9
+            await asyncio.sleep(.075)
+            self.assertFalse(self.c._planned_rotation.is_set())
+            now = 139.0
+            await asyncio.sleep(.30)
+            self.assertTrue(self.c._planned_rotation.is_set())
+            self.assertEqual(self.c.device_states[1]["guard"], "SafeGuardOn")
+            self.assertEqual([f["target"] for f in self.s.sent].count("GuardOff"), 1)
