@@ -37,11 +37,14 @@ class StarlineGuardClock(IsolatedAsyncioTestCase):
         await read(125, 1700000005, True, 110, "SafeGuardOn", True, 125)
         await read(130, 1700000005, True, 128, "SafeGuardOn", False, 125)
         await read(131, 1700000004, False, 128, "SafeGuardOff", False, 125)
-        # Second-level clock can hold distinct source values for display,
-        # but a sample at/before command dispatch cannot confirm the command.
-        await read(133, 1700000005, False, 128, "SafeGuardOff", False, 133)
+        # The provider has not distinguished this contradictory sample from
+        # the already accepted one. Do not reverse guard or renew proof by
+        # arrival order. The next strictly newer guard sample is accepted.
+        await read(133, 1700000005, False, 128, "SafeGuardOff", False, 125)
+        self.assertEqual(client.device_states[key]["guard"], "SafeGuardOn")
+        self.assertEqual(client.device_states[key]["central_lock"], "Close")
+        await read(136, 1700000009, False, 128, "SafeGuardOff", True, 136)
         self.assertEqual(client.device_states[key]["guard"], "SafeGuardOff")
-        self.assertEqual(client.device_states[key]["central_lock"], "Open")
         self.assertEqual(client._star_activity["12"]["ts_activity"], 1700000000,
                          "a guard-only read must not refresh permissions or other fields")
         self.assertEqual(client.command_attempts, 0)

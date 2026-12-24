@@ -10,6 +10,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 import logging
+from math import isfinite
 import re
 from random import uniform
 from time import monotonic, time
@@ -83,6 +84,7 @@ class ExternalClient:
         self.last_seen = {}
         self.pending = set()
         self._running = False
+        self._read_recoverable = False
         self._ready = False
         self._io_lock = asyncio.Lock()
         self._guard_refresh_event = asyncio.Event()
@@ -93,6 +95,8 @@ class ExternalClient:
         self._provider_polling = False
         self._manual_telemetry_task = None
         self._manual_telemetry_authorize = None
+        self._manual_read_scopes = []
+        self._read_retry_until = 0.0
         self.stage = "authentication"
         self.websocket = None  # legacy reconnect service never touches another provider
         self.command_attempts = 0
@@ -139,24 +143,37 @@ class ExternalClient:
     def vehicle_refresh_supported(self, device_id):
         # A recently discovered but sleeping vehicle is still readable from
         # its own account. No physical online/state predicate or wake command.
-        return self._running and self._ready and device_id in self.records
+        return self._running and (self._ready or self._read_recoverable) and device_id in self.records
 
     async def async_request_vehicle_refresh(self, device_id, authorize):
         if not self.vehicle_refresh_supported(device_id) or not callable(authorize) or authorize() is not True:
             return "unavailable"
-        if self._provider_polling or self._manual_telemetry_task is not None:
+        if self._provider_polling:
+            return "reused"  # independent scheduled, authenticated account batch
+        if self._manual_telemetry_task is not None:
+            # One account read may serve more than one *valid* scoped
+            # requester. Never rely solely on the first requester's grant.
+            if len(self._manual_read_scopes) >= 16:
+                return "deferred"
+            self._manual_read_scopes.append((device_id, authorize))
             return "reused"
         if self._io_lock.locked() or monotonic() < max(self._provider_not_before, self._telemetry_not_before):
             return "deferred"
+        self._manual_read_scopes = [(device_id, authorize)]
         self._manual_telemetry_task = asyncio.create_task(self._run_manual_telemetry(device_id, authorize))
         return "accepted"
 
     async def _run_manual_telemetry(self, device_id, authorize):
         try:
             async with self._io_lock:
-                if (not self.vehicle_refresh_supported(device_id)
-                        or monotonic() < max(self._provider_not_before, self._telemetry_not_before)
-                        or authorize() is not True):
+                def scope_valid():
+                    for key, check in self._manual_read_scopes:
+                        if self.vehicle_refresh_supported(key) and check() is True:
+                            return True
+                    return False
+
+                if (not scope_valid()
+                        or monotonic() < max(self._provider_not_before, self._telemetry_not_before)):
                     return
                 before = {key: dict(fields) for key, fields in self.field_measured_at.items()}
                 # Refresh builds a candidate and updates provider-local source
@@ -170,9 +187,7 @@ class ExternalClient:
                                "fresh_paths")
                 prior_cache = {name: deepcopy(getattr(self, name)) for name in cache_names
                                if self.provider in {"starline", "zont"} and hasattr(self, name)}
-                self._manual_telemetry_authorize = lambda: (
-                    self.vehicle_refresh_supported(device_id) and authorize() is True
-                )
+                self._manual_telemetry_authorize = scope_valid
                 published = False
                 try:
                     async with asyncio.timeout(90):
@@ -204,13 +219,22 @@ class ExternalClient:
         except AccessDenied:
             self._running = False
             self._lost()
+        except aiohttp.ClientResponseError as exc:
+            if exc.status in (401, 403):
+                self._running = False
+                self._lost()
+                if exc.status == 401:
+                    self.auth_failed_callback()
+            elif exc.status == 429 or (exc.status == 503 and (exc.headers or {}).get("Retry-After")):
+                self._respect_read_cooldown(max(self.interval, retry_delay((exc.headers or {}).get("Retry-After"))))
         except CloudError as exc:
             if exc.retry_after:
-                self._respect_provider_cooldown(exc.retry_after)
+                self._respect_read_cooldown(exc.retry_after)
         except Exception as exc:
             _LOGGER.debug("Manual cloud read unavailable (%s)", type(exc).__name__)
         finally:
             self._manual_telemetry_task = None
+            self._manual_read_scopes.clear()
 
     def _require_manual_telemetry_scope(self):
         # Never inhibit scheduled or other legitimately independent I/O.
@@ -270,6 +294,7 @@ class ExternalClient:
 
     def publish(self, records, *, fresh=None):
         old = set(self.records)
+        self._read_recoverable = False
         self._ready = True
         for key in old - set(records):
             self.records.pop(key, None)
@@ -485,6 +510,13 @@ class ExternalClient:
         # The default send has no awaited preflight before the device request.
         return await self._send(source, "AutolaunchExtend")
 
+    def _respect_read_cooldown(self, seconds):
+        # The same account telemetry endpoint is used for manual and post-
+        # command reads. A declined read is not an actuator authorization.
+        self._read_retry_until = max(self._read_retry_until, monotonic() + seconds)
+        self._guard_refresh_not_before = max(self._guard_refresh_not_before, self._read_retry_until)
+        self._telemetry_not_before = max(self._telemetry_not_before, self._read_retry_until)
+
     def _respect_provider_cooldown(self, seconds):
         self._provider_not_before = max(self._provider_not_before, monotonic() + seconds)
         self._guard_refresh_not_before = max(self._guard_refresh_not_before, self._provider_not_before)
@@ -494,6 +526,7 @@ class ExternalClient:
         self._guard_refresh_pending.clear()
         self._guard_refresh_event.set()
         self._ready = False
+        self._read_recoverable = False
         self.records.clear()
         self.device_states.clear()
         self.field_observed_at.clear()
@@ -508,7 +541,7 @@ class ExternalClient:
             ("remote_start" if self.provider == "starline" else "engine_running", command == "AutolaunchOn")
             if command in ("AutolaunchOn", "AutolaunchOff") else (None, None))
         self._guard_refresh_pending[self.device_key(source_id)] = {
-            "field": field, "expected": expected, "sent": now, "deadline": max(now, monotonic()) + self.guard_refresh_window,
+            "field": field, "expected": expected, "sent": now, "deadline": now + self.guard_refresh_window,
             "next": now + self.guard_refresh_delay, "attempts": 0,
         }
         self._guard_refresh_event.set()
@@ -592,12 +625,12 @@ class ExternalClient:
                     return
                 if exc.status == 429:
                     self._guard_refresh_pending.clear()
-                    self._guard_refresh_not_before = monotonic() + max(
-                        self.interval, retry_delay((exc.headers or {}).get("Retry-After")))
+                    self._respect_read_cooldown(max(
+                        self.interval, retry_delay((exc.headers or {}).get("Retry-After"))))
             except CloudError as exc:
                 if exc.retry_after:
                     self._guard_refresh_pending.clear()
-                    self._guard_refresh_not_before = monotonic() + exc.retry_after
+                    self._respect_read_cooldown(exc.retry_after)
                 continue
             except (TimeoutError, aiohttp.ClientError, OSError):
                 continue
@@ -650,6 +683,7 @@ class ExternalClient:
             self.initial_records = {}
             self.devices_ready.set()
             delay = self.interval
+            failures = 0
             while self._running:
                 next_at = max(self._provider_not_before, self._telemetry_not_before)
                 await asyncio.sleep(max(delay, next_at - monotonic()))
@@ -674,6 +708,7 @@ class ExternalClient:
                             self._telemetry_not_before = monotonic() + self.interval
                     self.publish(records, fresh=getattr(self, "fresh_paths", None))
                     delay = self.interval
+                    failures = 0
                 except (InvalidCredentials, TokenRejected):
                     self.auth_failed_callback()
                     break
@@ -681,10 +716,23 @@ class ExternalClient:
                     _LOGGER.warning("Provider refused access; automatic requests stopped")
                     break
                 except Exception as exc:
-                    self._lost()
+                    transient = isinstance(exc, (TimeoutError, OSError, aiohttp.ClientError)) or (
+                        isinstance(exc, CloudError) and (exc.status in {429, 502, 503, 504}
+                        or str(exc) == "Cloud HTTP transport failed"))
+                    if transient:
+                        # Keep last-known display and its original field ages,
+                        # never publish or authorize a command from this failure.
+                        self._ready = False
+                        self._read_recoverable = True
+                        self.catalog_callback(self.devices)
+                        self._guard_refresh_pending.clear()
+                        self._guard_refresh_event.set()
+                    else:
+                        self._lost()
                     self.reconnect_count += 1
-                    delay = max(self.interval, getattr(exc, "retry_after", 0) or 0,
-                                min(3600, delay * 2)) + uniform(0, 10)
+                    failures += 1
+                    delay = max(getattr(exc, "retry_after", 0) or 0,
+                                min(3600, self.interval * 2 ** min(failures - 1, 5))) + uniform(0, 10)
                     _LOGGER.warning("Provider update unavailable (%s)", type(exc).__name__)
         finally:
             self._running = False
@@ -788,6 +836,14 @@ class StarlineClient(ExternalClient):
         self._star_control_catalog_until[device_id] = now + 3600
         return fallback
 
+    def _manual_telemetry_fresh(self, records, before):
+        result = super()._manual_telemetry_fresh(records, before)
+        for key, record in records.items():
+            packets = self._star_field_packets.get(str(record[3]), {})
+            result[key].update(path for path in getattr(self, "fresh_paths", {}).get(key, ())
+                               if packets.get(path) is not None)
+        return result
+
     def _star_merge(self, raw_id, raw, values):
         """Apply each reported field independently; activity is ordering, not measurement."""
         key = self.device_key(raw_id)
@@ -871,7 +927,9 @@ class StarlineClient(ExternalClient):
                 continue
             exact_valid = packet_stamp is not None and packet_stamp <= receipt
             exact_recent = exact_valid and receipt - packet_stamp <= self.max_observation_age
-            if packet_stamp is not None and last_exact is not None and packet_stamp < last_exact:
+            if packet_stamp is not None and last_exact is not None and packet_stamp <= last_exact:
+                # The exact per-field packet already won. An account clock
+                # change or another field in the same second cannot rewrite it.
                 continue
             if not valid and not exact_recent:
                 if field in self._STATUS_FIELDS or previous is not None or (stamp is not None and stamp > receipt + 30):
@@ -1205,9 +1263,16 @@ class StarlineClient(ExternalClient):
                 for existing in old:
                     clocks.setdefault(existing, old_stamp)
             car = raw.get("car_state")
-            if not isinstance(car, dict):
-                continue
+            car = car if isinstance(car, dict) else {}
             values = starline_status(car)
+            # A cloud row may carry a new account voltage without online
+            # status or car_state. Only accept explicitly supplied numeric data.
+            for wire, name in (("battery", "accum_voltage"), ("ctemp", "inside_temp"),
+                               ("etemp", "engine_temp")):
+                value = raw.get(wire)
+                if type(value) in (float, int) and float("-inf") < value < float("inf"):
+                    if wire != "battery" or value >= 0:
+                        values[name] = value
             arm = starline_boolean(car.get("arm"))
             if arm is not None:
                 values["guard"] = "SafeGuardOn" if arm else "SafeGuardOff"
@@ -1396,16 +1461,18 @@ class ZontClient(ExternalClient):
         mapping = {"guard-state": "guard", "engine-state": "engine_running",
                    "ignition-state": "ignition_switch", "doors": "doors", "hood": "hood",
                    "trunk": "trunk", "siren": "siren", "balance-value": "balance"}
-        clear = {field for wire, field in mapping.items() if wire in io and field not in patch}
+        clear = {field for wire, field in mapping.items() if wire in io and io[wire] is None and field not in patch}
         assignments = (raw.get("temperature_conf") or {}).get("assignments") or []
         temperature = {"cabin":"inside_temp", "engine":"engine_temp", "outside":"outside_temp"}
         for assignment, sample in zip(assignments, io.get("temperature") or []):
-            if assignment in temperature and temperature[assignment] not in patch:
+            if (assignment in temperature and temperature[assignment] not in patch
+                    and (sample is None or isinstance(sample, dict) and "value" in sample
+                         and sample["value"] is None)):
                 clear.add(temperature[assignment])
         gsm = io.get("gsm-state")
         if isinstance(gsm, dict):
             for wire, field in (("operator", "sim_1_vendor"), ("level", "gsm_level")):
-                if wire in gsm and field not in patch:
+                if wire in gsm and gsm[wire] is None and field not in patch:
                     clear.add(field)
         auto = io.get("auto-ignition")
         if "auto-ignition" in io:
@@ -1687,7 +1754,10 @@ class PandoraStateMergeAccountMixin:
             field = attr_field.alias
             if field not in args:
                 continue
-            clock_key = attr_field.metadata.get("timestamp_source_attribute")
+            # SDK leaves is_online unclocked, but the provider supplies
+            # online_utc independently of the physical state timestamp.
+            clock_key = ("online_timestamp_utc" if field == "is_online"
+                         else attr_field.metadata.get("timestamp_source_attribute"))
             if clock_key is None:
                 continue
             raw_clock = args.get(clock_key)
@@ -1712,22 +1782,30 @@ class PandoraStateMergeAccountMixin:
             local, utc = prefix + "_timestamp", prefix + "_timestamp_utc"
             if (args.get(local) is not None or args.get(utc) is not None) and stamps[utc] is None:
                 for attr_field in fields(CurrentState):
-                    if attr_field.metadata.get("timestamp_source_attribute") == utc:
+                    if (attr_field.metadata.get("timestamp_source_attribute") == utc
+                            or (attr_field.alias == "is_online" and prefix == "online")):
                         accepted.pop(attr_field.alias, None)
                         if attr_field.alias not in clocks:
                             next_clocks.pop(attr_field.alias, None)
-        # Do not let an invalid numeric coordinate poison the SDK clock.
-        # A single valid axis is still a genuine independent observation.
-        for axis, bound in (("latitude", 90), ("longitude", 180)):
-            if axis in accepted and accepted[axis] is not None:
+        # Validate before attrs converters can turn malformed values into
+        # None. An explicit provider null withdraws only its own field.
+        bounds = {"latitude": (-90, 90), "longitude": (-180, 180),
+                  "fuel": (0, 100), "voltage": (0, float("inf"))}
+        for field, (minimum, maximum) in bounds.items():
+            value = accepted.get(field)
+            if value is not None:
                 try:
-                    valid_axis = (type(accepted[axis]) is not bool
-                                  and -bound <= float(accepted[axis]) <= bound)
+                    parsed = float(value)
+                    valid = not isinstance(value, bool) and isfinite(parsed) and minimum <= parsed <= maximum
                 except (ValueError, TypeError, OverflowError):
-                    valid_axis = False
-                if not valid_axis:
-                    accepted.pop(axis)
-                    next_clocks.pop(axis, None)
+                    valid = False
+                if not valid:
+                    accepted.pop(field)
+                    next_clocks.pop(field, None)
+        if "is_online" in accepted and accepted["is_online"] is not None and (
+                type(accepted["is_online"]) not in (int, bool) or accepted["is_online"] not in (0, 1)):
+            accepted.pop("is_online")
+            next_clocks.pop("is_online", None)
         if not accepted and old is not None:
             return old, {}
         snapshot, changes = device.update_current_state(**accepted)
@@ -1735,7 +1813,7 @@ class PandoraStateMergeAccountMixin:
         # overwrites the provided last_updated mapping. Restore the accepted
         # per-field evidence, never the global frame timestamp. Preserve
         # absent fields as unknown even when a different attribute is dated.
-        corrected = {path: clocks.get(path, -1) for path in snapshot.last_updated}
+        corrected = {path: clocks.get(path, -1) for path in (snapshot.last_updated.keys() | clocks.keys())}
         corrected.update({path: stamp for path, stamp in next_clocks.items()
                           if path in changes})
         object.__setattr__(snapshot, "_last_updated", corrected)
@@ -1766,8 +1844,11 @@ class PandoraStateMergeAccountMixin:
             args.update(CurrentState.get_http_state_args(
                 pandora_timed_data(data_stats), identifier=device.device_id))
             if "online" in data_stats:
+                # The REST statistics flag is not an SDK local timestamp.
+                args.pop("online_timestamp", None)
                 value = data_stats["online"]
-                args["is_online"] = bool(value) if type(value) in (int, bool) else None
+                if value is None or (type(value) in (int, bool) and value in (0, 1)):
+                    args["is_online"] = None if value is None else bool(value)
         if data_time:
             for raw, field in (("onlined", "online_timestamp"), ("online", "online_timestamp_utc"),
                                ("command", "command_timestamp_utc"), ("setting", "settings_timestamp_utc")):
@@ -1809,6 +1890,7 @@ class PandoraClient(ExternalClient):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._listener_task = None
         self._session_min_timer_at = {}
         self._geo_source_clocks = {}
 
@@ -1818,6 +1900,8 @@ class PandoraClient(ExternalClient):
         super().publish(records, fresh=fresh)
 
     def _lost(self):
+        if not self._running and self._listener_task is not None:
+            self._listener_task.cancel()
         self._session_min_timer_at.clear()
         self._geo_source_clocks.clear()
         account = getattr(self, "account", None)
@@ -2018,6 +2102,7 @@ class PandoraClient(ExternalClient):
                     await self._alive()
             except (InvalidCredentials, TokenRejected, AccessDenied):
                 self._running = False
+                self._lost()
                 return
             except Exception:
                 # The socket owns reconnection. Do not retry Alive in a tight loop.
@@ -2129,14 +2214,27 @@ class PandoraClient(ExternalClient):
                 commands.update(("HeaterOn", "HeaterOff"))
         return self.record(device.device_id, device.name, device.model, state, commands, device)
 
-    async def refresh(self):
-        from pandora_cas.errors import AuthenticationError
+    async def _read_updates(self):
+        from pandora_cas.errors import AuthenticationError, PandoraOnlineException
 
-        self._require_manual_telemetry_scope()
         try:
-            changed, _ = await self.account.async_request_updates(timestamp=-1)
+            return await self.account.async_request_updates(timestamp=-1)
         except AuthenticationError:
             raise InvalidCredentials("Pandora authentication rejected") from None
+        except (aiohttp.ClientResponseError, PandoraOnlineException) as exc:
+            # SDK 0.0.16 wraps HTTP exceptions when the response specifies a
+            # textual status. Trust the actual HTTP status/header, not text.
+            http = exc if isinstance(exc, aiohttp.ClientResponseError) else exc.__cause__
+            if isinstance(http, aiohttp.ClientResponseError) and (
+                    http.status == 429 or (http.status == 503 and (http.headers or {}).get("Retry-After"))):
+                delay = max(self.interval, retry_delay((http.headers or {}).get("Retry-After")))
+                self._respect_read_cooldown(delay)
+                raise CloudError("Cloud temporarily unavailable", delay, status=http.status) from None
+            raise
+
+    async def refresh(self):
+        self._require_manual_telemetry_scope()
+        changed, _ = await self._read_updates()
         self._http_refresh_fields = {self.device_key(device_id): {
             path for path, attr in self._OBSERVATION_FIELDS.items() if attr in attrs
         } for device_id, attrs in changed.items()}
@@ -2176,21 +2274,18 @@ class PandoraClient(ExternalClient):
         self._state_changed(device, state, changes)
 
     async def _read_guard_state(self, targets, before):
-        from pandora_cas.errors import AuthenticationError
-        try:
-            changed, _ = await self.account.async_request_updates(timestamp=-1)
-        except AuthenticationError:
-            raise InvalidCredentials("Pandora authentication rejected") from None
+        changed, _ = await self._read_updates()
         if not self._running or not self._ready:
             return
         for device_id, changes in changed.items():
             key = self.device_key(device_id)
             pending = targets.get(key)
-            if (pending is None or self._guard_refresh_pending.get(key) is not pending
-                    or monotonic() >= pending["deadline"]):
+            if key not in self.records or (pending is not None and (
+                    self._guard_refresh_pending.get(key) is not pending
+                    or monotonic() >= pending["deadline"])):
                 continue
             device = self.account.devices.get(device_id)
-            if device is not None:
+            if device is not None and str(device.device_id) == str(device_id):
                 # The SDK merge protects individual fields. Do not ignore a
                 # valid temperature/voltage update just because this read was
                 # triggered by a command about another field.
@@ -2216,13 +2311,21 @@ class PandoraClient(ExternalClient):
                 try:
                     async with self._io_lock:
                         await self._alive()
-                    await self.account.async_listen_for_updates(
+                    self._listener_task = asyncio.create_task(self.account.async_listen_for_updates(
                         state_callback=self._state_changed, point_callback=self._point_changed,
                         reconnect_on_device_online=True, auto_reauth=False, auto_restart=False,
                         effective_read_timeout=180.0,
-                    )
+                    ))
+                    try:
+                        await self._listener_task
+                    finally:
+                        self._listener_task = None
+                    if not self._running:
+                        break
                     raise CloudError("Pandora stream closed")
                 except asyncio.CancelledError:
+                    if not self._running and not asyncio.current_task().cancelling():
+                        break  # revocation stopped a blocked websocket receive
                     raise
                 except (AuthenticationError, InvalidCredentials, TokenRejected):
                     self.auth_failed_callback()
@@ -2250,8 +2353,9 @@ class PandoraClient(ExternalClient):
                         async with self._io_lock:
                             self._provider_polling = True
                             try:
-                                async with asyncio.timeout(60):
-                                    self.publish(await self.refresh())
+                                if monotonic() >= self._read_retry_until:
+                                    async with asyncio.timeout(60):
+                                        self.publish(await self.refresh())
                             finally:
                                 self._provider_polling = False
                                 self._telemetry_not_before = monotonic() + self.interval

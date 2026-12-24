@@ -648,6 +648,7 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pandora_guard_read_window_and_early_confirmation(self):
         errors = types.ModuleType("pandora_cas.errors")
+        errors.PandoraOnlineException = type("PandoraOnlineException", (Exception,), {})
         errors.AuthenticationError = type("AuthenticationError", (Exception,), {})
         package = types.ModuleType("pandora_cas")
         package.__path__ = []

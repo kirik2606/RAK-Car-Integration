@@ -12,7 +12,7 @@ import random
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected, AccessDenied
+from .http_transport import CloudHTTP, CloudError, InvalidCredentials, TokenRejected, AccessDenied, retry_delay
 
 from .protocol import RecordParser, ProtocolError
 from .state_model import (TECEL_PHASE_AGE, TecelAutostartObservation, merge_state,
@@ -22,7 +22,7 @@ from .state_model import (TECEL_PHASE_AGE, TecelAutostartObservation, merge_stat
 from .schema_evidence import SchemaEvidence
 from .capabilities import (COMMANDS, PRIMARY_COMMANDS, EXTRA_TARGETS, capability_status,
                            retained_primary_start_policy, retained_start_event_veto)
-from .command_result import completion_outcome
+from .command_result import completion_outcome, explicit_rpc_refusal, refusal_status, rpc_failed
 from .tecel_after_command import ReadWindow
 from .tecel_split_telemetry import SplitTelemetry
 from .event_log import EventLog
@@ -34,6 +34,14 @@ ACTIVE_REFRESH_GRACE = 3
 ACTIVE_REFRESH_SECONDS = 20
 ACTIVE_REFRESH_DRAIN = 10
 ACTIVE_REFRESH_COOLDOWN = 45
+
+
+class WatchSubscriptionDenied(ProtocolError):
+    """A refused initial subscription cannot be used as an online session."""
+
+def rpc_retry_after(result):
+    return next((retry_delay(result[key]) for key in ("Retry-After", "retry_after", "retryAfter")
+                 if isinstance(result, dict) and type(result.get(key)) in (int, str)), 0)
 
 
 class RakCarClient:
@@ -142,6 +150,9 @@ class RakCarClient:
         self._post_sends = set()
         self._post_guards = {}
         self._command_pending_cache = {}
+        self._retired_cache = {}  # read-only refusals can arrive after command supersession
+        self._cache_denied_devices = set()
+        self._event_denied_commands = {}
         self._manual_watch_lock = asyncio.Lock()
         self._active_refresh_task = None
         self._active_refresh_device = None
@@ -149,6 +160,8 @@ class RakCarClient:
         self._active_refresh_rejected = False
         self._manual_cache_failed = False
         self._active_retry_at = 0.0
+        self._cache_rate_limit_until = 0.0
+        self._stopped = False
         self._active_denied = False
         self._planned_rotation = asyncio.Event()
         self._retaining_rotation = False
@@ -383,7 +396,7 @@ class RakCarClient:
         _LOGGER.debug("Cloud operation detail omitted")
 
     def vehicle_refresh_supported(self, device_id):
-        return (type(device_id) is int and self.websocket is not None
+        return (not self._stopped and type(device_id) is int and self.websocket is not None
                 and self.watch_confirmed and self._session_discovered and not self.access_denied
                 and any(d["device_id"] == device_id for d in self.devices))
 
@@ -391,6 +404,10 @@ class RakCarClient:
         if not self.vehicle_refresh_supported(device_id) or not callable(authorize) or authorize() is not True:
             return "unavailable"
         now = time.monotonic()
+        if device_id in self._cache_denied_devices:
+            return "unavailable"
+        if now < self._cache_rate_limit_until:
+            return "deferred"
         if self._active_refresh_task is not None:
             return "reused" if self._active_refresh_device == device_id else "deferred"
         if (self._manual_watch_task is not None or
@@ -409,9 +426,10 @@ class RakCarClient:
     async def _run_manual_watch(self, device_id, socket, watched, authorize):
         try:
             async with self._manual_watch_lock:
-                if (self.websocket is not socket or not self.vehicle_refresh_supported(device_id)
+                if (self.websocket is not socket or device_id in self._cache_denied_devices
+                        or not self.vehicle_refresh_supported(device_id)
                         or watched != tuple(d["device_id"] for d in self.devices)
-                        or time.monotonic() < max(self._cache_windows.get(device_id, (0,))[0], self._initial_watch_not_before)
+                        or time.monotonic() < max(self._cache_rate_limit_until, self._cache_windows.get(device_id, (0,))[0], self._initial_watch_not_before)
                         or device_id in self._post or self.watch_invocation_id is not None
                         or self._busy_devices or authorize() is not True):
                     return
@@ -523,17 +541,22 @@ class RakCarClient:
             self._active_refresh_task = None
             self._active_refresh_rejected = False
 
-    def _reject_active_refresh(self, result, failed):
+    def _reject_active_refresh(self, result, failed, *, cache_device=None):
         """Do not escalate a cache or active subscription refusal."""
-        codes = ("code", "status", "status_code", "statusCode", "error_code")
-        status = next((str(result[k]) for k in codes if isinstance(result, dict)
-                       and k in result and str(result[k]) in {"401", "403", "429"}), None)
+        status = refusal_status(result)
         if not failed and status is None:
             return False
         if status in {"401", "403"}:
-            self._active_denied = True
+            if cache_device is not None:
+                # Scope is the exact read that was denied. Device commands or
+                # siblings cannot be denied (nor granted) by this response.
+                self._cache_denied_devices.add(cache_device)
+            else:
+                self._active_denied = True
         elif status == "429":
-            self._active_retry_at = max(self._active_retry_at, time.monotonic() + 300)
+            supplied = rpc_retry_after(result)
+            self._cache_rate_limit_until = max(self._cache_rate_limit_until, time.monotonic() + max(300, supplied))
+            self._active_retry_at = max(self._active_retry_at, self._cache_rate_limit_until)
         return True
 
     command_session_independent = True
@@ -546,7 +569,7 @@ class RakCarClient:
             return "unsupported_command"
         if command == "AutolaunchExtend" and device_id in self._extend_veto:
             return "provider_action_denied"
-        if self.access_denied or not self.watch_confirmed or not self._session_discovered or self.websocket is None:
+        if self._stopped or self.access_denied or not self.watch_confirmed or not self._session_discovered or self.websocket is None:
             return "subscription_unavailable"
         if device_id in self._busy_devices:
             return "busy"
@@ -558,6 +581,8 @@ class RakCarClient:
         permissions = device.get("permissions")
         if isinstance(permissions, dict) and permissions.get("Control") is False:
             return "control_denied"
+        if command in self._event_denied_commands.get(device_id, ()):
+            return "provider_action_denied"
         if retained_start and command == "AutolaunchOn" and device_id in self._retained_start_veto:
             return self._retained_start_veto[device_id]
         reason = capability_status(device.get("possible_commands"), command)
@@ -585,6 +610,8 @@ class RakCarClient:
         permissions = device.get("permissions")
         if isinstance(permissions, dict) and "Control" in permissions and permissions["Control"] is not True:
             return "control_denied"
+        if "AutolaunchOn" in self._event_denied_commands.get(device_id, ()):
+            return "provider_action_denied"
         restriction = self._retained_start_veto.get(device_id)
         if restriction:
             return restriction
@@ -846,10 +873,16 @@ class RakCarClient:
         self._post.pop(device_id, None)
         if current.handle is not None:
             current.handle.cancel()
-        # A late cache completion for this command must not affect its successor.
-        for invocation, (owner, _) in tuple(self._command_pending_cache.items()):
+        # A late ACK cannot affect its successor. Preserve only read-refusal
+        # routing briefly: ending the command must not cancel Retry-After.
+        now = time.monotonic()
+        self._retired_cache = {i: pair for i, pair in self._retired_cache.items() if pair[1] > now}
+        for invocation, (owner, source) in tuple(self._command_pending_cache.items()):
             if owner is current:
                 self._command_pending_cache.pop(invocation, None)
+                if len(self._retired_cache) >= 32:
+                    self._retired_cache.pop(next(iter(self._retired_cache)))
+                self._retired_cache[invocation] = source, now + 20
 
     def _begin_post(self, device_id, command, started):
         self._cancel_post(device_id)
@@ -872,11 +905,12 @@ class RakCarClient:
                 and self.allow_commands and not self.access_denied)
 
     def _arm_post(self, device_id, plan):
-        if not self._post_live(device_id, plan) or not plan.accepted:
+        if (not self._post_live(device_id, plan) or not plan.accepted
+                or device_id in self._cache_denied_devices):
             self._cancel_post(device_id, plan)
             return
         now = time.monotonic()
-        due = plan.due(now, self._cache_windows.get(device_id, (0,))[0])
+        due = plan.due(now, max(self._cache_rate_limit_until, self._cache_windows.get(device_id, (0,))[0]))
         if due is None:
             # Release invocation IDs at the original 20s deadline.
             remaining = plan.started + 20 - now
@@ -897,16 +931,19 @@ class RakCarClient:
         task.add_done_callback(self._post_sends.discard)
 
     async def _read_post(self, device_id, plan):
-        if not self._post_live(device_id, plan) or not plan.accepted:
+        if (not self._post_live(device_id, plan) or not plan.accepted
+                or device_id in self._cache_denied_devices):
             self._cancel_post(device_id, plan)
             return
         now = time.monotonic()
-        due = plan.due(now, self._cache_windows.get(device_id, (0,))[0])
+        due = plan.due(now, max(self._cache_rate_limit_until, self._cache_windows.get(device_id, (0,))[0]))
         if due is None or due > now:
             self._arm_post(device_id, plan)
             return
         if device_id in self._busy_devices or len(self._command_pending_cache) >= 4:
-            self._cancel_post(device_id, plan)
+            # Keep the original deadline and quota; only retry read admission.
+            plan.handle = asyncio.get_running_loop().call_later(
+                min(1.0, plan.started + 20 - now), self._queue_post, device_id, plan)
             return
         plan.read_at(now)
         self.invocation_counter += 1
@@ -1029,6 +1066,7 @@ class RakCarClient:
                 self._retained_start_groups[device_id].cancel()
         self.command_attempts += 1
         started = time.monotonic()
+        previous_plan = self._post.get(device_id)
         plan = self._begin_post(device_id, command, started)
         completed = False
         acknowledged = False
@@ -1067,7 +1105,16 @@ class RakCarClient:
                 plan.accepted = True
                 self._arm_post(device_id, plan)
             else:
+                restore = (rejected and previous_plan is not None and previous_plan.accepted
+                           and self._post_live(device_id, plan) and previous_plan.socket is self.websocket
+                           and time.monotonic() < previous_plan.started + 20
+                           and self.command_available(device_id, previous_plan.key))
                 self._cancel_post(device_id, plan)
+                if restore:
+                    # Only resume read-only observation after an explicit negative.
+                    # Unknown delivery is never grounds to resume an opposite target.
+                    self._post[device_id] = previous_plan
+                    self._arm_post(device_id, previous_plan)
             if completed:
                 self.command_completed += 1
             elif acknowledged:
@@ -1105,6 +1152,26 @@ class RakCarClient:
             if not isinstance(record, dict):
                 continue
             rights, caps = record.get("permissions"), record.get("possible_commands")
+            if isinstance(caps, dict):
+                # An event is a partial set of permissions: explicit veto only,
+                # never grant from it or invalidate a missing sibling action.
+                revoked = {action for action in COMMANDS if capability_status(caps, action) == "denied"}
+                if revoked and not revoked.issubset(self._event_denied_commands.get(device_id, set())):
+                    self._event_denied_commands.setdefault(device_id, set()).update(revoked)
+                    self._catalog_callback(self.devices)
+            if isinstance(rights, dict) and rights.get("Control") is False:
+                # A restriction from this bound device may narrow the discovery
+                # catalog; a later push cannot grant rights. Rediscovery can.
+                for device in self.devices:
+                    if device["device_id"] == device_id:
+                        previous = device.get("permissions")
+                        previous = previous if isinstance(previous, dict) else {}
+                        if previous.get("Control") is not False:
+                            device["permissions"] = {**previous, "Control": False}
+                            self._catalog_callback(self.devices)
+                        break
+                self._manual_start_generation.pop(device_id, None)
+                self._retained_start_baseline.pop(device_id, None)
             plan = self._post.get(device_id)
             if plan is not None and ((isinstance(rights,dict) and rights.get("Control") is False)
                     or (caps is not None and capability_status(caps,plan.key) in {"denied","not_listed"})):
@@ -1207,8 +1274,10 @@ class RakCarClient:
             previous = self._drop_sim2(device_id, previous)
         # The real provider trace contains EngineStarted before RPM is updated.
         # Publish this distinct evidence with its own receipt; never invent RPM.
+        patch.pop("engine_running", None)  # Derived locally; never trust a wire alias.
         if "ignition_switch" in patch:
-            patch = {**patch, "engine_running": tecel_engine_running(patch["ignition_switch"])}
+            patch["engine_running"] = tecel_engine_running(patch["ignition_switch"])
+            split.provenance["engine_running"] = split.provenance["ignition_switch"]
         now = datetime.now(timezone.utc)
         received = time.monotonic()
         # Only exact owner-verified Tecel values may populate the normalized
@@ -1223,6 +1292,8 @@ class RakCarClient:
                 # Matching receipt times are part of the additive HA contract.
                 patch["remote_start_phase"] = phase.phase
                 patch["remote_start"] = {"off": False, "on": True}.get(phase.phase)
+                for key in ("remote_start_phase", "remote_start"):
+                    split.provenance[key] = split.provenance["autolaunch"]
         self._observe_active_timer(device_id, patch, phase, exchange, now, received, previous)
         self._observe_post(device_id, patch, exchange, now, received)
         if "autolaunch_remaining_time" in patch:
@@ -1345,7 +1416,15 @@ class RakCarClient:
     def packet_provenance(self, device_id):
         """Source packet UTC and true local receipt; never a physical measurement."""
         split = self._split.get(device_id)
-        return dict(split.provenance) if split else {}
+        if split is None:
+            return {}
+        result = dict(split.provenance)
+        for parent, aliases in (("ignition_switch", ("engine_running",)),
+                                ("autolaunch", ("remote_start", "remote_start_phase"))):
+            if parent in split.late:
+                for alias in aliases:
+                    result[alias] = split.provenance[parent]
+        return result
 
     def _publish_tecel_display(self, device_id, snapshot):
         split = self._split.get(device_id)
@@ -1354,6 +1433,19 @@ class RakCarClient:
     def split_display_clocks(self, device_id, observed, received):
         split = self._split.get(device_id)
         if split:
+            # Age ordinary, independently timestamped historical telemetry the
+            # same way regardless of which sibling was delivered first. Preserve
+            # the real receipt separately in packet_provenance; do not renew it.
+            for key, (packet, _receipt) in split.provenance.items():
+                if (packet is None or key not in observed or key not in received or key in split.late
+                        or key in {"remote_start", "remote_start_phase", "engine_running"}):
+                    continue
+                # Use the same age axis for an ordinary and a reordered field
+                # *before* it crosses the stale threshold, not just afterwards.
+                age = (observed[key] - packet).total_seconds()
+                if age > 0:
+                    received[key] -= age
+                    observed[key] = packet
             for key, _, stamp, effective in split.display_fields():
                 # Conservative UI-age bound, not a claimed vehicle measurement or
                 # renewed command proof. Never move a duplicate's receipt forward.
@@ -1436,9 +1528,7 @@ class RakCarClient:
         if not isinstance(invocation_id, str):
             return
         result, error = data.get("result"), data.get("error")
-        failed = (bool(error) or result is False
-                  or isinstance(result, dict) and (bool(result.get("error"))
-                                                    or result.get("success") is False))
+        failed = rpc_failed(result, error)
         future = self.pending_invocations.get(invocation_id)
         if future is not None and not future.done():
             self.schema_evidence.inventory.observe("command_result", result)
@@ -1448,10 +1538,7 @@ class RakCarClient:
                 self.event_log.add("active_refresh_rejected")
                 # A denied active request must not be retried. If the result
                 # is ambiguous, rotate normally because Watch may have applied.
-                status = next((str(result[k]) for k in ("code", "status", "status_code", "statusCode", "error_code")
-                               if isinstance(result, dict) and k in result
-                               and str(result[k]) in {"401", "403", "429"}), None)
-                if status is not None or result is False or isinstance(result, dict) and result.get("success") is False:
+                if explicit_rpc_refusal(result):
                     self._active_refresh_rejected = True
                     task = self._active_refresh_task
                     if task is not None:
@@ -1461,22 +1548,32 @@ class RakCarClient:
             return
         if invocation_id == self._manual_watch_invocation:
             self._manual_watch_invocation = None
-            self._manual_cache_failed = self._reject_active_refresh(result, failed)
+            self._manual_cache_failed = self._reject_active_refresh(result, failed, cache_device=self._manual_cache_device)
             self.event_log.add("manual_watch_rejected" if self._manual_cache_failed else "manual_watch_ack")
             return  # ACK delivers no new telemetry and never alters watch state.
         if invocation_id in self._command_pending_cache:
             plan, device_id = self._command_pending_cache.pop(invocation_id)
-            limited = isinstance(result,dict) and any(str(result.get(key)) in {"401","403","429"} for key in ("code","status","status_code","statusCode","error_code"))
-            if failed or limited:
-                self._reject_active_refresh(result, failed or limited)
+            if failed:
+                self._reject_active_refresh(result, failed, cache_device=device_id)
                 self._cancel_post(device_id, plan)
-            self.event_log.add("command_refresh_rejected" if failed or limited else "command_refresh_ack")
+            self.event_log.add("command_refresh_rejected" if failed else "command_refresh_ack")
             return  # ACK is not a new vehicle observation.
+        if invocation_id in self._retired_cache:
+            source, expires = self._retired_cache.pop(invocation_id)
+            if time.monotonic() < expires:
+                self._reject_active_refresh(result, failed, cache_device=source)
+            return
         if invocation_id == self.watch_invocation_id:
             self.schema_evidence.watch_result = self.schema_evidence.shape(result)
             self.schema_evidence.inventory.observe("watch_result", result)
             self.watch_invocation_id = None
             if failed:
+                self.watch_confirmed = False
+                self.event_log.add("watch_rejected", stage="watch")
+                if refusal_status(result) == "429":
+                    raise CloudError("Cloud temporarily unavailable", max(300, rpc_retry_after(result)), status=429)
+                if explicit_rpc_refusal(result):
+                    raise WatchSubscriptionDenied("Watch subscription rejected")
                 raise ProtocolError("Watch subscription rejected")
             self.watch_confirmed = True
             self.stage = "receive"
@@ -1527,6 +1624,28 @@ class RakCarClient:
             self._active_timers.clear()
             self._timer_phase_veto.clear()
         self._extend_veto.clear()
+        if not self._retaining_rotation:
+            self._cache_denied_devices.clear()  # authenticated catalog; new scope
+        # Catalog membership is authoritative, but a vehicle row can be
+        # partial. An omitted or malformed capability isn't a positive
+        # regrant after a previous explicit revocation.
+        controlled_denials = {d["device_id"] for d in self.devices
+                              if isinstance(d.get("permissions"), dict)
+                              and d["permissions"].get("Control") is False}
+        remaining = {}
+        for device in devices:
+            key = device["device_id"]
+            caps = device.get("possible_commands")
+            denied = {action for action in self._event_denied_commands.get(key, ())
+                      if capability_status(caps, action, explicit=True) != "allowed"}
+            if denied:
+                remaining[key] = denied
+            if key in controlled_denials:
+                permissions = device.get("permissions")
+                permissions = permissions if isinstance(permissions, dict) else {}
+                if permissions.get("Control") is not True:
+                    device["permissions"] = {**permissions, "Control": False}
+        self._event_denied_commands = remaining
         self.devices = devices
         self.event_log.add("discovery_ok", stage="discovery", count=len(devices))
         _LOGGER.info("Tecel: device discovery succeeded (%d devices)", len(devices))
@@ -1624,6 +1743,7 @@ class RakCarClient:
         if sends:
             await asyncio.gather(*sends, return_exceptions=True)
         self._command_pending_cache.clear()
+        self._retired_cache.clear()
         self._session_discovered = False
         self.watch_confirmed = False
         self.watch_invocation_id = None
@@ -1688,6 +1808,10 @@ class RakCarClient:
                 try:
                     if self.check_auth_validity() or await self.authenticate():
                         planned = await self._run_session() is True
+                except WatchSubscriptionDenied:
+                    # Do not keep resending an explicitly refused initial watch.
+                    # This is not a claim that the account itself is revoked.
+                    break
                 except InvalidCredentials:
                     self.event_log.add("reauth_required", stage=self.stage)
                     self._auth_failed_callback()
@@ -1724,6 +1848,7 @@ class RakCarClient:
             self.running = False
 
     def stop(self):
+        self._stopped = True
         self.running = False
         for device_id in tuple(self._post):
             self._cancel_post(device_id)

@@ -33,19 +33,45 @@ def safe_shape(value, depth=0, field=None):
         shape["items"] = [safe_shape(item, depth + 1) for item in value[:3]]
     return shape
 
+_STATUS_KEYS = ("status", "statusCode", "status_code", "code", "errorCode", "error_code")
+_DENIALS = frozenset({"denied", "rejected", "forbidden", "not_allowed", "unsupported"})
+
+def refusal_status(result):
+    if isinstance(result, dict):
+        for key in _STATUS_KEYS:
+            value = result.get(key)
+            if type(value) in (str, int) and str(value) in {"401", "403", "429"}:
+                return str(value)
+    return None
+
+def explicit_rpc_refusal(result):
+    """Unambiguous provider refusal. A transport exception is not this signal."""
+    return result is False or isinstance(result, dict) and (
+        result.get("success") is False or result.get("accepted") is False
+        or isinstance(result.get("status"), str) and result["status"].lower() in _DENIALS
+        or refusal_status(result) is not None
+    )
+
+def rpc_failed(result, error):
+    return bool(error) or explicit_rpc_refusal(result) or (
+        isinstance(result, dict) and bool(result.get("error")))
+
 def completion_outcome(result, error):
-    rejected = bool(error) or result is False or (
+    original_negative = bool(error) or result is False or (
         isinstance(result, dict) and (bool(result.get("error")) or result.get("success") is False)
     )
+    # A rejected RPC is not necessarily a rearmable actuator: keep that
+    # stronger contract below separate from ordinary read/watch completion.
+    rejected = rpc_failed(result, error)
     accepted = not rejected and (result is True or (
         isinstance(result, dict) and result.get("success") is True
     ))
     # "success=false" or free-text errors can still mean an unknown delivery
     # outcome. A repeatable manual action only rearms on a typed negative.
     typed_rejection = not error and (result is False or (
-        rejected and isinstance(result, dict)
+        original_negative and isinstance(result, dict)
         and isinstance(result.get("status"), str)
-        and result["status"].lower() in {"denied", "rejected", "forbidden", "not_allowed", "unsupported"}
+        and result["status"].lower() in _DENIALS
     ))
     shape = safe_shape(result)
     return {"typed_rejection": typed_rejection, "acknowledged": not rejected, "success": accepted, "rejected": rejected,

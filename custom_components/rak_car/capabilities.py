@@ -39,7 +39,7 @@ CAPABILITY_FIELDS = {
 PARKING_SEARCH = frozenset({"ParkingSearchOn", "ParkingSearchOff"})
 
 
-def capability_status(value, command):
+def capability_status(value, command, *, explicit=False):
     if command not in COMMANDS:
         return "unsupported_command"
     command = EXTRA_TARGETS.get(command, command)
@@ -64,7 +64,7 @@ def capability_status(value, command):
             return "allowed"
         # Native parking search does not require an optional hardware flag.
         # Account permission and ordinary server authorization still apply.
-        if command in PARKING_SEARCH:
+        if command in PARKING_SEARCH and not explicit:
             return "allowed"
         return "server_authorization_required"
     return "server_authorization_required" if value is not None else "capabilities_absent"

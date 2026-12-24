@@ -60,12 +60,23 @@ def tecel_engine_running(value):
     return None
 
 
-def tecel_engine_observation(state, observed):
+def tecel_engine_observation(state, observed, packets=None):
     """Choose an actual running-state observation and its original field."""
     explicit = binary_value("engine_running", state.get("engine_running"))
     rpm = number_value(state.get("rpm"), minimum=0)
     engine_at = observed.get("engine_running")
     rpm_at = observed.get("rpm")
+    if packets and rpm is not None and explicit is not None:
+        engine_packet = packets.get("engine_running", (None,))[0]
+        rpm_packet = packets.get("rpm", (None,))[0]
+        if engine_packet is not None and rpm_packet is not None:
+            if rpm_packet == engine_packet and (rpm > 0) != explicit:
+                # The provider has not distinguished the physical evidence;
+                # a button ACK, or which sibling arrived last, cannot settle it.
+                return "engine_running", None
+            if rpm_packet > engine_packet:
+                return "rpm", rpm > 0
+            return "engine_running", explicit
     if rpm is not None and rpm_at is not None and (
         engine_at is None or rpm_at > engine_at or (rpm_at == engine_at and explicit is None)
     ):

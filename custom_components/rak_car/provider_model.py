@@ -40,6 +40,11 @@ def coordinates(out, lat, lon):
 def with_lock_fallback(snapshot, native_lock=False):
     """Expose an explicitly derived display state, never a physical lock reading."""
     out = dict(snapshot)
+    if out.get("central_lock_source") == "derived_from_guard":
+        # Re-project the current guard on a repeated or unrelated partial
+        # update. A previous display fallback is never native lock telemetry.
+        out.pop("central_lock", None)
+        out.pop("central_lock_source", None)
     if "central_lock" in out:
         if out["central_lock"] in ("Open", "Close"):
             out["central_lock_source"] = "provider"

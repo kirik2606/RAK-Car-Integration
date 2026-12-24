@@ -95,7 +95,8 @@ class RakCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
         client = self.coordinator.client
         if self._state_key == "engine_running" and getattr(client, "command_session_independent", False):
             observed = self.coordinator.observed_monotonic.get(self._device_id, {})
-            return tecel_engine_observation(state, observed)
+            return tecel_engine_observation(state, observed,
+                getattr(self.coordinator, "packet_clocks", {}).get(self._device_id, {}))
         return self._state_key, binary_value(self._state_key, nested_value(state, self._state_key))
 
     @property
