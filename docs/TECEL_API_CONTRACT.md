@@ -9,7 +9,7 @@ Status: technical guidance communicated by the provider to the project owner. Th
 - Numeric `Type`: Android **2695318341** (Java long), Home Assistant **23752416**. Never reuse the old Monitoring identity, vary Type on refusal, or use another client's Type.
 - Optional `ClientData`: `AppName` (own application name), `AppVersion` (actual installed build), `UniqueId` (random persistent installation identifier, not account/vehicle/hardware ID), `OsVersion` (actual OS name and version). No impersonation of Monitoring Web or a Windows browser. Do not send installation identifiers in logs or diagnostics. Do not rotate on refusal. Omit undocumented optional metadata unless required by confirmed contract.
 - Provider recommends the official SignalR library: https://learn.microsoft.com/en-us/aspnet/core/signalr/java-client?view=aspnetcore-11.0
-- Persistent background connections can increase vehicle battery drain and SIM data use. Do not introduce increased polling, always-on Android connection, parallel sessions or automatic command retries.
+- Persistent background connections can increase vehicle battery drain and SIM data use. Do not introduce increased polling, always-on Android connection, unbounded parallel sessions or automatic command retries. The narrowly scoped exception for a manual/command wake is documented below (2026-12-24).
 
 ## Unconfirmed — verify rather than infer
 
@@ -31,3 +31,12 @@ Base: v2.0.0 (not main 1.1.0). First review candidate: 2.0.1-rc.1. The branch's 
 ## 2026-12-16 route clarification
 
 Owner browser comparison and supplied Prizrak 4.50 APK analysis identify `/prod/das/Control` as the SignalR hub under the supplied DAS base. GET returns `Connection ID required` at the hub and 405 at its negotiate route, like the prior Monitoring hub. RC6 restores POST negotiate and uses the full Control endpoint. Authenticated integration validation is still required. No change to assigned Type or access policy.
+
+
+## 2026-12-24: an economical subscription is not mutable
+
+[Issue #12](https://github.com/kirik2606/RAK-Car-Integration/issues/12) clarifies that changing the watch option on an existing SignalR connection is not supported. An RPC completion is not proof of a mode change. Keep the primary watch economical (`keep_offline: true`) for the authenticated vehicle catalog. The primary alone receives vehicle telemetry and routes cache/command completions.
+
+For an explicitly requested refresh, read the selected vehicle's cache first. If that did not produce newer, valid provider-stamped observations, the fallback may open **one** separate SignalR connection for the same account, using the existing authenticated identity and its own negotiated connection token, handshake and scoped `WatchDevice` with `keep_offline: false`. No discovery, actuator or state publication on that auxiliary. It closes on relevant evidence, loss of eligibility, refusal or deadline (20 s including setup, plus bounded transport cleanup); the primary never rotates as a result. A secondary ACK is not a measurement. Repeated wakes coalesce within an entry, and the 45 s cooldown and any longer provider rate limit remain in force. Command target evidence and the existing +5/+15 s cache reads retain their own window.
+
+These are synthetic contract and HA-runtime tests, not a physical measurement of provider latency, vehicle energy use or SIM traffic.

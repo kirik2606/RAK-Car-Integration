@@ -29,10 +29,10 @@ from .event_log import EventLog
 
 _LOGGER = logging.getLogger(__name__)
 # Foreground-like subscription is only a bounded fallback, not polling.
-# Tecel issue #7: keep_offline=True cannot undo an active watch on the same socket.
+# Tecel #12: the first WatchDevice selects the mode for the socket lifetime.
 ACTIVE_REFRESH_GRACE = 3
 ACTIVE_REFRESH_SECONDS = 20
-ACTIVE_REFRESH_DRAIN = 10
+ACTIVE_ACK_TIMEOUT = 5
 ACTIVE_REFRESH_COOLDOWN = 45
 
 
@@ -54,7 +54,7 @@ class RakCarClient:
         state_callback: Callable[[int, Dict[str, Any]], None],
         disconnect_callback: Callable[[], None] | None = None,
         *, session=None, auth_failed_callback=None, catalog_callback=None, allow_commands=False,
-        client_data=None, rotation_callback=None,
+        client_data=None,
     ):
         """Initialize the client.
 
@@ -67,7 +67,6 @@ class RakCarClient:
         self.password = password
         self._state_callback = state_callback
         self._disconnect_callback = disconnect_callback or (lambda: None)
-        self._rotation_callback = rotation_callback or (lambda: None)
         self._parser = RecordParser()
         self._early_records = []
         self._session_discovered = False
@@ -156,15 +155,11 @@ class RakCarClient:
         self._manual_watch_lock = asyncio.Lock()
         self._active_refresh_task = None
         self._active_refresh_device = None
-        self._active_invocation = None
-        self._active_refresh_rejected = False
         self._manual_cache_failed = False
         self._active_retry_at = 0.0
         self._cache_rate_limit_until = 0.0
         self._stopped = False
         self._active_denied = False
-        self._planned_rotation = asyncio.Event()
-        self._retaining_rotation = False
         self._manual_cache_device = None
         self._manual_watch_task = None
         self._manual_watch_invocation = None
@@ -283,23 +278,18 @@ class RakCarClient:
             'x-signalr-user-agent': self.user_agent + ' (SignalR JSON protocol/1)'
         }
 
-    async def negotiate_connection(self):
-        self.stage = "negotiate"
-        _LOGGER.info("Tecel: SignalR negotiation started")
-        try:
-            data, _ = await self.http.request(
-                "POST", self.hub_url + "/negotiate?negotiateVersion=1",
-                headers=self._get_headers(),
-            )
-        except TokenRejected:
-            self.auth_token = None
-            raise
+    async def _negotiate_token(self):
+        data, _ = await self.http.request(
+            "POST", self.hub_url + "/negotiate?negotiateVersion=1", headers=self._get_headers())
         token = data.get("connectionToken")
         if not isinstance(token, str) or not token or len(token) > 16384:
             raise CloudError("Invalid connection negotiation")
-        self.event_log.add("negotiate_ok", stage=self.stage)
-        _LOGGER.info("Tecel: SignalR negotiation succeeded")
         return token
+
+    async def _open_socket(self, token):
+        params = urllib.parse.urlencode({"id": token})
+        return await self.http.connect(
+            self.ws_url + "?" + params, self.base_url, headers=self._get_headers())
 
     def _cleanup_pending_invocations(self):
         """Cancel all pending invocations (called on disconnect/reconnect)."""
@@ -317,14 +307,12 @@ class RakCarClient:
         self._cleanup_pending_invocations()
         # The provider supplied the DAS base; Control is the actual hub.
         # Restore normal SignalR negotiation now that the route is confirmed.
-        self.connection_id = await self.negotiate_connection()
-        params = urllib.parse.urlencode({"id": self.connection_id})
-        self.stage = "websocket"
-        _LOGGER.info("Tecel: WebSocket upgrade started (header authorization)")
         try:
-            self.websocket = await self.http.connect(
-                self.ws_url + "?" + params, self.base_url, headers=self._get_headers()
-            )
+            self.stage = "negotiate"
+            self.connection_id = await self._negotiate_token()
+            self.event_log.add("negotiate_ok", stage=self.stage)
+            self.stage = "websocket"
+            self.websocket = await self._open_socket(self.connection_id)
         except TokenRejected:
             self.auth_token = None
             raise
@@ -388,10 +376,6 @@ class RakCarClient:
             "arguments": [{"device_ids": device_ids, "keep_offline": True}]
         }
         self._initial_watch_not_before = time.monotonic() + 10
-        if self._retaining_rotation:
-            for device_id in device_ids:
-                if device_id in self.device_states:
-                    self._cache_windows[device_id] = (self._initial_watch_not_before, datetime.now(timezone.utc))
         await asyncio.wait_for(self.websocket.send(json.dumps(request, ensure_ascii=False) + '\x1e'), 5)
         _LOGGER.debug("Cloud operation detail omitted")
 
@@ -453,16 +437,20 @@ class RakCarClient:
                 async with asyncio.timeout(5):
                     await socket.send(json.dumps(request) + "\x1e")
                 def still_needed():
-                    stamp = tecel_exchange(self.device_states.get(device_id, {}).get("last_device_exchange_time"))
-                    # A strictly newer physical-exchange packet dating to
-                    # this request may make the fallback redundant. Replays
-                    # and receipt-only clocks never count; no two-minute gate.
-                    updated = (stamp is not None and requested_at <= stamp <= datetime.now(timezone.utc)
-                               and (baseline is None or stamp > baseline))
+                    # A receipt, timestamp-only update, malformed payload or
+                    # another vehicle's packet is not the selected car's data.
+                    # Compare accepted per-field provenance, not a local clock.
+                    wall_now = datetime.now(timezone.utc)
+                    updated = any(stamp is not None and requested_at <= stamp <= wall_now
+                                  and (baseline is None or stamp > baseline)
+                                  for stamp, _ in self.packet_provenance(device_id).values())
+                    return not updated
+
+                def permitted():
                     return (authorize() is True and not self._manual_cache_failed
-                            and watched == tuple(d["device_id"] for d in self.devices)
-                            and not updated and device_id not in self._post)
-                self._queue_active_refresh(device_id, socket, still_needed)
+                            and watched == tuple(d["device_id"] for d in self.devices))
+
+                self._queue_active_refresh(device_id, socket, still_needed, permitted)
         except (TimeoutError, OSError, CloudError, ConnectionClosed):
             self._manual_watch_invocation = None
         except Exception as exc:
@@ -471,75 +459,120 @@ class RakCarClient:
         finally:
             self._manual_watch_task = None
 
-    def _queue_active_refresh(self, device_id, socket, still_needed):
+    def _queue_active_refresh(self, device_id, socket, still_needed, permitted):
         if (not self.running or self._active_denied or self._active_refresh_task is not None
                 or time.monotonic() < self._active_retry_at):
             return
         self._active_refresh_device = device_id
         self._active_refresh_task = asyncio.create_task(
-            self._run_active_refresh(device_id, socket, still_needed))
+            self._run_active_refresh(device_id, socket, still_needed, permitted))
 
-    async def _run_active_refresh(self, device_id, socket, still_needed):
-        sent = False
+    async def _run_active_refresh(self, device_id, socket, still_needed, permitted):
+        # Only the main session discovers cars, delivers EventObject, sends
+        # actuators and handles their completion. Never install this socket in
+        # self.websocket, reuse its invocation table or reauthenticate here.
+        auxiliary = None
+        acknowledged = False
+
+        def admitted(*, need_data=True):
+            return (self.running and self.websocket is socket and not self._active_denied
+                    and self.watch_invocation_id is None and self.vehicle_refresh_supported(device_id)
+                    and device_id not in self._cache_denied_devices
+                    and time.monotonic() >= self._cache_rate_limit_until and permitted()
+                    and (not need_data or still_needed()))
         try:
             await asyncio.sleep(ACTIVE_REFRESH_GRACE)
-            if (not self.running or self.websocket is not socket or self._active_denied
-                    or self._active_refresh_rejected or time.monotonic() < self._active_retry_at
-                    or not self.vehicle_refresh_supported(device_id)
-                    or self.watch_invocation_id is not None or self._busy_devices or not still_needed()):
+            if not admitted() or self._busy_devices or time.monotonic() < self._active_retry_at:
                 return
             self._active_retry_at = time.monotonic() + ACTIVE_REFRESH_COOLDOWN
-            self.invocation_counter += 1
-            self._active_invocation = str(self.invocation_counter)
-            self.event_log.add("active_refresh_sent")
-            # Mark before awaiting: on an uncertain send the subscription
-            # might already be active; close the socket rather than retry it.
-            sent = True
-            started = time.monotonic()
-            async with asyncio.timeout(5):
-                await socket.send(json.dumps({"type": 1, "invocationId": self._active_invocation,
+            # One absolute budget includes negotiation, upgrade, handshake,
+            # subscription and idle wait. No retries or extending on packets.
+            async with asyncio.timeout(ACTIVE_REFRESH_SECONDS):
+                token = await self._negotiate_token()
+                if not admitted():
+                    return
+                auxiliary = await self._open_socket(token)
+                parser = RecordParser()
+                async with asyncio.timeout(ACTIVE_ACK_TIMEOUT):
+                    if not admitted():
+                        return
+                    await auxiliary.send(json.dumps({"protocol": "json", "version": 1}) + "\x1e")
+                    records = []
+                    while not records:
+                        records = parser.feed(await auxiliary.recv())
+                    if records[0] != {} or any(r.get("type") == 7 for r in records[1:]):
+                        raise ProtocolError("Wake handshake failed")
+                if not admitted() or self._busy_devices:
+                    return
+                # Invocation IDs are scoped to one socket. Discard all early
+                # records: an ACK carried with handshake predates this send.
+                invocation = "1"
+                self.event_log.add("active_refresh_sent")
+                await auxiliary.send(json.dumps({"type": 1, "invocationId": invocation,
                     "target": "WatchDevice", "arguments": [
                         {"device_ids": [device_id], "keep_offline": False}]}) + "\x1e")
-            await asyncio.sleep(max(0, started + ACTIVE_REFRESH_SECONDS - time.monotonic()))
-            # The RPC's ACK frees _busy_devices, but the post-command read
-            # window is still using this exact socket. Keep it until the last
-            # outstanding command is proved, rejected or reaches its original
-            # 20s deadline (including commands issued near the end of a manual
-            # active watch). A fresh user command alone can extend the window;
-            # cache reads, push packets and ACKs cannot reset any deadline.
-            drain_limit = time.monotonic() + ACTIVE_REFRESH_DRAIN
-            waiting_logged = False
-            while self.running and self.websocket is socket:
-                now = time.monotonic()
-                deadlines = [plan.started + 20 for owner, plan in self._post.items()
-                             if plan.socket is socket and self._post_live(owner, plan)
-                             and (plan.accepted or owner in self._busy_devices)]
-                deadline = max(deadlines, default=now)
-                if self._busy_devices:
-                    deadline = max(deadline, drain_limit)
-                if deadline <= now:
-                    break
-                if not waiting_logged:
-                    self.event_log.add("active_refresh_waiting_command")
-                    waiting_logged = True
-                await asyncio.sleep(min(.25, deadline - now))
-        except asyncio.CancelledError:
-            raise
-        except (TimeoutError, OSError, CloudError, ConnectionClosed):
+                ack_due = asyncio.get_running_loop().time() + ACTIVE_ACK_TIMEOUT
+                # A primary packet may race this socket's refusal. Once sent,
+                # consume the bounded completion even if fresh data won, but
+                # still stop immediately on authorization or transport loss.
+                while admitted(need_data=acknowledged):
+                    left = ack_due - asyncio.get_running_loop().time()
+                    if not acknowledged and left <= 0:
+                        raise TimeoutError
+                    try:
+                        # Local cancellation check, not an outbound poll.
+                        async with asyncio.timeout(.25 if acknowledged else min(.25, left)):
+                            records = parser.feed(await auxiliary.recv())
+                    except TimeoutError:
+                        continue
+                    for frame in records:
+                        if frame.get("type") == 7:
+                            raise ProtocolError("Wake socket closed")
+                        if (not acknowledged and frame.get("type") == 3 and
+                                frame.get("invocationId") == invocation):
+                            result = frame.get("result")
+                            if self._reject_active_refresh(result, rpc_failed(result, frame.get("error"))):
+                                self.event_log.add("active_refresh_rejected")
+                                return
+                            acknowledged = True
+                            self.event_log.add("active_refresh_ack")
+                    # All other frames (including EventObject) are discarded.
+        except (TokenRejected, AccessDenied, InvalidCredentials):
+            self._active_denied = True
+            self.event_log.add("active_refresh_rejected")
+        except CloudError as exc:
+            if exc.status in (401, 403, 429):
+                self._reject_active_refresh({"status": exc.status, "retryAfter": int(exc.retry_after)}, True)
+                self.event_log.add("active_refresh_rejected")
+            else:
+                self._active_retry_at = max(self._active_retry_at, time.monotonic() + exc.retry_after)
+                self.event_log.add("active_refresh_uncertain")
+        except TimeoutError:
+            self.event_log.add("active_refresh_expired" if acknowledged else "active_refresh_uncertain")
+        except (OSError, ProtocolError, ConnectionClosed):
             self.event_log.add("active_refresh_uncertain")
         except Exception as exc:
             _LOGGER.debug("Active refresh unavailable (%s)", type(exc).__name__)
         finally:
-            if (sent and not self._active_refresh_rejected and self.running and self.websocket is socket):
-                # The session supervisor, not this task, owns socket close and
-                # reconnection. There is never a second simultaneous connection.
-                self.watch_confirmed = False
-                self._planned_rotation.set()
-                self.event_log.add("active_refresh_rotation")
-            self._active_invocation = None
-            self._active_refresh_device = None
-            self._active_refresh_task = None
-            self._active_refresh_rejected = False
+            try:
+                if auxiliary is not None:
+                    try:
+                        await asyncio.wait_for(auxiliary.close(), 5)
+                    except (Exception, asyncio.CancelledError) as exc:
+                        # Never overlap another wake with a socket whose close
+                        # is uncertain. Act only on the auxiliary transport.
+                        self._active_denied = True
+                        transport = getattr(auxiliary, "transport", None)
+                        if transport is not None:
+                            transport.abort()
+                        self.event_log.add("active_refresh_uncertain")
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                    else:
+                        self.event_log.add("active_refresh_closed")
+            finally:
+                self._active_refresh_device = None
+                self._active_refresh_task = None
 
     def _reject_active_refresh(self, result, failed, *, cache_device=None):
         """Do not escalate a cache or active subscription refusal."""
@@ -963,7 +996,8 @@ class RakCarClient:
         if self._post_live(device_id, plan):
             if plan.count == 1:
                 self._queue_active_refresh(device_id, plan.socket,
-                    lambda: self._post_live(device_id, plan) and plan.accepted)
+                    lambda: self._post_live(device_id, plan) and plan.accepted,
+                    lambda: self.allow_commands and not self.access_denied)
             self._arm_post(device_id, plan)
 
     def _observe_post(self, device_id, patch, exchange, now, received):
@@ -1533,19 +1567,6 @@ class RakCarClient:
         if future is not None and not future.done():
             self.schema_evidence.inventory.observe("command_result", result)
             future.set_result(completion_outcome(result, error))
-        if invocation_id == self._active_invocation:
-            if self._reject_active_refresh(result, failed):
-                self.event_log.add("active_refresh_rejected")
-                # A denied active request must not be retried. If the result
-                # is ambiguous, rotate normally because Watch may have applied.
-                if explicit_rpc_refusal(result):
-                    self._active_refresh_rejected = True
-                    task = self._active_refresh_task
-                    if task is not None:
-                        task.cancel()
-            else:
-                self.event_log.add("active_refresh_ack")
-            return
         if invocation_id == self._manual_watch_invocation:
             self._manual_watch_invocation = None
             self._manual_cache_failed = self._reject_active_refresh(result, failed, cache_device=self._manual_cache_device)
@@ -1584,7 +1605,6 @@ class RakCarClient:
             # Republish existing observations so availability reflects subscription ACK.
             for device_id, snapshot in self.device_states.items():
                 self._publish_tecel_display(device_id, snapshot)
-            self._retaining_rotation = False
             return
         if invocation_id != self.get_devices_invocation_id:
             return
@@ -1596,7 +1616,7 @@ class RakCarClient:
                 or len({d["device_id"] for d in devices}) != len(devices)):
             raise ProtocolError("Invalid device discovery response")
         # A successful empty list is distinct from a malformed response.
-        if self._session_discovered or self._retaining_rotation:
+        if self._session_discovered:
             current_ids = {d["device_id"] for d in devices}
             removed = {d["device_id"] for d in self.devices} - current_ids
             for key in removed:
@@ -1620,12 +1640,10 @@ class RakCarClient:
             self._retained_start_veto.clear()
             self._manual_start_generation.clear()
         self._pending_timers.clear()
-        if not self._retaining_rotation:
-            self._active_timers.clear()
-            self._timer_phase_veto.clear()
+        self._active_timers.clear()
+        self._timer_phase_veto.clear()
         self._extend_veto.clear()
-        if not self._retaining_rotation:
-            self._cache_denied_devices.clear()  # authenticated catalog; new scope
+        self._cache_denied_devices.clear()  # authenticated catalog; new scope
         # Catalog membership is authoritative, but a vehicle row can be
         # partial. An omitted or malformed capability isn't a positive
         # regrant after a previous explicit revocation.
@@ -1658,7 +1676,6 @@ class RakCarClient:
             self.watch_confirmed = True
             self._catalog_callback([])
             self.devices_ready.set()
-            self._retaining_rotation = False
         # A valid EventObject can be received before the subscription completion.
 
     async def receive_messages(self):
@@ -1696,42 +1713,34 @@ class RakCarClient:
             raise ProtocolError("Handshake failed")
         await asyncio.wait_for(self.send_ping(), 5)
         await asyncio.wait_for(self.get_devices(), 5)
-        self._planned_rotation.clear()
         tasks = [asyncio.create_task(coro()) for coro in (
-            self.receive_messages, self.send_proactive_pings, self.check_connection_health,
-            self._planned_rotation.wait
+            self.receive_messages, self.send_proactive_pings, self.check_connection_health
         )]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-            return tasks[-1] in done
         finally:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _disconnect(self, *, preserve_telemetry=False):
-        # Only the deliberately completed bounded active watch may retain
-        # telemetry. Fault, unload, reauthentication/refusal keep old semantics.
-        preserve_telemetry = bool(preserve_telemetry and self._planned_rotation.is_set())
-        self._retaining_rotation = preserve_telemetry
+    async def _disconnect(self):
+        # Revoke admission before the first await: auxiliary close can take
+        # several seconds while the primary is already being torn down.
+        self.watch_confirmed = self._session_discovered = False
         active, self._active_refresh_task = self._active_refresh_task, None
         if active is not None:
             active.cancel()
             await asyncio.gather(active, return_exceptions=True)
-        self._planned_rotation.clear()
-        self._active_invocation = None
         self._active_refresh_device = None
-        self._active_refresh_rejected = False
         manual, self._manual_watch_task = self._manual_watch_task, None
         if manual is not None:
             manual.cancel()
             await asyncio.gather(manual, return_exceptions=True)
         self._manual_watch_invocation = None
         self._cache_windows.clear()
-        if not preserve_telemetry:
-            self._split.clear()
+        self._split.clear()
         self._post_guards.clear()
         self._manual_watch_replay_until = 0.0
         self._command_watch_replay_until = 0.0
@@ -1744,18 +1753,15 @@ class RakCarClient:
             await asyncio.gather(*sends, return_exceptions=True)
         self._command_pending_cache.clear()
         self._retired_cache.clear()
-        self._session_discovered = False
-        self.watch_confirmed = False
         self.watch_invocation_id = None
         self.get_devices_invocation_id = None
-        if not preserve_telemetry:
-            self.device_states = {}
-            self.field_observed_at = {}
-            self.field_observed_monotonic = {}
-            self._tecel_autostart.clear()
-            self._tecel_timer_observed.clear()
-            self._active_timers.clear()
-            self._timer_phase_veto.clear()
+        self.device_states = {}
+        self.field_observed_at = {}
+        self.field_observed_monotonic = {}
+        self._tecel_autostart.clear()
+        self._tecel_timer_observed.clear()
+        self._active_timers.clear()
+        self._timer_phase_veto.clear()
         self._pending_timers.clear()
         self._extend_veto.clear()
         self._retained_start_baseline.clear()
@@ -1769,33 +1775,13 @@ class RakCarClient:
         websocket, self.websocket = self.websocket, None
         self.connection_id = None
         try:
-            if preserve_telemetry:
-                self._rotation_callback()
-            else:
-                self._disconnect_callback()
+            self._disconnect_callback()
         finally:
             if websocket is not None:
                 try:
-                    await asyncio.wait_for(websocket.close(), 7 if preserve_telemetry else 5)
-                except ConnectionClosed:
+                    await asyncio.wait_for(websocket.close(), 5)
+                except (ConnectionClosed, TimeoutError, OSError, CloudError):
                     pass
-                except (TimeoutError, OSError, CloudError):
-                    if preserve_telemetry:
-                        # An uncertain active socket cannot be replaced with
-                        # another session. Abort its actual transport and wait
-                        # for connection_lost before allowing a reconnect.
-                        transport = getattr(websocket, "transport", None)
-                        wait_closed = getattr(websocket, "wait_closed", None)
-                        try:
-                            if transport is None or not callable(wait_closed):
-                                raise RuntimeError("Closure not verified")
-                            transport.abort()
-                            await asyncio.wait_for(wait_closed(), 2)
-                        except Exception:
-                            self.running = False
-                            self._retaining_rotation = False
-                            self._disconnect_callback()
-                            _LOGGER.warning("Tecel: active session closure not verified; reconnect stopped")
 
     async def run(self):
         """Recover from startup failures and isolate each socket generation."""
@@ -1804,10 +1790,9 @@ class RakCarClient:
             while self.running:
                 started = time.monotonic()
                 retry_after = 0
-                planned = False
                 try:
                     if self.check_auth_validity() or await self.authenticate():
-                        planned = await self._run_session() is True
+                        await self._run_session()
                 except WatchSubscriptionDenied:
                     # Do not keep resending an explicitly refused initial watch.
                     # This is not a claim that the account itself is revoked.
@@ -1833,11 +1818,11 @@ class RakCarClient:
                     _LOGGER.warning("Cloud session ended at stage %s (%s)", self.stage, type(exc).__name__)
                 finally:
                     stable = self._session_discovered and time.monotonic() - started >= 60
-                    await self._disconnect(preserve_telemetry=planned and self.running)
+                    await self._disconnect()
                     self.event_log.add("session_closed", stage=self.stage)
                 if not self.running:
                     break
-                self.reconnect_attempts = 0 if stable or planned else self.reconnect_attempts + 1
+                self.reconnect_attempts = 0 if stable else self.reconnect_attempts + 1
                 delay = min(60, self.reconnect_delay * 2 ** min(self.reconnect_attempts, 4))
                 self.reconnect_count += 1
                 delay = max(retry_after, random.uniform(delay * 0.8, delay))

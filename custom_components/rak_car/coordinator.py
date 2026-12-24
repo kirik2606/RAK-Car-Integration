@@ -271,14 +271,6 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         return key in self.observed_monotonic.get(device_id, {})
 
     @callback
-    def handle_transport_rotation(self):
-        # Preserve the last accepted field/source clocks. The client now reports
-        # command transport unavailable until the fresh economy watch ACK.
-        for device_id in tuple(self._pending):
-            self._flush(device_id)
-        self.async_set_updated_data(self.devices)
-
-    @callback
     def handle_disconnect(self) -> None:
         for timer in self._flushes.values():
             timer.cancel()

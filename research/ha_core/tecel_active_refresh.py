@@ -1,4 +1,4 @@
-"""Actual HA refresh button through production same-socket supervisor.
+"""Actual HA refresh button through production dual-socket supervisor.
 Synthetic Tecel models old cloud cache until a non-economical subscription.
 No provider credentials, network or actual commands.
 """
@@ -28,6 +28,7 @@ async def run(late_command=False):
             self.frames = asyncio.Queue()
             self.closed = False
             self.sent = []
+            self.mode = None
         def emit(self, frame):
             self.frames.put_nowait(json.dumps(frame) + "\x1e")
         def event(self, device_id, **state):
@@ -48,15 +49,20 @@ async def run(late_command=False):
                 self.ack(frame, {"data": {"devices": catalog}})
             elif target == "WatchDevice":
                 mode = frame["arguments"][0]["keep_offline"]
-                order.append(("watch", len(sockets), mode))
-                if mode:
-                    for n in (1, 2):
-                        self.event(n, last_device_exchange_time=old, guard="SafeGuardOn", accum_voltage=12.1)
-                else:
-                    assert frame["arguments"] == [{"device_ids": [1], "keep_offline": False}]
-                    if not late_command:
-                        self.event(1, last_device_exchange_time=datetime.now(timezone.utc).isoformat(),
+                order.append(("watch", sockets.index(self) + 1, mode))
+                if self.mode is None:
+                    self.mode = mode  # Provider latches mode at first watch on a connection.
+                    if mode:
+                        for n in (1, 2):
+                            self.event(n, last_device_exchange_time=old, guard="SafeGuardOn", accum_voltage=12.1)
+                    else:
+                        assert frame["arguments"] == [{"device_ids": [1], "keep_offline": False}]
+                        # An auxiliary frame must never paint the car.
+                        self.event(2, last_device_exchange_time=datetime.now(timezone.utc).isoformat(),
                                    guard="SafeGuardOff")
+                        if not late_command:
+                            sockets[0].event(1, last_device_exchange_time=datetime.now(timezone.utc).isoformat(),
+                                             guard="SafeGuardOff")
                 self.ack(frame)
             elif target == "RequestCachedState":
                 post = [f for f in self.sent if f["target"] == "GuardOff"]
@@ -95,21 +101,22 @@ async def run(late_command=False):
         c._state_callback = coord.handle_device_update
         c._catalog_callback = coord.handle_catalog
         c._disconnect_callback = coord.handle_disconnect
-        c._rotation_callback = coord.handle_transport_rotation
         c.reconnect_delay = .01
         c.check_auth_validity = lambda: True
-        async def connect():
-            assert not sockets or sockets[-1].closed, "Active and economy sockets overlapped"
-            c.websocket = Peer()
-            sockets.append(c.websocket)
-            return True
-        c.connect_websocket = connect
+        async def negotiate(*args, **kwargs):
+            return {"connectionToken": f"synthetic-{len(sockets)+1}"}, {}
+        async def connect(*args, **kwargs):
+            assert len(sockets) < 2, "Unrequested reconnect"
+            peer = Peer()
+            sockets.append(peer)
+            return peer
+        c.http.request = negotiate
+        c.http.connect = connect
         sensor = RakCarSensor(coord, 1, "Fixture", "Test", "battery_voltage", "Battery",
                               "V", SensorDeviceClass.VOLTAGE, None, "accum_voltage",
                               SensorStateClass.MEASUREMENT)
         button = RakCarRefreshButton(coord, 1, "Fixture", "Test")
-        with patch.multiple(transport, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=20 if late_command else .06,
-                            ACTIVE_REFRESH_DRAIN=.03):
+        with patch.multiple(transport, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=20 if late_command else .06):
             worker = asyncio.create_task(c.run())
             try:
                 await until(lambda: c.watch_confirmed and 1 in coord.devices)
@@ -119,8 +126,9 @@ async def run(late_command=False):
                 # not a freshly admitted GetDevices subscription.
                 c._initial_watch_not_before = 0
                 await button.async_press()
+                await until(lambda: any(w[0] == "watch" and w[-1] is False for w in order))
+                assert order[:2] == [("watch", 1, True), ("watch", 2, False)], order
                 if late_command:
-                    await until(lambda: ("watch", 1, False) in order)
                     await asyncio.sleep(18)
                     control = RakCarButton(coord, 1, "Fixture", "Test", "guard_off",
                                            "Disarm", "GuardOff", "mdi:lock-open")
@@ -128,23 +136,24 @@ async def run(late_command=False):
                     await control.async_press()
                     assert coord.devices[1]["guard"] == "SafeGuardOn"
                     await asyncio.sleep(3)  # past original active expiry, before +5 cache
-                    assert len(sockets) == 1 and not sockets[0].closed and c.watch_confirmed
+                    assert len(sockets) == 2 and not sockets[0].closed and sockets[1].closed and c.watch_confirmed
                 await until(lambda: coord.devices.get(1, {}).get("guard") == "SafeGuardOff", timeout=22 if late_command else 4)
-                await until(lambda: len(sockets) == 2 and c.watch_confirmed)
-                assert order[:4] == [("watch", 1, True), ("watch", 1, False), ("closed", 1), ("watch", 2, True)], order
+                await until(lambda: sockets[1].closed)
+                assert order == [("watch", 1, True), ("watch", 2, False), ("closed", 2)], order
+                assert not sockets[0].closed and c.watch_confirmed
                 assert coord.devices[1]["guard"] == "SafeGuardOff", coord.devices[1]
                 assert coord.devices[2]["guard"] == "SafeGuardOn"
                 assert sensor.native_value == 12.1
                 assert sensor.extra_state_attributes["field_observed_at"] == original["field_observed_at"]
                 assert sensor.extra_state_attributes["source_packet_at"] == original["source_packet_at"]
                 assert button.available
-                expected = ["GetDevices", "WatchDevice", "RequestCachedState", "WatchDevice"]
+                expected = ["GetDevices", "WatchDevice", "RequestCachedState"]
                 if late_command:
                     expected += ["GuardOff", "RequestCachedState", "RequestCachedState"]
-                    assert any(e["event"] == "active_refresh_waiting_command" for e in c.event_log.report())
+                assert [f["target"] for f in sockets[1].sent] == ["WatchDevice"]
                 assert [f["target"] for f in sockets[0].sent] == expected
-                print("PASS: late native command -> both reads -> target state -> single socket rotates" if late_command else
-                      "PASS: native HA button -> old cache -> selected active subscription -> real supervisor closes -> economy -> retained observations")
+                print("PASS: late native command -> both reads -> target state -> passive socket preserved" if late_command else
+                      "PASS: native HA button -> old cache -> dedicated active socket -> primary updates -> only auxiliary closes")
             finally:
                 c.stop()
                 worker.cancel()

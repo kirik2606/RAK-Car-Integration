@@ -26,35 +26,51 @@ class TecelRefreshGateway(SourceProjection):
         def event(**fields):
             client.handle_event_object([{"device_id": 42, "device_state": fields}])
 
-        async def send(raw):
+        async def primary_send(raw):
             frame = json.loads(raw.rstrip("\x1e"))
             frames.append(frame)
             if frame["target"] == "RequestCachedState":
                 event(guard="SafeGuardOn", last_device_exchange_time=old)
-            elif frame["target"] == "WatchDevice":
-                assert frame["arguments"] == [{"device_ids": [42], "keep_offline": False}]
-                event(guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
             else:
                 raise AssertionError(frame["target"])
 
         async def close():
             pass
 
-        client.websocket = SimpleNamespace(send=send, close=close)
+        inbox = asyncio.Queue()
+        aux_targets = []
+        async def auxiliary_send(raw):
+            frame = json.loads(raw.rstrip("\x1e"))
+            if "protocol" in frame:
+                inbox.put_nowait("{}\x1e")
+                return
+            assert frame["target"] == "WatchDevice" and frame["arguments"] == [{"device_ids":[42],"keep_offline":False}]
+            aux_targets.append(frame["target"])
+            inbox.put_nowait(json.dumps({"type":3, "invocationId":frame["invocationId"]}) + "\x1e")
+            # Trusted data travels only on the primary; wake emits no state here.
+            await client._handle_record({"type":1, "target":"EventObject", "arguments":[{"device_id":42,
+                "device_state":{"guard":"SafeGuardOff", "last_device_exchange_time":datetime.now(timezone.utc).isoformat()}}]})
+        async def negotiate(*args, **kwargs):
+            return {"connectionToken":"gw-synthetic"}, {}
+        async def connect(*args, **kwargs):
+            return SimpleNamespace(send=auxiliary_send, recv=inbox.get, close=close)
+        client.http.request, client.http.connect = negotiate, connect
+        client.websocket = SimpleNamespace(send=primary_send, close=close)
         event(guard="SafeGuardOn", ignition_switch="EngineOffNoKey", connection_state="Connected",
               last_device_exchange_time=old)
         self.state(42)
         auth = SimpleNamespace(authorized_entry=lambda name: "gateway")
         with patch("custom_components.rak_ha.refresh.active_binding", return_value=True), patch.multiple(
-                car, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=.1, ACTIVE_REFRESH_DRAIN=.03):
+                car, ACTIVE_REFRESH_GRACE=.01, ACTIVE_REFRESH_SECONDS=.1):
             adapter = VehicleRefresh(self.hass)
             self.assertTrue(adapter.available(auth))
             self.assertEqual(await adapter.request(auth), "accepted")
             self.assertEqual(await adapter.request(auth), "deferred")
             async with asyncio.timeout(2):
-                while len(frames) < 2:
+                while not aux_targets:
                     await asyncio.sleep(.01)
-            self.assertEqual([frame["target"] for frame in frames], ["RequestCachedState", "WatchDevice"])
+            self.assertEqual([frame["target"] for frame in frames], ["RequestCachedState"])
+            self.assertEqual(aux_targets, ["WatchDevice"])
             # Older Gateway's shared SourceProjection fixture does not register
             # guard at all. Register the real Car entity explicitly on both.
             guard = RakCarBinarySensor(self.coordinator, 42, "Test vehicle", "Synthetic",

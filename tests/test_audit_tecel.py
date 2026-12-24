@@ -162,10 +162,9 @@ class TecelAudit(IsolatedAsyncioTestCase):
                 self.c._manual_watch_invocation='manual-read'; self.c._manual_cache_device=1
                 await receive('manual-read',neg)
                 self.assertTrue(self.c._manual_cache_failed)
-                self.c._active_invocation='active-watch'; self.c._active_refresh_rejected=False
+                # Active completion is scoped exclusively to the second socket.
                 await receive('active-watch',neg)
-                self.assertTrue(self.c._active_refresh_rejected); self.assertTrue(self.c.watch_confirmed)
-                self.assertFalse(self.c._planned_rotation.is_set())
+                self.assertTrue(self.c.watch_confirmed)
                 self.assertNotIn('active_refresh_ack',[e['event'] for e in self.c.event_log.report()])
         self.c.watch_confirmed=False; self.c.watch_invocation_id='new-watch'
         await receive('new-watch',{'accepted':True}); self.assertTrue(self.c.watch_confirmed)
