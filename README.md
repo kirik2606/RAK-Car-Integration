@@ -26,7 +26,7 @@
 
 [Установка](docs/INSTALLATION.md) · [Миграция](docs/MIGRATION.md) · [Совместимость](docs/COMPATIBILITY.md) · [Архитектура](docs/ARCHITECTURE.md) · [Исторический план](ROADMAP.md) · [Спецификация текущей версии](docs/PRODUCT_SPEC.md) · [Тестирование](docs/TESTING.md) · [Безопасность](SECURITY.md) · [Конфиденциальность](PRIVACY.md).
 
-Установка: Marketplace Home Assistant (или HACS) → пользовательский репозиторий `https://github.com/kirik2606/RAK-Car-Integration`, тип Integration. [Релизы](https://github.com/kirik2606/RAK-Car-Integration/releases). Общий каталог — отдельное одобрение, не обещается автоматически.
+Установка на Home Assistant 2026.12.0 и новее: Настройки → Marketplace → добавление по ссылке `https://github.com/kirik2606/RAK-Car-Integration` ([инструкция Marketplace](https://www.home-assistant.io/integrations/marketplace/#custom-repositories)). Если установка по ссылке не удалась, используйте стабильный ZIP. Присутствие в общем каталоге не требуется.
 
 ## Лицензия
 
