@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timezone
 from typing import Any
 
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
@@ -11,9 +12,9 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, BINARY_SENSOR_TYPES
-from .state_model import binary_value, nested_value, tecel_engine_observation
+from .state_model import binary_value, nested_value, tecel_engine_observation, tecel_engine_measurement_conflict
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import provider_supports_field, register_device_entities
+from .entity_discovery import bind_catalog_names, provider_supports_field, register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up RakCar binary sensor based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities = bind_catalog_names(entry, coordinator, async_add_entities)
 
     def factory(device_info):
         entities = []
@@ -106,7 +108,23 @@ class RakCarBinarySensor(CoordinatorEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self):
         field, _ = self._observation()
-        return self.coordinator.field_attributes(self._device_id, field)
+        attributes = self.coordinator.field_attributes(self._device_id, field)
+        if (self._state_key == "engine_running"
+                and getattr(self.coordinator.client, "command_session_independent", False)
+                and tecel_engine_measurement_conflict(
+                    self.coordinator.devices.get(self._device_id, {}),
+                    self.coordinator.packet_clocks.get(self._device_id, {}))):
+            clocks = self.coordinator.packet_clocks[self._device_id]
+            stamp = clocks["engine_running"][0]
+            attributes = {**attributes, "measurement_conflict": True,
+                          "measurement_conflict_at": stamp.astimezone(timezone.utc).isoformat()}
+            # The conflict first existed locally once both measurements arrived.
+            # Do not use HA publication time as a new observation.
+            if attributes.get("field_observed_at") is None:
+                receipts = [v for v in (clocks["engine_running"][1], clocks["rpm"][1]) if v is not None]
+                if receipts:
+                    attributes["field_observed_at"] = max(receipts).isoformat()
+        return attributes
 
     @property
     def available(self) -> bool:

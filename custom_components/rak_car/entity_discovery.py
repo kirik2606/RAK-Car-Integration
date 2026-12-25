@@ -1,4 +1,6 @@
 """Discover supported entities without additional provider requests."""
+from weakref import WeakValueDictionary
+
 from homeassistant.core import callback
 
 EXTERNAL_ONLY = frozenset({
@@ -59,3 +61,54 @@ def register_device_entities(entry, coordinator, async_add_entities, factory):
     if signature is not None:
         entry.async_on_unload(coordinator.async_add_listener(discover))
     discover()
+
+
+def bind_catalog_names(entry, coordinator, add_entities):
+    """Update provider defaults in place; never recreate or rename a user's entity."""
+    def labels(info):
+        key = str(info["device_id"])
+        return key, (info.get("name") or f"RakCar {key}", info.get("model") or "Unknown")
+
+    if not hasattr(coordinator, "_entity_catalog_names"):
+        members = WeakValueDictionary()
+        previous = dict(map(labels, coordinator.catalog))
+
+        @callback
+        def renamed():
+            for info in coordinator.catalog:
+                key, current = labels(info)
+                prior = previous.get(key)
+                previous[key] = current
+                if prior is None or prior == current:
+                    continue
+                from homeassistant.helpers import device_registry as dr, entity_registry as er
+                name, model = current
+                device_registry = dr.async_get(coordinator.hass)
+                device = device_registry.async_get_device_by_identifier(("rak_car", key), entry.entry_id)
+                if device is not None:
+                    device_registry.async_update_device(device.id, name=name, model=model)
+                uid = f"rak_car_{key}_tracker"
+                registry = er.async_get(coordinator.hass)
+                identifier = registry.async_get_entity_id("device_tracker", "rak_car", uid)
+                record = registry.async_get(identifier) if identifier else None
+                if record and record.config_entry_id == entry.entry_id and record.original_name != name:
+                    registry.async_update_entity(identifier, original_name=name)
+                for entity in list(members.values()):
+                    desc = entity._attr_device_info
+                    if ("rak_car", key) not in desc["identifiers"]:
+                        continue
+                    entity._attr_device_info = {**desc, "name": name, "model": model}
+                    if entity.unique_id == uid:
+                        entity._attr_name = name
+                        if getattr(entity, "hass", None) is not None:
+                            entity.async_write_ha_state()
+        entry.async_on_unload(coordinator.async_add_catalog_listener(renamed))
+        coordinator._entity_catalog_names = members
+    members = coordinator._entity_catalog_names
+
+    @callback
+    def add(entities):
+        for entity in entities:
+            members[entity.unique_id] = entity
+        add_entities(entities)
+    return add

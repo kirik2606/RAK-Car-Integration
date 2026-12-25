@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import stat
 import zipfile
 
@@ -22,6 +23,14 @@ def build(output, version=None, release=False):
         raise ValueError("Invalid documentation URL")
     if hacs.get("filename") != "rak_car.zip" or hacs.get("zip_release") is not True:
         raise ValueError("Invalid Marketplace asset")
+    # Keep every historical stable/RC (including compact pre-release displays).
+    label = manifest["version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:(?:-rc\.|rc)[1-9][0-9]*)?", label):
+        from datetime import date
+        if not re.fullmatch(r"(?:[0-9]{2}|[1-9][0-9]{2,3})\.[0-9]{2}\.[0-9]{2}\.[1-9][0-9]*", label):
+            raise ValueError("Invalid stable calendar version")
+        year, month, day, _ = label.split(".")
+        date(2000 + int(year), int(month), int(day))
     if version is not None and manifest["version"] != version:
         raise ValueError("Manifest/tag mismatch")
     if release:

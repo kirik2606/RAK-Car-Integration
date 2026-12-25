@@ -13,7 +13,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .state_model import coherent_location, nested_value, number_value
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import provider_supports_field, register_device_entities
+from .entity_discovery import bind_catalog_names, provider_supports_field, register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +25,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up RakCar device tracker based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities = bind_catalog_names(entry, coordinator, async_add_entities)
 
     def factory(device_info):
         entities = []

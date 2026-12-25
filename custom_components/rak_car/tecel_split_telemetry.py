@@ -28,7 +28,8 @@ _UNSET = {"unknown", "none", "null", "unavailable", "unrecognized",
           "unsupported", "notsupported", "notavailable", "notinstalled"}
 _LIMITS = {"geo.lat": (-90, 90), "geo.lon": (-180, 180), "fuel_percent": (0, 100),
            "speed": (0,None), "rpm": (0,None), "accum_voltage": (0,None),
-           "fuel_level": (0,None), "geo_ext.gnss_speed": (0,None), "gsm_level": (0,10)}
+           "fuel_level": (0,None), "geo_ext.gnss_speed": (0,None), "gsm_level": (0,10),
+           "route": (0,None), "geo_ext.gnss_sat_used": (0,None), "geo_ext.gnss_azimuth": (0,360)}
 
 
 def known_value(key, value):

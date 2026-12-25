@@ -26,6 +26,7 @@ from .provider_model import (
     starline_activity, starline_activity_fresh, starline_boolean, starline_command_payloads,
     starline_new_timer_sample, starline_obd_v3, starline_state, starline_status,
     starline_timer_sample, with_lock_fallback, zont_command, zont_heater_allowed, zont_start_blocked, zont_state,
+    ZONT_TEMPERATURES, zont_temperature_assignments, zont_temperature_readings,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -183,7 +184,8 @@ class ExternalClient:
                                "_star_guard_activity", "_star_exact_watermarks", "_star_field_packets",
                                "_star_future_packets", "_star_controls", "_star_control_catalog",
                                "_star_control_catalog_until", "_obd", "_obd_v3", "_star_timers",
-                               "_star_timer_history", "_gps_watermarks", "_voltage_watermarks",
+                               "_star_timer_history", "_star_timer_stop", "_gps_watermarks", "_voltage_watermarks",
+                               "_temperature_assignments",
                                "fresh_paths")
                 prior_cache = {name: deepcopy(getattr(self, name)) for name in cache_names
                                if self.provider in {"starline", "zont"} and hasattr(self, name)}
@@ -651,6 +653,13 @@ class ExternalClient:
                 self._guard_refresh_pending.clear()
                 _LOGGER.warning("Provider guard state reconciliation unavailable")
 
+    def _can_use_sibling_measurements(self, key, targets):
+        """Use an ordinary already-returned row only, never expand a request or target."""
+        return (self._running and self._ready and self._manual_telemetry_authorize is None
+                and key in self.records and key not in self.pending
+                and key not in self._guard_refresh_pending
+                and any(k in self.records and monotonic() < p["deadline"] for k, p in targets.items()))
+
     def _apply_guard_read(self, key, guard, before):
         if (guard not in ("SafeGuardOn", "SafeGuardOff")
                 or self.field_observed_monotonic.get(key, {}).get("guard") != before[key]
@@ -772,6 +781,7 @@ class StarlineClient(ExternalClient):
         self._obd_v3 = {}
         self._star_timers = {}
         self._star_timer_history = {}
+        self._star_timer_stop = {}  # Only an accepted stop fences samples from its previous episode.
         self._obd_index = 0
         self._next_obd = 0.0
         self._star_controls = {}
@@ -856,6 +866,12 @@ class StarlineClient(ExternalClient):
                                if packets.get(path) is not None)
         return result
 
+    def _record_timer_stop(self, raw_id, stamp):
+        previous = self._star_timer_history.get(raw_id)
+        self._star_timer_stop[raw_id] = max(self._star_timer_stop.get(raw_id, 0),
+                                             stamp or 0, previous[0] if previous else 0)
+        self._star_timers.pop(raw_id, None)
+
     def _star_merge(self, raw_id, raw, values):
         """Apply each reported field independently; activity is ordering, not measurement."""
         key = self.device_key(raw_id)
@@ -886,6 +902,11 @@ class StarlineClient(ExternalClient):
                             ("etemp", "engine_temp"), ("gsm_lvl", "gsm_level")):
             if wire in raw and raw[wire] is None:
                 patch[field] = None
+        mileage = raw.get("mileage")
+        if "mileage" in raw and (mileage is None or (
+            isinstance(mileage, dict) and "val" in mileage and mileage["val"] is None
+        )):
+            patch["route"] = None
         if "ctemp" not in raw and "mayak_temp" in raw and raw["mayak_temp"] is None:
             patch["inside_temp"] = None
         if "status" in raw and raw["status"] is None:
@@ -989,6 +1010,10 @@ class StarlineClient(ExternalClient):
         for field, value in expanded.items():
             if value is None:
                 state.pop(field, None)
+        if accepted.get("remote_start") is False:
+            # This state made it through per-field ordering. Prefer its own
+            # packet time; account activity is not a measurement timestamp.
+            self._record_timer_stop(raw_id, packets.get("remote_start"))
         if "guard" in accepted and key not in self._native_locks:
             state.pop("central_lock", None)
             state.pop("central_lock_source", None)
@@ -1021,6 +1046,8 @@ class StarlineClient(ExternalClient):
                 now = time()
                 timer = starline_timer_sample(detail, raw_id, now, self.max_observation_age,
                                              previous=self._star_timer_history.get(raw_id))
+                if timer is not None and timer[0] <= self._star_timer_stop.get(raw_id, 0):
+                    timer = None
                 history_sample = self._star_timer_history.get(raw_id)
                 new_session = (self.device_states.get(self.device_key(raw_id), {}).get("remote_start") is False
                                and timer is not None and history_sample is not None
@@ -1036,7 +1063,7 @@ class StarlineClient(ExternalClient):
                       and 0 <= now - detail["data"]["state"]["ts"] <= self.max_observation_age
                       and (raw_id not in self._star_timer_history
                            or detail["data"]["state"]["ts"] >= self._star_timer_history[raw_id][0])):
-                    self._star_timers.pop(raw_id, None)
+                    self._record_timer_stop(raw_id, detail["data"]["state"]["ts"])
                 projected = starline_obd_v3(detail, raw_id, now)
                 if projected is not None:
                     values, stamp = projected
@@ -1177,7 +1204,7 @@ class StarlineClient(ExternalClient):
             self._star_timers.pop(raw_id, None)
         for raw_id in self._star_timer_history.keys() - activity.keys():
             self._star_timer_history.pop(raw_id, None)
-        for table in (self._star_field_activity,self._star_exact_watermarks,
+        for table in (self._star_timer_stop,self._star_field_activity,self._star_exact_watermarks,
                       self._star_field_packets,self._star_future_packets):
             for removed in table.keys()-activity.keys():
                 table.pop(removed)
@@ -1247,6 +1274,25 @@ class StarlineClient(ExternalClient):
             return "stale"
         return reason
 
+    def _star_sibling_measurements(self, key, raw):
+        info, old, commands, source = self.records[key]
+        if str(source) != str(raw.get("device_id")):
+            return
+        # A partial read is not a new account catalog, grant, or confirmation.
+        # Only explicitly delivered ordinary fields enter the sibling's own clock fold.
+        car = raw.get("car_state")
+        car = {k:v for k,v in car.items() if k in ("ign", "ts")} if isinstance(car,dict) else {}
+        patch = {k:v for k,v in raw.items() if k in ("battery","ctemp","etemp","ts_activity")}
+        patch["car_state"] = car
+        values = starline_status(car)
+        for wire, field in (("battery","accum_voltage"),("ctemp","inside_temp"),("etemp","engine_temp")):
+            value = raw.get(wire)
+            if type(value) in (float,int) and float("-inf") < value < float("inf") and (wire != "battery" or value >= 0):
+                values[field] = value
+        snapshot, fresh = self._star_merge(str(source), patch, values)
+        if fresh or snapshot != old:
+            self._publish_one(key, (info, snapshot, commands, source), fresh=fresh)
+
     async def _read_guard_state(self, targets, before):
         # Account cloud state only; no extra OBD or vehicle requests.
         await self._renew()
@@ -1255,7 +1301,11 @@ class StarlineClient(ExternalClient):
             if not isinstance(raw, dict):
                 continue
             key = self.device_key(raw.get("device_id"))
-            if key not in targets or monotonic() >= targets[key]["deadline"] or key not in self.records:
+            if key not in targets:
+                if self._can_use_sibling_measurements(key, targets):
+                    self._star_sibling_measurements(key, raw)
+                continue
+            if monotonic() >= targets[key]["deadline"] or key not in self.records:
                 continue
             activity_valid = starline_activity_fresh(raw, time())
             exact_car = raw.get("car_state")
@@ -1328,6 +1378,7 @@ class StarlineClient(ExternalClient):
         self._obd_v3.clear()
         self._star_timers.clear()
         self._star_timer_history.clear()
+        self._star_timer_stop.clear()
         self._star_controls.clear()
         self._star_activity.clear()
         self._star_guard_activity.clear()
@@ -1408,14 +1459,16 @@ class ZontClient(ExternalClient):
         self.location_device_visible = lambda _key: False  # Configured HA entry only.
         self._gps_watermarks = {}  # Source UTC clocks only, not a route or positions.
         self._voltage_watermarks = {}  # Includes explicit unavailable tombstones.
+        self._temperature_assignments = {}  # Per bound vehicle; omission in an IO delta is not removal.
 
     def _lost(self):
         self._gps_watermarks.clear()
         self._voltage_watermarks.clear()
+        self._temperature_assignments.clear()
         super()._lost()
 
     def publish(self, records, *, fresh=None):
-        for watermarks in (self._gps_watermarks, self._voltage_watermarks):
+        for watermarks in (self._gps_watermarks, self._voltage_watermarks, self._temperature_assignments):
             for key in watermarks.keys() - records.keys():
                 watermarks.pop(key)
         super().publish(records, fresh=fresh)
@@ -1484,13 +1537,25 @@ class ZontClient(ExternalClient):
                    "ignition-state": "ignition_switch", "doors": "doors", "hood": "hood",
                    "trunk": "trunk", "siren": "siren", "balance-value": "balance"}
         clear = {field for wire, field in mapping.items() if wire in io and io[wire] is None and field not in patch}
-        assignments = (raw.get("temperature_conf") or {}).get("assignments") or []
-        temperature = {"cabin":"inside_temp", "engine":"engine_temp", "outside":"outside_temp"}
-        for assignment, sample in zip(assignments, io.get("temperature") or []):
-            if (assignment in temperature and temperature[assignment] not in patch
-                    and (sample is None or isinstance(sample, dict) and "value" in sample
-                         and sample["value"] is None)):
-                clear.add(temperature[assignment])
+        previous, usable = self._temperature_assignments.get(key, ((), True))
+        declared = zont_temperature_assignments(raw)
+        config = raw.get("temperature_conf")
+        if declared is None and (isinstance(config, dict) and "assignments" in config
+                                 or config is not None and not isinstance(config, dict)):
+            # An explicitly malformed replacement might change channel meanings.
+            # Keep the existing labels/measurements, but don't apply positional IO
+            # again until a complete usable declaration restores the mapping.
+            self._temperature_assignments[key] = (previous, False)
+            usable = False
+        elif declared is not None:
+            clear.update(ZONT_TEMPERATURES[role] for i,role in enumerate(previous)
+                         if role in ZONT_TEMPERATURES and (i >= len(declared) or declared[i] != role))
+            previous, usable = self._temperature_assignments[key] = (declared, True)
+        for path, value in zont_temperature_readings(previous if usable else (), io).items():
+            if value is None:
+                clear.add(path)
+            else:
+                patch[path] = value
         gsm = io.get("gsm-state")
         if isinstance(gsm, dict):
             for wire, field in (("operator", "sim_1_vendor"), ("level", "gsm_level")):
@@ -1667,6 +1732,24 @@ class ZontClient(ExternalClient):
         self.fresh_paths = fresh_paths
         return records
 
+    def _zont_sibling_measurements(self, key, raw):
+        info, old, commands, source = self.records[key]
+        if str(raw.get("id",raw.get("device_id"))) != str(source):
+            return
+        io = raw.get("io")
+        if not isinstance(io,dict):
+            return
+        ordinary = {k:v for k,v in io.items() if k in ("engine-state","temperature")}
+        patch = {"io":ordinary}
+        if "temperature_conf" in raw:
+            patch["temperature_conf"] = raw["temperature_conf"]
+        snapshot, fresh = self._merge_zont_io(key, patch, zont_state(patch, None))
+        for name in ("accum_voltage", "geo"):
+            if name in old:
+                snapshot[name] = old[name]
+        if fresh or snapshot != old:
+            self._publish_one(key, (info, snapshot, commands, source), fresh=fresh)
+
     async def _read_guard_state(self, targets, before):
         # The existing account IO read also contains independent useful fields.
         result = await self._request("POST", "devices", json={"load_io": True})
@@ -1674,7 +1757,11 @@ class ZontClient(ExternalClient):
             if not isinstance(raw, dict):
                 continue
             key = self.device_key(raw.get("id", raw.get("device_id")))
-            if key not in targets or monotonic() >= targets[key]["deadline"] or key not in self.records:
+            if key not in targets:
+                if self._can_use_sibling_measurements(key, targets):
+                    self._zont_sibling_measurements(key, raw)
+                continue
+            if monotonic() >= targets[key]["deadline"] or key not in self.records:
                 continue
             info, old, commands, source = self.records[key]
             if str(raw.get("id", raw.get("device_id"))) != str(source):

@@ -203,7 +203,9 @@ def starline_state(device):
     car = device.car_state if isinstance(device.car_state, dict) else {}
     for key, attr in {"accum_voltage": "battery_level", "inside_temp": "temp_inner",
                       "engine_temp": "temp_engine"}.items():
-        put(out, key, num(getattr(device, attr, None)))
+        value = num(getattr(device, attr, None))
+        if value is not None and (key != "accum_voltage" or value >= 0):
+            out[key] = value
     put(out, "connection_state", boolean(device.online, "Connected", "Disconnected"))
     put(out, "guard", boolean(starline_boolean(car.get("arm")), "SafeGuardOn", "SafeGuardOff"))
     out.update(starline_status(car))
@@ -215,9 +217,13 @@ def starline_state(device):
     if device.position:
         coordinates(out, device.position.get("x"), device.position.get("y"))
         if "sat_qty" in device.position:
-            put(out, "geo_ext", {"gnss_sat_used": num(device.position.get("sat_qty"))})
-    if device.mileage:
-        put(out, "route", num(device.mileage.get("val")))
+            sat = num(device.position.get("sat_qty"))
+            if sat is not None and sat >= 0:
+                out["geo_ext"] = {"gnss_sat_used": sat}
+    if isinstance(device.mileage, dict):
+        mileage = num(device.mileage.get("val"))
+        if mileage is not None and mileage >= 0:
+            out["route"] = mileage
     if device.balance:
         put(out, "balance", {key: device.balance[key] for key in ("value", "currency")
                              if key in device.balance})
@@ -280,6 +286,43 @@ def pandora_state(device, flags):
 def zont_firmware(device):
     version = device.get("firmware_version")
     return version[1] if isinstance(version, list) and len(version) >= 2 and type(version[1]) is int and version[1] >= 0 else None
+
+
+ZONT_TEMPERATURES = {"cabin":"inside_temp", "engine":"engine_temp", "outside":"outside_temp"}
+
+
+def zont_temperature_assignments(device):
+    """None means no usable declaration, () an explicit empty mapping."""
+    if "temperature_conf" not in device:
+        return None
+    conf = device["temperature_conf"]
+    if conf is None:
+        return ()
+    if not isinstance(conf, dict) or "assignments" not in conf:
+        return None
+    slots = conf["assignments"]
+    if slots is None:
+        return ()
+    if isinstance(slots, list) and all(x is None or isinstance(x, str) for x in slots):
+        return tuple(slots)
+    return None
+
+
+def zont_temperature_readings(slots, io):
+    out = {}
+    samples = io.get("temperature")
+    if not slots or not isinstance(samples, list):
+        return out
+    for slot, sample in zip(slots, samples):
+        path = ZONT_TEMPERATURES.get(slot)
+        if path is None:
+            continue
+        if sample is None or (isinstance(sample, dict) and
+                (sample.get("state") == "disconnected" or "value" in sample and sample["value"] is None)):
+            out[path] = None
+        elif isinstance(sample, dict) and sample.get("state") == "ok":
+            put(out, path, num(sample.get("value")))
+    return out
 
 
 def zont_state(device, online):
@@ -345,12 +388,8 @@ def zont_state(device, online):
     # Siren is not necessarily a vehicle alarm; retain a distinct state.
     if type(io.get("siren")) is bool:
         out["siren"] = io["siren"]
-    assignments = (device.get("temperature_conf") or {}).get("assignments") or []
-    readings = io.get("temperature") or []
-    keys = {"cabin": "inside_temp", "engine": "engine_temp", "outside": "outside_temp"}
-    for assignment, reading in zip(assignments, readings):
-        if assignment in keys and isinstance(reading, dict) and reading.get("state") == "ok":
-            put(out, keys[assignment], num(reading.get("value")))
+    assignments = zont_temperature_assignments(device)
+    out.update({k:v for k,v in zont_temperature_readings(assignments, io).items() if v is not None})
     gsm = io.get("gsm-state") or {}
     level = num(gsm.get("level"))
     if level is not None and 0 <= level <= 31:
@@ -420,8 +459,10 @@ def latest_zont_voltage_sample(response, now, max_age=660):
         stamp = current
         voltage = num(raw)
         # A dated explicit null is an unavailable sample, not absent history.
-        latest = ((stamp, None) if raw is None else
-                  (stamp, voltage) if voltage is not None and voltage >= 0 else None)
+        # Delta decoding still uses every valid clock. An invalid measurement
+        # has no evidentiary value and cannot replace the last valid/null row.
+        if (raw is None or voltage is not None and voltage >= 0) and 0 <= now - stamp <= max_age:
+            latest = (stamp, voltage)
     if latest is None or not 0 <= now - latest[0] <= max_age:
         return None
     return latest

@@ -14,7 +14,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .const import DOMAIN, BUTTON_TYPES
 from .coordinator import RakCarDataUpdateCoordinator
-from .entity_discovery import provider_supports_command, register_device_entities
+from .entity_discovery import bind_catalog_names, provider_supports_command, register_device_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,6 +26,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up RakCar button based on a config entry."""
     coordinator: RakCarDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities = bind_catalog_names(entry, coordinator, async_add_entities)
 
     # Remove only the duplicate identities introduced in RC7/RC8.
     registry = er.async_get(hass)

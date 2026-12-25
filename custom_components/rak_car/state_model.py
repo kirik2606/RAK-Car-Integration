@@ -60,6 +60,16 @@ def tecel_engine_running(value):
     return None
 
 
+def tecel_engine_measurement_conflict(state, packets):
+    """Report only a contradiction between known measurements of the same packet."""
+    explicit = binary_value("engine_running", state.get("engine_running"))
+    rpm = number_value(state.get("rpm"), minimum=0)
+    engine_packet = packets.get("engine_running", (None,))[0]
+    rpm_packet = packets.get("rpm", (None,))[0]
+    return (explicit is not None and rpm is not None and engine_packet is not None
+            and rpm_packet == engine_packet and (rpm > 0) != explicit)
+
+
 def tecel_engine_observation(state, observed, packets=None):
     """Choose an actual running-state observation and its original field."""
     explicit = binary_value("engine_running", state.get("engine_running"))
@@ -70,7 +80,7 @@ def tecel_engine_observation(state, observed, packets=None):
         engine_packet = packets.get("engine_running", (None,))[0]
         rpm_packet = packets.get("rpm", (None,))[0]
         if engine_packet is not None and rpm_packet is not None:
-            if rpm_packet == engine_packet and (rpm > 0) != explicit:
+            if tecel_engine_measurement_conflict(state, packets):
                 # The provider has not distinguished the physical evidence;
                 # a button ACK, or which sibling arrived last, cannot settle it.
                 return "engine_running", None
@@ -284,9 +294,9 @@ def binary_value(key, value):
     if key == "connection_state":
         return True if value == "Connected" else False if value in {"Disconnected", "ConnectFailed", "WaitingForConnect"} else None
     if key == "guard":
-        return value != "SafeGuardOff"
+        return True if value in ("SafeGuardOn", "SafeGuardOnWithEngine") else False if value == "SafeGuardOff" else None
     if key == "alarm":
-        return value != "Off"
+        return True if value == "On" else False if value == "Off" else None
     if key == "ignition_switch":
         if value in ("EngineOn", "EngineStarted"):
             return True

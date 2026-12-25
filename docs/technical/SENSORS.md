@@ -52,7 +52,7 @@
 
 ## 3. Бинарные датчики (binary_sensor)
 
-В таблице приведено фактическое преобразование rc.6, включая унаследованную широкую интерпретацию некоторых строк. Пустое, Unknown, None, Null, Unavailable, Unrecognized и значения другого типа возвращают неизвестное состояние. Для `guard`, `alarm`, `ignition_switch` неизвестная новая непустая строка может интерпретироваться как on, поэтому такие признаки нельзя использовать как независимое доказательство безопасности.
+Значения без известного соответствия не доказывают включение охраны или тревогу. В частности, Unsupported, NotInstalled, NotAvailable и NotSupported не означают «включено». Старое правило rc.6, трактовавшее почти любую непустую строку как on, для охраны и тревоги больше не применяется. Показания не подтверждают физический результат команды сами по себе.
 
 | Суффикс | Имя в HA | Поле TECEL | Класс HA | Преобразование |
 |---|---|---|---|---|
@@ -64,8 +64,8 @@
 | `hood` | Hood | `hood` | door | Open → on, Close → off |
 | `central_lock` | Central Lock | `central_lock` | lock | Open → on (разблокировано), Close → off (заблокировано) |
 | `connection` | Connection | `connection_state` | connectivity | Connected → on; Disconnected, ConnectFailed, WaitingForConnect → off |
-| `guard` | Guard | `guard` | — | SafeGuardOff → off; другие непустые строки, кроме известных заглушек, → on |
-| `alarm` | Alarm | `alarm` | safety | Off → off; другие непустые строки, кроме известных заглушек, → on |
+| `guard` | Guard | `guard` | — | SafeGuardOff → off; SafeGuardOn или SafeGuardOnWithEngine → on; остальные → неизвестно |
+| `alarm` | Alarm | `alarm` | safety | Off → off; On → on; остальные → неизвестно |
 | `ignition` | Ignition | `ignition_switch` | running | EngineOffNoKey / EngineOff → off; EngineOn / EngineStarted → on; ACC и нераспознанные строки → unknown |
 | `parking_brake` | Parking Brake | `parking_brake` | problem | On → on, Off → off |
 | `gps` | GPS | `geo.gps_state` | — | Actual → on, иная непустая строка без заглушек → off |

@@ -91,6 +91,17 @@ async def run():
             assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_101_sim2_balance") is None
             assert registry.async_get_entity_id("sensor", "rak_car", "rak_car_202_sim2_balance") is None
             first = FakeClient.instances[0]
+            tracker = registry.async_get_entity_id("device_tracker", "rak_car", "rak_car_101_tracker")
+            registry.async_update_entity(tracker, name="Owner alias")
+            first.devices[0].update(name="Renamed car", model="Updated model")
+            first.catalog_callback(first.devices)
+            await hass.async_block_till_done()
+            registered = registry.async_get(tracker)
+            device = dr.async_get(hass).async_get_device_by_identifier(("rak_car", "101"), one.entry_id)
+            assert registered.original_name == "Renamed car" and registered.name == "Owner alias"
+            assert registered.unique_id == "rak_car_101_tracker"
+            assert (device.name, device.model) == ("Renamed car", "Updated model")
+
             from datetime import datetime, timezone
             from time import monotonic
             sim = {"is_dual_sim": True, "sim_2_is_plugged": True, "balance_sim2": {"value": -1.5, "currency": "RUB"}, "sim_2_vendor": "Synthetic", "gsm_level_sim2": 4}
