@@ -2,6 +2,7 @@
 import asyncio
 from datetime import datetime, timezone, timedelta
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import main
 from unittest.mock import patch
@@ -10,6 +11,7 @@ from test_bound_car_projection import SourceProjection
 from custom_components.rak_car import client as car
 from custom_components.rak_car.binary_sensor import RakCarBinarySensor
 from custom_components.rak_car.const import BINARY_SENSOR_TYPES
+from custom_components.rak_ha import refresh as gateway_refresh
 from custom_components.rak_ha.refresh import VehicleRefresh
 
 
@@ -64,8 +66,18 @@ class TecelRefreshGateway(SourceProjection):
                 car, ACTIVE_REFRESH_SECONDS=.25, ACTIVE_REFRESH_CHECK=.01):
             adapter = VehicleRefresh(self.hass)
             self.assertTrue(adapter.available(auth))
+            # The pinned 2.0.17+ Gateway forwards each authorized explicit
+            # refresh so Car can reset the 30-second idle timer; pre-2.0.17
+            # Gateway intentionally defers a repeated request. Determine the
+            # expectation from the checked-out release manifest, not from the
+            # method under test: losing or wrongly gaining opt-in must fail.
+            manifest = Path(gateway_refresh.__file__).with_name("manifest.json")
+            gateway_version = json.loads(manifest.read_text(encoding="utf-8"))["version"]
+            expect_reset = tuple(map(int, gateway_version.split("."))) >= (2, 0, 17)
+            self.assertIs(getattr(adapter, "resets_idle", lambda _: False)(auth), expect_reset,
+                          f"Gateway {gateway_version}: native Tecel wake-window admission")
             self.assertEqual(await adapter.request(auth), "accepted")
-            self.assertEqual(await adapter.request(auth), "deferred")
+            self.assertEqual(await adapter.request(auth), "accepted" if expect_reset else "deferred")
             async with asyncio.timeout(2):
                 while not aux_targets or not frames:
                     await asyncio.sleep(.01)
