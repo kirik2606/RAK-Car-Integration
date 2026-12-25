@@ -2,7 +2,7 @@
 
 <img src="custom_components/rak_car/brand/icon.png" alt="RAK" width="96">
 
-Независимая пользовательская интеграция Home Assistant для автомобильной телеметрии и разрешённых владельцем команд через облачный сервис. Часть экосистемы RAK; устанавливается отдельно от [RAK HA Integration](https://github.com/kirik2606/RAK-HA-Integration).
+Независимая пользовательская интеграция Home Assistant для автомобильной телеметрии и разрешённых владельцем команд через облачные сервисы Призрак (Tecel), Pandora, StarLine и ZONT. Часть экосистемы RAK; устанавливается отдельно от [RAK HA Integration](https://github.com/kirik2606/RAK-HA-Integration).
 
 **[Скачать rak_car.zip из последнего стабильного выпуска](https://github.com/kirik2606/RAK-Car-Integration/releases/latest)** (ZIP, описание выпуска и контрольная сумма находятся на этой странице) · [Инструкция по установке](docs/INSTALLATION.md).
 
@@ -24,9 +24,9 @@
 
 ## Документация
 
-[Установка](docs/INSTALLATION.md) · [Миграция](docs/MIGRATION.md) · [Совместимость](docs/COMPATIBILITY.md) · [Архитектура](docs/ARCHITECTURE.md) · [Исторический план](ROADMAP.md) · [Тестирование](docs/TESTING.md) · [Безопасность](SECURITY.md) · [Конфиденциальность](PRIVACY.md).
+[Установка](docs/INSTALLATION.md) · [Миграция](docs/MIGRATION.md) · [Совместимость](docs/COMPATIBILITY.md) · [Архитектура](docs/ARCHITECTURE.md) · [Исторический план](ROADMAP.md) · [Спецификация текущей версии](docs/PRODUCT_SPEC.md) · [Тестирование](docs/TESTING.md) · [Безопасность](SECURITY.md) · [Конфиденциальность](PRIVACY.md).
 
-Установка: Settings → Marketplace → пользовательский репозиторий `https://github.com/kirik2606/RAK-Car-Integration`, тип Integration. [Релизы](https://github.com/kirik2606/RAK-Car-Integration/releases). Общий каталог — отдельное одобрение, не обещается автоматически.
+Установка: Marketplace Home Assistant (или HACS) → пользовательский репозиторий `https://github.com/kirik2606/RAK-Car-Integration`, тип Integration. [Релизы](https://github.com/kirik2606/RAK-Car-Integration/releases). Общий каталог — отдельное одобрение, не обещается автоматически.
 
 ## Лицензия
 
