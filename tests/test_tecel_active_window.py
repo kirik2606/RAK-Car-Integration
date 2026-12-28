@@ -27,7 +27,8 @@ class ActiveWindow(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(client_module, "time", SimpleNamespace(monotonic=lambda: self.now)))
         self.enterContext(patch.multiple(client_module, ACTIVE_REFRESH_SECONDS=30,
                                        ACTIVE_ACK_TIMEOUT=.05, ACTIVE_REFRESH_CHECK=.01,
-                                       ACTIVE_RETRY_DELAY=.01, ACTIVE_SETUP_TIMEOUT=.05))
+                                       ACTIVE_RETRY_DELAY=.01, ACTIVE_SETUP_TIMEOUT=.05,
+                                       MANUAL_WATCH_SETUP_WAIT=.02, MANUAL_WATCH_DATA_WAIT=.02))
         async def negotiate(*args, **kwargs):
             self.negotiate_count += 1
             return {"connectionToken":"test"}, {}

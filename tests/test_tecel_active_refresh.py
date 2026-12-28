@@ -46,11 +46,11 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.c.devices = [{"device_id": n, "possible_commands": ["GuardOn", "GuardOff"]} for n in (1, 2)]
         self.c.watch_confirmed = self.c._session_discovered = self.c.running = True
         self.old = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
-        self.event(1, guard="SafeGuardOn", accum_voltage=12.1, last_device_exchange_time=self.old)
+        self.event(1, guard="SafeGuardOn", ignition_switch="EngineOff", accum_voltage=12.1, last_device_exchange_time=self.old)
         self.event(2, guard="SafeGuardOn", last_device_exchange_time=self.old)
         self.settings = patch.multiple(client_module, ACTIVE_REFRESH_SECONDS=.06,
                                        ACTIVE_ACK_TIMEOUT=.035, ACTIVE_REFRESH_CHECK=.005,
-                                       ACTIVE_RETRY_DELAY=.01)
+                                       ACTIVE_RETRY_DELAY=.01, MANUAL_WATCH_SETUP_WAIT=.01, MANUAL_WATCH_DATA_WAIT=.01)
         self.settings.start()
 
     async def asyncTearDown(self):
@@ -71,6 +71,84 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.s.sent[0]["target"], "RequestCachedState")
         await self.c._handle_record({"type": 3, "invocationId": self.s.sent[0]["invocationId"]})
         await asyncio.sleep(.025)
+
+    async def test_issue13_primary_snapshot_from_active_watch_needs_no_cache_rpc(self):
+        normal_send = self.aux.send
+        async def send(value):
+            await normal_send(value)
+            if json.loads(value.rstrip("\x1e")).get("target") == "WatchDevice":
+                # Simulate the full-status fan-out on the primary socket.
+                self.event(1, guard="SafeGuardOn", accum_voltage=12.1, last_device_exchange_time=self.old)
+                self.event(1, ignition_switch="EngineOff", last_device_exchange_time=self.old)
+        self.aux.send = send
+        before = self.c.field_observed_at[1].copy()
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        await asyncio.sleep(.025)
+        self.assertEqual(len(self.active_frames()), 1)
+        self.assertEqual(self.s.sent, [])
+        self.assertEqual(self.c.field_observed_at[1], before)
+        self.assertFalse(self.s.closed)
+
+    async def test_issue13_reuse_uses_primary_receipt_without_new_watch(self):
+        normal_send = self.aux.send
+        async def send(value):
+            await normal_send(value)
+            if json.loads(value.rstrip("\x1e")).get("target") == "WatchDevice":
+                self.event(1, guard="SafeGuardOn", ignition_switch="EngineOff", last_device_exchange_time=self.old)
+        self.aux.send = send
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        await asyncio.sleep(.005)
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "reused")
+        self.event(1, guard="SafeGuardOn", ignition_switch="EngineOff", last_device_exchange_time=self.old)
+        self.assertIsNone(self.c._manual_watch_task)
+        self.assertEqual(len(self.active_frames()), 1)
+        self.assertFalse(self.s.sent)
+
+    async def test_issue13_reuse_confirmed_delivered_window_only_resets_timer(self):
+        normal_send = self.aux.send
+        async def send(value):
+            await normal_send(value)
+            if json.loads(value.rstrip("\x1e")).get("target") == "WatchDevice":
+                self.event(1, guard="SafeGuardOn", ignition_switch="EngineOff", last_device_exchange_time=self.old)
+        self.aux.send = send
+        with patch.object(client_module, "ACTIVE_REFRESH_SECONDS", .2):
+            self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+            await self.c._manual_watch_task
+            await asyncio.sleep(.005)
+            self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "reused")
+            # No new WatchDevice, no new initial status packet is expected.
+            await asyncio.sleep(.035)
+            self.assertEqual(len(self.active_frames()), 1)
+            self.assertFalse(self.s.sent)
+
+    async def test_issue13_one_status_is_not_a_complete_refresh(self):
+        normal_send = self.aux.send
+        async def send(value):
+            await normal_send(value)
+            if json.loads(value.rstrip("\x1e")).get("target") == "WatchDevice":
+                self.event(1, guard="SafeGuardOn", last_device_exchange_time=self.old)
+        self.aux.send = send
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        self.assertEqual([x["target"] for x in self.s.sent], ["RequestCachedState"])
+
+    async def test_issue13_missing_valid_selected_status_falls_back_once(self):
+        normal_send = self.aux.send
+        async def send(value):
+            await normal_send(value)
+            if json.loads(value.rstrip("\x1e")).get("target") == "WatchDevice":
+                self.event(2, guard="SafeGuardOn", last_device_exchange_time=self.old)
+                self.event(1, connection_state="Connected", accum_voltage=-999,
+                           last_device_exchange_time=self.old)
+                self.event(1, accum_voltage="unknown", last_device_exchange_time=self.old)
+        self.aux.send = send
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        self.assertEqual([x["target"] for x in self.s.sent], ["RequestCachedState"])
+        self.assertEqual(self.s.sent[0]["arguments"], [{"device_id": 1}])
+        self.assertEqual(len(self.active_frames()), 1)
 
     async def test_stale_cache_uses_distinct_authenticated_socket_only_selected_vehicle(self):
         old_receipt = self.c.field_observed_at[1]["accum_voltage"]
@@ -371,10 +449,12 @@ class ActiveRefresh(unittest.IsolatedAsyncioTestCase):
             if '"WatchDevice"' in value:
                 # The two connections are independent. Fresh primary data can
                 # arrive as the wake send finishes, before its own completion.
-                self.event(1, guard="SafeGuardOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
+                self.event(1, guard="SafeGuardOff", ignition_switch="EngineOff", last_device_exchange_time=datetime.now(timezone.utc).isoformat())
         self.aux.send = send
         self.watch_reply = {"statusCode":403}
-        await self.manual()
+        self.assertEqual(await self.c.async_request_vehicle_refresh(1, lambda: True), "accepted")
+        await self.c._manual_watch_task
+        self.assertFalse(self.s.sent)  # Primary status arrived independently of the refusal.
         await asyncio.sleep(.075)
         self.assertTrue(self.c._active_denied)
         self.assertFalse(self.s.closed)

@@ -62,7 +62,7 @@ async def run(late_command=False):
                                    guard="SafeGuardOff")
                         if not late_command:
                             sockets[0].event(1, last_device_exchange_time=datetime.now(timezone.utc).isoformat(),
-                                             guard="SafeGuardOff")
+                                             guard="SafeGuardOff", ignition_switch="EngineOff")
                 self.ack(frame)
             elif target == "RequestCachedState":
                 post = [f for f in self.sent if f["target"] == "GuardOff"]
@@ -116,7 +116,8 @@ async def run(late_command=False):
                               "V", SensorDeviceClass.VOLTAGE, None, "accum_voltage",
                               SensorStateClass.MEASUREMENT)
         button = RakCarRefreshButton(coord, 1, "Fixture", "Test")
-        with patch.multiple(transport, ACTIVE_REFRESH_SECONDS=20 if late_command else 1.0, ACTIVE_REFRESH_CHECK=.01):
+        with patch.multiple(transport, ACTIVE_REFRESH_SECONDS=20 if late_command else 1.0, ACTIVE_REFRESH_CHECK=.01,
+                            MANUAL_WATCH_SETUP_WAIT=.25, MANUAL_WATCH_DATA_WAIT=.25):
             worker = asyncio.create_task(c.run())
             try:
                 await until(lambda: c.watch_confirmed and 1 in coord.devices)
@@ -148,13 +149,13 @@ async def run(late_command=False):
                 assert sensor.extra_state_attributes["field_observed_at"] == original["field_observed_at"]
                 assert sensor.extra_state_attributes["source_packet_at"] == original["source_packet_at"]
                 assert button.available
-                expected = ["GetDevices", "WatchDevice", "RequestCachedState"]
+                expected = ["GetDevices", "WatchDevice"]
                 if late_command:
-                    expected += ["GuardOff", "RequestCachedState", "RequestCachedState"]
+                    expected += ["RequestCachedState", "GuardOff", "RequestCachedState", "RequestCachedState"]
                 assert [f["target"] for f in sockets[1].sent] == ["WatchDevice"]
                 assert [f["target"] for f in sockets[0].sent] == expected
                 print("PASS: late native command -> both reads -> target state -> passive socket preserved" if late_command else
-                      "PASS: native HA button -> old cache -> dedicated active socket -> primary updates -> only auxiliary closes")
+                      "PASS: native HA button -> dedicated active socket without redundant cache -> primary updates -> only auxiliary closes")
             finally:
                 c.stop()
                 worker.cancel()

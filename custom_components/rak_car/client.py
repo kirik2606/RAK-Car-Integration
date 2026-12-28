@@ -37,6 +37,8 @@ ACTIVE_SETUP_TIMEOUT = 10
 ACTIVE_REFRESH_CHECK = .25
 ACTIVE_RETRY_DELAY = 1
 ACTIVE_REFRESH_ATTEMPTS = 3
+MANUAL_WATCH_SETUP_WAIT = 10
+MANUAL_WATCH_DATA_WAIT = 5
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,8 @@ class ActiveRefreshWindow:
     acknowledged: bool = False
     attempts: int = 0
     reopen: bool = False
+    watch_sent: asyncio.Event = field(default_factory=asyncio.Event)
+    status_fields: set = field(default_factory=set)
 
 
 class WatchSubscriptionDenied(ProtocolError):
@@ -195,6 +199,8 @@ class RakCarClient:
         self._manual_watch_task = None
         self._manual_watch_invocation = None
         self._cache_windows = {}
+        self._watch_replays = {}
+        self._manual_delivery = None
         self._split = {}
         self._manual_watch_replay_until = 0.0
         self._command_watch_replay_until = 0.0
@@ -430,6 +436,12 @@ class RakCarClient:
         # read gate; it must not wait for a cached response or a prior post
         # command plan. Existing confirmed selected-car wakes just renew.
         wake = self._queue_active_refresh(device_id, socket, authorize)
+        window = self._active_refreshes.get(device_id) if wake else None
+        if (wake == "reused" and window is not None
+                and window.status_fields == {"guard", "ignition_switch"}):
+            # This exact Watch already delivered both headline states. A
+            # renewed idle window is not a new subscription or a new snapshot.
+            return wake
         if (self._manual_watch_task is not None or
                 (self._manual_watch_invocation is not None and now < self._manual_watch_replay_until)):
             return wake or ("reused" if self._manual_cache_device == device_id else "deferred")
@@ -438,12 +450,34 @@ class RakCarClient:
                 or self.watch_invocation_id is not None or self._busy_devices):
             return wake or "deferred"
         self._manual_cache_device = device_id
-        self._manual_watch_task = asyncio.create_task(self._run_manual_watch(device_id, socket, watched, authorize))
+        delivery = asyncio.Event() if window is not None else None
+        if delivery is not None:
+            self._manual_delivery = (device_id, socket, delivery)
+        self._manual_watch_task = asyncio.create_task(self._run_manual_watch(
+            device_id, socket, watched, authorize, window=window, delivery=delivery))
         return wake or "accepted"
 
-    async def _run_manual_watch(self, device_id, socket, watched, authorize):
+    async def _run_manual_watch(self, device_id, socket, watched, authorize, *, window=None, delivery=None):
         try:
             async with self._manual_watch_lock:
+                # Tecel #13: WatchDevice broadcasts the cached snapshot itself.
+                # Give the selected primary subscription time to receive useful
+                # data; only a missed delivery needs a separate cached read.
+                if window is not None and delivery is not None:
+                    try:
+                        async with asyncio.timeout(MANUAL_WATCH_SETUP_WAIT):
+                            await window.watch_sent.wait()
+                    except TimeoutError:
+                        pass
+                    if window.watch_sent.is_set():
+                        try:
+                            async with asyncio.timeout(MANUAL_WATCH_DATA_WAIT):
+                                await delivery.wait()
+                        except TimeoutError:
+                            pass
+                    if delivery.is_set():
+                        self.event_log.add("manual_watch_push_received")
+                        return
                 if (self.websocket is not socket or device_id in self._cache_denied_devices
                         or not self.vehicle_refresh_supported(device_id)
                         or watched != tuple(d["device_id"] for d in self.devices)
@@ -473,7 +507,15 @@ class RakCarClient:
             self._manual_watch_invocation = None
             _LOGGER.debug("Manual watch unavailable (%s)", type(exc).__name__)
         finally:
+            if self._manual_delivery is not None and self._manual_delivery[2] is delivery:
+                self._manual_delivery = None
             self._manual_watch_task = None
+
+    def _read_replay(self, device_id):
+        # Active WatchDevice itself can replay cached values, separately from
+        # explicit read quotas. Do not extend the post-command read cooldown.
+        return max(self._cache_windows.get(device_id, (0, None)),
+                   self._watch_replays.get(device_id, (0, None)), key=lambda window: window[0])
 
     @staticmethod
     def _transport_open(socket):
@@ -637,6 +679,10 @@ class RakCarClient:
             invocation = "1"  # This is a new, distinct socket.
             async with asyncio.timeout(budget()):
                 self.event_log.add("active_refresh_sent")
+                if "manual" in window.intents:
+                    self._watch_replays[device_id] = (time.monotonic() + 10, datetime.now(timezone.utc))
+                window.status_fields.clear()
+                window.watch_sent.set()
                 await auxiliary.send(json.dumps({"type": 1, "invocationId": invocation,
                     "target": "WatchDevice", "arguments": [
                         {"device_ids": [device_id], "keep_offline": False}]}) + "")
@@ -701,6 +747,7 @@ class RakCarClient:
             self.event_log.add("active_refresh_uncertain")
         finally:
             window.acknowledged = False
+            window.watch_sent.clear()
             if auxiliary is not None:
                 try:
                     await asyncio.wait_for(auxiliary.close(), 5)
@@ -958,7 +1005,7 @@ class RakCarClient:
     def _observe_active_timer(self, device_id, patch, phase, exchange, now, received, previous):
         prior = self._active_timers.get(device_id)
         raw = remote_start_whole(patch.get("autolaunch_remaining_time"), 1440)
-        until, read_at = self._cache_windows.get(device_id, (0, None))
+        until, read_at = self._read_replay(device_id)
         repeated_watch = received < until
         replay = repeated_watch or received < self._initial_watch_not_before
         stamped = exchange is not None and 0 <= (now-exchange).total_seconds() < TECEL_PHASE_AGE
@@ -1212,7 +1259,7 @@ class RakCarClient:
             transitioned = True
         else:
             return  # No proven target field for a transient action such as parking search.
-        replay = received < max(self._initial_watch_not_before, self._cache_windows.get(device_id,(0,))[0])
+        replay = received < max(self._initial_watch_not_before, self._read_replay(device_id)[0])
         ordered = (exchange is not None and plan.wall < exchange <= now
                    and (plan.source is None or exchange > plan.source))
         ordinary_transition = exchange is None and not replay and transitioned and plan.count == 0
@@ -1406,6 +1453,27 @@ class RakCarClient:
             if group:
                 group.cancel()
             return
+        # A partial sensor event or ACK is not sufficient. During the bounded
+        # refresh collect the two known headline states, including duplicates
+        # and split frames, without treating this as proof of all telemetry.
+        pending = self._manual_delivery
+        active = self._active_refreshes.get(device_id)
+        if (active is not None and active.primary is self.websocket and active.watch_sent.is_set()
+                and (source_at is None or previous_at is None or source_at >= previous_at)):
+            for k, valid in (("guard", patch.get("guard") in (
+                    "SafeGuardOn", "SafeGuardOff", "SafeGuardOnWithEngine")),
+                    ("ignition_switch", tecel_engine_running(patch.get("ignition_switch")) is not None)):
+                if k not in patch:
+                    continue
+                if (valid and (k not in split.values or split.values[k] == patch[k]
+                        or source_at is not None and (split.clocks.get(k) is None or source_at > split.clocks[k])
+                        or source_at is None and not self._manual_start_replay_window(device_id, time.monotonic()))):
+                    active.status_fields.add(k)
+                else:
+                    active.status_fields.discard(k)
+            if (pending is not None and pending[0] == device_id and pending[1] is self.websocket
+                    and active.status_fields == {"guard", "ignition_switch"}):
+                pending[2].set()
         # Equal-time conflicts on the same field can add a veto, even if an
         # unrelated newer field has already advanced the device exchange.
         if source_at is not None:
@@ -1444,7 +1512,7 @@ class RakCarClient:
         guard = self._post_guards.get(device_id)
         if guard and time.monotonic() >= guard[2]:
             self._post_guards.pop(device_id, None)
-        elif (guard and guard[0] in patch and time.monotonic() < self._cache_windows.get(device_id,(0,))[0]
+        elif (guard and guard[0] in patch and time.monotonic() < self._read_replay(device_id)[0]
               and (source_at is None or guard[1] is not None and source_at <= guard[1])):
             # A late cache frame cannot replace a target already observed in a later push.
             patch = {key:value for key,value in patch.items() if key != guard[0]}
@@ -1510,7 +1578,7 @@ class RakCarClient:
         # An on-demand cache read can replay an identical snapshot. Tecel
         # does not expose a trusted per-field clock for these EventObject fields;
         # do not change last-known clocks merely because a cache replay arrived.
-        cache_until, cache_requested_at = self._cache_windows.get(device_id, (0, None))
+        cache_until, cache_requested_at = self._read_replay(device_id)
         manual_replay = received < cache_until
         def post_read_field(path):
             # split.live has already admitted a strictly newer, valid packet
@@ -1585,7 +1653,7 @@ class RakCarClient:
         order, an old cache, or a guessed phase cannot establish a session.
         """
         received = time.monotonic()
-        read_end, last_read = self._cache_windows.get(device_id, (0, None))
+        read_end, last_read = self._read_replay(device_id)
         source_clock = received - (now-stamp).total_seconds()
         fields = ("autolaunch", "autolaunch_remaining_time")
         if (self._manual_start_replay_window(device_id, received)
@@ -1656,7 +1724,7 @@ class RakCarClient:
                 observed[key], received[key] = stamp, effective
 
     def _manual_start_replay_window(self, device_id, received):
-        return received < max(self._initial_watch_not_before, self._cache_windows.get(device_id, (0, None))[0])
+        return received < max(self._initial_watch_not_before, self._read_replay(device_id)[0])
 
     def _observe_manual_start_safety(self, device_id, patch, exchange, now, received, *, veto_only=False):
         if exchange is not None and exchange > now:
@@ -1668,7 +1736,7 @@ class RakCarClient:
         facts = self._manual_start_safety.setdefault(device_id, {})
         clocks = self._manual_veto_clock.setdefault(device_id, {})
         replay = self._manual_start_replay_window(device_id, received)
-        cache_requested_at = self._cache_windows.get(device_id, (0, None))[1]
+        cache_requested_at = self._read_replay(device_id)[1]
         stamped_after_read = exchange is not None and cache_requested_at is not None and exchange >= cache_requested_at
         at = exchange or now
         # Interpret only fixed on-wire enums; never accept wire aliases for
@@ -1719,7 +1787,7 @@ class RakCarClient:
             self._retained_start_baseline.pop(device_id, None)
             baseline = None
         if group.collect(patch, exchange, now, received, replay=(
-                received < self._cache_windows.get(device_id, (0, None))[0]
+                received < self._read_replay(device_id)[0]
                 or self.access_denied or self.websocket is None
                 or not (self.watch_confirmed or self.watch_invocation_id is not None)
                 or device_id in self._retained_start_attempts or device_id in self._retained_start_veto)):
@@ -1847,7 +1915,7 @@ class RakCarClient:
                 if tick is not None:
                     tick.cancel()
                 for table in (self.device_states, self.field_observed_at, self.field_observed_monotonic,
-                              self._split, self._cache_windows, self._tecel_timer_observed,
+                              self._split, self._cache_windows, self._watch_replays, self._tecel_timer_observed,
                               self._tecel_autostart, self._post_guards, self._retained_start_attempts,
                               self._retained_start_baseline, self._retained_start_groups,
                               self._retained_start_veto, self._manual_start_safety, self._manual_veto_clock, self._manual_start_watermark,
@@ -1968,6 +2036,8 @@ class RakCarClient:
             await asyncio.gather(manual, return_exceptions=True)
         self._manual_watch_invocation = None
         self._cache_windows.clear()
+        self._watch_replays.clear()
+        self._manual_delivery = None
         self._split.clear()
         self._post_guards.clear()
         self._manual_watch_replay_until = 0.0
