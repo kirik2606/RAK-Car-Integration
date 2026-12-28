@@ -1,9 +1,9 @@
 # Совместимость и ограничения
 
-Через Home Assistant обновляйте в порядке: [RAK Car 2.0.11](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v2.0.11), если это ваш источник → [RAK HA Integration 2.0.13](https://github.com/kirik2606/RAK-HA-Integration/releases/tag/v2.0.13) → [Android 5.4.18](https://github.com/kirik2606/RAK-HA/releases/tag/v5.4.18). Для прямого подключения или SMS интеграции Home Assistant не нужны.
+Через Home Assistant обновляйте в порядке: [RAK Car 26.12.28.1](https://github.com/kirik2606/RAK-Car-Integration/releases/tag/v26.12.28.1), если это ваш источник → [RAK HA Integration 26.12.25.1](https://github.com/kirik2606/RAK-HA-Integration/releases/tag/v26.12.25.1) → [Android Full/SE (стабильный выпуск)](https://github.com/kirik2606/RAK-HA/releases/latest). Для прямого подключения или SMS интеграции Home Assistant не нужны. Версии предыдущих выпусков и ограничения исторических контрактов сохранены в архиве.
 
 Home Assistant: минимальная версия, объявленная в `hacs.json`, — 2026.12.0. Прохождение проверок в CI не является проверкой на каждой машине, модели телефона или версии HA. Наличие телеметрии в HA не означает, что телефон имеет к ней доступ.
 
 Интеграция `rak_car` предоставляет сущности автомобиля для Tecel, Pandora, StarLine и ZONT. Конкретный набор зависит от модели, тарифа, прав и ответа провайдера. Через отдельный шлюз RAK HA Integration телефон видит только разрешённые данные. Для ZONT применяется время исходной спутниковой точки; при отсутствии пригодной точки положение не подставляется. Подтверждение доставки команды не является подтверждением исполнения.
 
-[Детали текущего выпуска](RELEASE_2.0.11.md) · [Ограничения прежних контрактов](COMPATIBILITY-ARCHIVE.md).
+[Детали текущего выпуска](RELEASE_26.12.28.1.md) · [Ограничения прежних контрактов](COMPATIBILITY-ARCHIVE.md).

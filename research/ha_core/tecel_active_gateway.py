@@ -63,7 +63,8 @@ class TecelRefreshGateway(SourceProjection):
         self.state(42)
         auth = SimpleNamespace(authorized_entry=lambda name: "gateway")
         with patch("custom_components.rak_ha.refresh.active_binding", return_value=True), patch.multiple(
-                car, ACTIVE_REFRESH_SECONDS=.25, ACTIVE_REFRESH_CHECK=.01):
+                car, ACTIVE_REFRESH_SECONDS=1.0, ACTIVE_REFRESH_CHECK=.01,
+                MANUAL_WATCH_SETUP_WAIT=.25, MANUAL_WATCH_DATA_WAIT=.25):
             adapter = VehicleRefresh(self.hass)
             self.assertTrue(adapter.available(auth))
             # The pinned 2.0.17+ Gateway forwards each authorized explicit
