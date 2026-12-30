@@ -9,6 +9,43 @@ from test_starline_optional import Device
 from test_providers import clients as C
 
 class PartialProviders(unittest.IsolatedAsyncioTestCase):
+    async def test_presence_starline_fences_old_and_equal_online_after_offline(self):
+        c=C.StarlineClient(None,{'provider':'starline','_account':'fake'},lambda *a:None)
+        c._renew=AsyncMock(); key=c.device_key(12); now=int(time())
+        async def run(status, activity):
+            c._request=AsyncMock(return_value={'devices':[{'device_id':12,'functions':[], 'status':status, 'ts_activity':activity,'synthetic_voltage':13.0}],'shared_devices':[]})
+            with patch.dict(sys.modules,{'starline':types.SimpleNamespace(StarlineDevice=Device)}):
+                c.publish(await c.refresh(),fresh=c.fresh_paths)
+            return c.device_states[key].get('connection_state')
+        self.assertEqual(await run(1,now-30),'Connected')
+        self.assertEqual(await run(0,now-20),'Disconnected')
+        observed=c.field_observed_at[key]['connection_state']
+        self.assertEqual(await run(1,now-30),'Disconnected')
+        self.assertEqual(await run(1,now-20),'Disconnected')
+        self.assertEqual(await run(0,now-20),'Disconnected')
+        self.assertEqual(c.field_observed_at[key]['connection_state'], observed)
+        self.assertIsNone(await run(None,now-20))
+        self.assertIsNone(await run(1,now-20))
+        self.assertEqual(await run("1",now-10),'Connected')
+        self.assertEqual(c.connection_activity_at(key).timestamp(),now-10)
+        self.assertEqual(await run(0.0,now-5),'Connected')
+        self.assertEqual(c.connection_activity_at(key).timestamp(),now-10)
+
+    def test_explicit_presence_contract(self):
+        from test_providers import model
+        from datetime import timedelta
+        now=datetime.now(timezone.utc); before=now-timedelta(seconds=10)
+        false=model.provider_presence('pandora','Disconnected',now,measured=before)
+        self.assertEqual(false, {'online':False,'observed_at':before.isoformat(),'basis':'pandora_status'})
+        self.assertIsNone(model.provider_presence('pandora','Disconnected',now))
+        self.assertIsNone(model.provider_presence('prizrak','Disconnected',now,measured=before))
+        self.assertIsNone(model.provider_presence('zont','unknown',now))
+        self.assertEqual(model.provider_presence('zont','Disconnected',now)['observed_at'],now.isoformat())
+        self.assertIsNone(model.provider_presence('starline','Disconnected',now))
+        star=model.provider_presence('starline','Disconnected',now,activity=before)
+        self.assertEqual(star['activity_at'],before.isoformat())
+        self.assertEqual(star['observed_at'],now.isoformat())
+
     async def test_starline_partial_optional_error_retains_timer_and_old_clocks(self):
         c=C.StarlineClient(None,{'provider':'starline','_account':'fake'},lambda *a:None)
         k=c.device_key(12); c._renew=AsyncMock()
@@ -68,6 +105,23 @@ class PartialProviders(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(c.field_observed_at[k]['connection_state'],receipt)
             await run({'battery':None,'ts_activity':now})
             self.assertNotIn('accum_voltage',c.device_states[k])
+
+    async def test_zont_presence_catalog_status_is_typed_not_retained_io(self):
+        c=C.ZontClient(None,{'provider':'zont','_account':'fake'},lambda *a:None)
+        key=c.device_key(12)
+        async def run(row):
+            c._request=AsyncMock(side_effect=[{'devices':[{'id':12,**row}]},
+                {'devices':[{'id':12,'devtype':'ZTC-700','io':{'engine-state':False}}]}, {'responses':[]}])
+            c.publish(await c.refresh(),fresh=c.fresh_paths)
+        await run({'online':False})
+        original=c.field_observed_at[key]['connection_state']
+        self.assertEqual(c.device_states[key]['connection_state'],'Disconnected')
+        await run({})
+        self.assertEqual(c.field_observed_at[key]['connection_state'],original)
+        await run({'online':0})
+        self.assertNotIn('connection_state',c.device_states[key])
+        await run({'online':True})
+        self.assertEqual(c.device_states[key]['connection_state'],'Connected')
 
     async def test_zont_old_history_preserves_valid_gps_and_voltage(self):
         c=C.ZontClient(None,{'provider':'zont','_account':'fake'},lambda *a:None)

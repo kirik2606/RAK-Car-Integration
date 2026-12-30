@@ -180,7 +180,7 @@ class ExternalClient:
                 # Refresh builds a candidate and updates provider-local source
                 # clocks/caches before final scope validation. A rejected
                 # candidate must not fence a later authorized observation.
-                cache_names = ("_native_locks", "_star_field_activity", "_star_activity",
+                cache_names = ("_native_locks", "_star_field_activity", "_star_activity", "_star_connection_status",
                                "_star_guard_activity", "_star_exact_watermarks", "_star_field_packets",
                                "_star_future_packets", "_star_controls", "_star_control_catalog",
                                "_star_control_catalog_until", "_obd", "_obd_v3", "_star_timers",
@@ -792,6 +792,7 @@ class StarlineClient(ExternalClient):
         self._star_activity = {}
         self._star_guard_activity = {}
         self._star_field_activity = {}
+        self._star_connection_status = {}  # Only explicit account catalog status, independent of IO clocks.
         # Separate exact state-packet clocks from account activity. The
         # latter orders display values but cannot establish command proof.
         self._star_exact_watermarks = {}
@@ -863,7 +864,8 @@ class StarlineClient(ExternalClient):
         for key, record in records.items():
             packets = self._star_field_packets.get(str(record[3]), {})
             result[key].update(path for path in getattr(self, "fresh_paths", {}).get(key, ())
-                               if packets.get(path) is not None)
+                               if packets.get(path) is not None or (path == "connection_state"
+                                   and str(record[3]) in self._star_connection_status))
         return result
 
     def _record_timer_stop(self, raw_id, stamp):
@@ -909,6 +911,14 @@ class StarlineClient(ExternalClient):
             patch["route"] = None
         if "ctemp" not in raw and "mayak_temp" in raw and raw["mayak_temp"] is None:
             patch["inside_temp"] = None
+        if "connection_state" in patch:
+            # Decode only the catalog's documented 0/1 status (not a
+            # truthy string, float, or SDK default for absent status).
+            status = raw.get("status")
+            if type(status) in (str, int) and status in (0, 1, "0", "1"):
+                patch["connection_state"] = "Connected" if status in (1, "1") else "Disconnected"
+            else:
+                patch.pop("connection_state", None)
         if "status" in raw and raw["status"] is None:
             patch["connection_state"] = None
         if "position" in raw and raw["position"] is None:
@@ -930,8 +940,19 @@ class StarlineClient(ExternalClient):
         old_parts = leaves(old)
         for field, value in patch.items():
             if field == "connection_state":
+                # Explicit status is separate from all physical measurements.
+                # The account activity proxy orders it; an old/equal cached
+                # online row cannot undo a newer offline report.
+                previous, previous_value = self._star_connection_status.get(raw_id, (None, None))
+                dated = stamp is not None and stamp <= receipt
+                if value is not None and previous is not None and (
+                        not dated or stamp < previous or (stamp == previous and (
+                            field not in old or (previous_value == "Disconnected" and value == "Connected")))):
+                    continue
                 accepted[field] = value
-                if field not in old or old[field] != value:
+                if dated and value in ("Connected", "Disconnected"):
+                    self._star_connection_status[raw_id] = (stamp, value)
+                if field not in old or old[field] != value or (dated and (previous is None or stamp > previous)):
                     fresh.add(field)
                 continue
             # A malformed or future clock must never fence a valid later reading.
@@ -1205,7 +1226,7 @@ class StarlineClient(ExternalClient):
         for raw_id in self._star_timer_history.keys() - activity.keys():
             self._star_timer_history.pop(raw_id, None)
         for table in (self._star_timer_stop,self._star_field_activity,self._star_exact_watermarks,
-                      self._star_field_packets,self._star_future_packets):
+                      self._star_field_packets,self._star_future_packets,self._star_connection_status):
             for removed in table.keys()-activity.keys():
                 table.pop(removed)
         if optional_deferred:
@@ -1240,6 +1261,12 @@ class StarlineClient(ExternalClient):
         baseline = pending.get("source_baseline")
         return (packet is not None and sent is not None and packet > sent
                 and (baseline is None or packet > baseline))
+
+    def connection_activity_at(self, device_id):
+        record = self.records.get(device_id)
+        stamp, status = self._star_connection_status.get(str(record[3]), (None, None)) if record else (None, None)
+        state = self.device_states.get(device_id, {}).get("connection_state")
+        return datetime.fromtimestamp(stamp, timezone.utc) if stamp is not None and state == status else None
 
     def packet_provenance(self, device_id):
         """Additive ordering evidence, not physical measurement or completion."""
@@ -1383,6 +1410,7 @@ class StarlineClient(ExternalClient):
         self._star_activity.clear()
         self._star_guard_activity.clear()
         self._star_field_activity.clear()
+        self._star_connection_status.clear()
         self._star_exact_watermarks.clear()
         self._star_field_packets.clear()
         self._star_future_packets.clear()
@@ -1528,6 +1556,13 @@ class ZontClient(ExternalClient):
             raise CloudError("ZONT request rejected")
         return result
 
+    def _manual_telemetry_fresh(self, records, before):
+        result = super()._manual_telemetry_fresh(records, before)
+        for key in records:
+            if "connection_state" in getattr(self, "fresh_paths", {}).get(key, ()):
+                result[key].add("connection_state")
+        return result
+
     def _merge_zont_io(self, key, raw, values):
         old = self.device_states.get(key, {})
         io = raw.get("io")
@@ -1615,6 +1650,10 @@ class ZontClient(ExternalClient):
             state, fresh = self._merge_zont_io(key, raw, zont_state(raw, current.get("online")))
             if "online" in current and type(current["online"]) is not bool:
                 state.pop("connection_state", None)
+            elif type(current.get("online")) is bool:
+                # This is an actual typed catalog report, not a retained IO
+                # snapshot or an HA publication. It is not a heartbeat.
+                fresh.add("connection_state")
             fresh_paths[key] = fresh
             io = raw.get("io") or {}
             commands = set()
@@ -1883,7 +1922,9 @@ class PandoraStateMergeAccountMixin:
             bad = raw_clock is not None and candidate is None
             previous = clocks.get(field, -1)
             if (bad or (candidate is None and previous > 0)
-                    or (candidate is not None and (candidate < previous or (rest and candidate == previous)))):
+                    or (candidate is not None and (candidate < previous or (rest and candidate == previous)
+                        or (field == "is_online" and candidate == previous and args[field] in (True, 1)
+                            and getattr(old, "is_online", None) is not True)))):
                 accepted.pop(field, None)
                 continue
             if candidate is not None:

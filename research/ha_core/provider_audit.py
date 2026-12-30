@@ -36,6 +36,7 @@ class NativeAudit(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.d.state.last_updated["is_online"],self.t+20)
         self.assertEqual(self.d.state.voltage,14.1)
         self.ws(30,online_mode=1); self.assertIs(self.d.state.is_online,False)
+        self.ws(30,online_utc=self.t+20,online_mode=1); self.assertIs(self.d.state.is_online,False)
         self.ws(31,online_utc=self.t+31,online_mode=1); self.assertIs(self.d.state.is_online,True)
     async def test_revocation_interrupts_blocked_listener(self):
         with patch.object(C,"async_get_clientsession",return_value=None):

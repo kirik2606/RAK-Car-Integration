@@ -31,6 +31,33 @@ def boolean(value, on, off):
     return on if value is True else off if value is False else None
 
 
+def provider_presence(provider, state, observed, *, measured=None, activity=None):
+    """Explicit vehicle status, never transport or a synthesized heartbeat.
+
+    Pandora's status clock is source-provided. StarLine activity is only an
+    ordering proxy; ZONT has only the receipt of a typed catalog status.
+    """
+    def valid(value):
+        return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
+    if provider not in {"pandora", "starline", "zont"} or state not in {"Connected", "Disconnected"} or not valid(observed):
+        return None
+    if provider == "pandora":
+        if not valid(measured) or measured > observed:
+            return None
+        stamp = measured
+    elif provider == "starline":
+        if not valid(activity) or activity > observed:
+            return None
+        stamp = observed
+    else:
+        stamp = observed
+    result = {"online": state == "Connected", "observed_at": stamp.astimezone(timezone.utc).isoformat(),
+              "basis": f"{provider}_status"}
+    if provider == "starline":
+        result["activity_at"] = activity.astimezone(timezone.utc).isoformat()
+    return result
+
+
 def coordinates(out, lat, lon):
     lat, lon = num(lat), num(lon)
     if lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180:

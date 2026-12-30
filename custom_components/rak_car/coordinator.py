@@ -12,6 +12,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import CONF_TECEL_REMOTE_START_MINUTES_VERIFIED, DOMAIN
 from .state_model import remote_start_whole
+from .provider_model import provider_presence
 
 _LOGGER = logging.getLogger(__name__)
 # Only explicitly reviewed low-rate display fields may be coalesced.
@@ -33,6 +34,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.observed_monotonic = {}
         self.measured = {}
         self.packet_clocks = {}
+        self.presence = {}
         self._pending = {}
         self._flushes = {}
         self._age_timer = None
@@ -69,7 +71,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
             if handle:
                 handle.cancel()
             for table in (self._pending, self.devices, self.observed, self.observed_monotonic,
-                          self.measured, self.packet_clocks, self._connection_epoch):
+                          self.measured, self.packet_clocks, self.presence, self._connection_epoch):
                 table.pop(key, None)
         if removed:
             self._recompute_stale()
@@ -96,6 +98,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                 self.observed_monotonic.pop(current, None)
                 self.measured.pop(current, None)
                 self.packet_clocks.pop(current, None)
+                self.presence.pop(current, None)
                 self._connection_epoch.pop(current, None)
         self._recompute_stale()
         self.async_set_updated_data(self.devices)
@@ -170,7 +173,11 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
                         observed[key], received[key] = observed[raw_key], received[raw_key]
         provenance = getattr(self.client, "packet_provenance", None)
         packets = provenance(device_id) if callable(provenance) else {}
-        self._pending[device_id] = (state, observed, received, measured, packets)
+        activity_reader = getattr(self.client, "connection_activity_at", None)
+        activity = activity_reader(device_id) if callable(activity_reader) else None
+        presence = provider_presence(getattr(self.client, "provider", None), state.get("connection_state"),
+            observed.get("connection_state"), measured=measured.get("connection_state"), activity=activity)
+        self._pending[device_id] = (state, observed, received, measured, packets, presence)
         immediate = previous is None or any(
             previous.get(key) != state.get(key) or (key in previous) != (key in state)
             for key in (previous.keys() | state.keys()) - SLOW_FIELDS - {"last_update"}
@@ -192,7 +199,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         pending = self._pending.pop(device_id, None)
         if pending is None:
             return
-        state, observed, received, measured, packets = pending
+        state, observed, received, measured, packets, presence = pending
         previous = self.devices.get(device_id, {})
         if previous.get("connection_state") != state.get("connection_state"):
             self._connection_epoch[device_id] = received.get("connection_state", monotonic())
@@ -201,6 +208,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.observed_monotonic = {**self.observed_monotonic, device_id: received}
         self.measured = {**self.measured, device_id: measured}
         self.packet_clocks = {**self.packet_clocks, device_id: packets}
+        self.presence = {**self.presence, device_id: presence}
         self._recompute_stale()
         self.published_events += 1
         self.async_set_updated_data(self.devices)
@@ -255,6 +263,10 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         if packet is not None:
             attributes["source_packet_at"] = packet[0].isoformat() if packet[0] else None
             attributes["field_received_at"] = packet[1].isoformat()
+        if key == "connection_state":
+            presence = self.presence.get(device_id)
+            if presence is not None:
+                attributes.update({"vehicle_presence_" + name: value for name, value in presence.items()})
         if key == "central_lock":
             source = self.devices.get(device_id, {}).get("central_lock_source", "provider")
             attributes["state_source"] = source
@@ -284,6 +296,7 @@ class RakCarDataUpdateCoordinator(DataUpdateCoordinator):
         self.observed_monotonic = {}
         self.measured = {}
         self.packet_clocks = {}
+        self.presence = {}
         self._stale.clear()
         self._connection_epoch.clear()
         self.async_set_updated_data(self.devices)
